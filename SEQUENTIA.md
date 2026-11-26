@@ -300,9 +300,10 @@ Changes by file:
     pays the staking key's `P2WPKH`, the coin that authorises a delegation
     record (below). `TxBuilder::add_delegation_output()` pays the bare
     delegation-record script (`"SEQDEL" OP_DROP <signer> OP_DROP <controller>
-    OP_CHECKSIG`) straight from wallet coins, which the network accepts only
-    below `pos_hardening_height` (on the testnet the same height as its
-    `pos_records_v2_height`; block 1 on every other chain).
+    OP_CHECKSIG`) straight from wallet coins, with no statement, which the
+    network accepts only below both `pos_hardening_height` (on the testnet the
+    same height as its `pos_records_v2_height`; block 1 on every other chain)
+    and the stake-authorization height (below).
 - `src/sequentia_delegation.rs` (feature `sequentia`): creates and spends
   delegation records, which no descriptor matches. A record must be created
   by a transaction spending a coin of its controller, so
@@ -312,8 +313,11 @@ Changes by file:
   `build_delegation_spend_tx()` either reclaims the record (leave the pool) or
   re-points it to another signer in the same transaction (consensus allows one
   live record per controller, so the two steps must not be separate
-  transactions; the spent record authorises the new one). Also
-  `sequentia_delegation_script()` and `parse_delegation_script()`.
+  transactions; the spent record is the controller's coin). Every record
+  either builder creates carries the controller's statement over it at the
+  next output (below), so both plans name the chain (`genesis_hash`) and the
+  statement's `expiry_height`. Also `sequentia_delegation_script()` and
+  `parse_delegation_script()`.
 - `src/sequentia_stake_records.rs` (feature `sequentia`): stake record spends
   (staking, unbonding, delegation and payout outputs) and two-step unbonding.
   `StakeRecordSigning` names the signature a spend needs in the block after
@@ -329,10 +333,34 @@ Changes by file:
   OP_CHECKSIG`), its fee capped at 1% of the stake (`unbond_fee_cap()`);
   `build_unbond_claim_tx()` sends unbonding outputs to an address once the
   unbonding depth has passed. `build_record_create_tx()` creates any record
-  from a `P2WPKH` coin of its key; the kit announces no payout policy of its
-  own (that belongs to the node wallet), but its tests create and withdraw one
-  this way. Also `parse_stake_script()`, `key_coin_script()` and
-  `find_key_coins()`.
+  from a `P2WPKH` coin of its key (`sign_key_coin_input()` signs that spend);
+  the kit announces no payout policy of its own (that belongs to the node
+  wallet), but its tests create and withdraw one this way.
+  - **The record statement.** Spending a coin of the key does not show that
+    the key chose the record, so from the chain's stake-authorization height
+    (block 1 on every chain but the testnet, whose height the node sets) a
+    transaction creating a delegation or payout record must also carry, as a
+    zero-value explicit output, the record key's statement:
+    `OP_RETURN <"SEQREC"> <record_vout> <expiry_height> <BIP340 signature>`,
+    both numbers minimal script numbers. `record_statement_script()` signs
+    it, with the key the record names (a delegation's controller, a payout's
+    signer) and no auxiliary randomness, over `record_statement_hash()`: the
+    tagged hash (tag `Sequentia/stake-record-auth/v1`) of the genesis hash, the
+    SHA256 of the record's script, the transaction's first input (txid and
+    LE32 index) and the expiry (LE32), the hashes in their internal byte
+    order. The index is outside the signature. The statement is valid only in
+    a block at or below its expiry: `record_statement_expiry()` gives 144
+    blocks past the tip (`RECORD_STATEMENT_EXPIRY_BLOCKS`), as the node wallet
+    signs its own. A transaction not mined by then is refused for good
+    (`bad-record-auth-expired`) and must be built again, not re-broadcast.
+    Below the height the node ignores the statement, so the kit always signs
+    one. It adds 490 weight units (122.5 vbytes) to a transaction whose
+    expiry is 32,768 or more, as on the testnet, and 486 (121.5 vbytes) below:
+    a join (the record from the staking key's coin, no change) is 369 vbytes
+    on an `elementsregtest` chain, a move 412. The builders put the record at
+    output 0 and its statement at output 1. `parse_record_statement()` reads
+    one back.
+  - Also `parse_stake_script()`, `key_coin_script()` and `find_key_coins()`.
 - `src/seqob_covenant.rs` (feature `sequentia`): the raw-Elements FILL and
   REFUND transaction assemblers for a resting SeqOB passive-CLOB covenant
   order (`build_covenant_fill_tx()`, `build_covenant_refund_tx()`). The
@@ -563,12 +591,18 @@ Changes by file:
   delegation created with the controller's coin, a re-point, a reclaim, a
   payout announcement and its withdrawal, and an unbond in two steps; then a
   chain crossing `pos_records_v2_height` at block 12, signed the legacy way
-  below it and the second-generation way at it. Each wrong case (a record from
-  wallet coins alone, a spend signed for the other generation, a claim before
-  the unbonding depth) is refused by the mempool and by a block
-  (`testproposedblock` on the node's own next block with the transaction
-  added), which accepts the right one. It needs `SEQUENTIAD_EXEC`, and runs
-  `lwk_wasm/tests/node/stake_records.js` when the node package is linked.
+  below it and the second-generation way at it. `record_statements_in_blocks`
+  creates and moves a record, each with its statement, and refuses each
+  wrong statement (none, another key's, one over another script, one over
+  another chain, an expired one); `statements_below_the_height` confirms the
+  forms with and without a statement below the stake-authorization height.
+  Each wrong case (a record from wallet coins alone, a spend signed for the
+  other generation, a claim before the unbonding depth, a wrong statement) is
+  refused by the mempool and by a block (`testproposedblock` on the node's own
+  next block with the transaction added), which accepts the right one. It
+  needs `SEQUENTIAD_EXEC`, takes its ports from `TEST_RUNNER_PORT_MIN` upwards
+  when that is set, and runs `lwk_wasm/tests/node/stake_records.js` when the
+  node package is linked.
 - `examples/rescue_test.rs`: live functional test of bump/replace/CPFP against
   the testnet (needs a funded wallet).
 
@@ -792,6 +826,10 @@ The fork is not published to npm; consumers build `pkg/` with `wasm-pack`.
   `parseDelegationScript`, `findDelegationRecords`, `buildDelegationCreateTx`,
   `buildDelegationSpendTx`, `stakeRecordSigning`. The builders take the chain
   tip (`tipHeight`, defaulting to `locktime`) and sign for the block after it.
+  A join and a move sign the staking key's statement over the new record for
+  the network's genesis, valid up to `expiryHeight` (default 144 blocks past
+  the tip), and return that `expiryHeight`: past it the transaction can never
+  be mined and must be built again rather than re-broadcast.
 - `src/sequentia_stake_records.rs`: `buildUnbondTx` and `buildUnbondClaimTx`
   (the two steps of unbonding), `sequentiaUnbondScript`, `unbondFeeCap`.
 - `tests/node/stake_records.js`: the wasm half of

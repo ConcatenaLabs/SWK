@@ -184,9 +184,11 @@ impl TxBuilder {
     ///
     /// The network accepts a record only from a transaction that spends a coin
     /// of its controller (from `pos_hardening_height`: 163,000 on the testnet,
-    /// block 1 on every other chain), which a wallet's own coins are not. Create
-    /// the record with `addRecordAuthorization` and `buildDelegationCreateTx`
-    /// instead; this output alone is valid only below that height.
+    /// block 1 on every other chain), which a wallet's own coins are not, and,
+    /// from the stake-authorization height, carries the controller's signed
+    /// statement over the record, which this output does not. Create the record
+    /// with `addRecordAuthorization` and `buildDelegationCreateTx` instead; this
+    /// output alone is valid only below both heights.
     #[wasm_bindgen(js_name = addDelegationOutput)]
     pub fn add_delegation_output(
         self,

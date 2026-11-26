@@ -34,6 +34,27 @@
 //! something else needs that value passed to
 //! [`StakeRecordSigning::for_next_block`] directly.
 //!
+//! # The statement a new record carries
+//!
+//! From the chain's stake-authorization height (block 1 on every chain but the
+//! testnet) a transaction that creates a delegation or payout record must also
+//! carry the record key's own **statement**, a zero-value output
+//!
+//! ```text
+//! OP_RETURN <"SEQREC"> <record_vout> <expiry_height> <BIP340 signature(64)>
+//! ```
+//!
+//! signed by the key the record names (a delegation's controller, a payout's
+//! signer) over the tagged hash of the chain's genesis, the record's whole
+//! script, the transaction's first input and the expiry
+//! ([`record_statement_hash`]). Spending a coin of the key does not show that the
+//! key chose the record; the statement does. It is valid only in a block at or
+//! below its expiry, and it never mentions the output index it names, so the
+//! index sits outside the signature. [`build_record_create_tx`] and the move in
+//! [`crate::sequentia_delegation::build_delegation_spend_tx`] sign one for every
+//! record they create, for [`RECORD_STATEMENT_EXPIRY_BLOCKS`] blocks by default.
+//! Below the height the node ignores the statement, so the kit always signs.
+//!
 //! # Unbonding, in two steps
 //!
 //! A staking output may only be spent into another staking output or into an
@@ -47,17 +68,17 @@
 
 use elements::bitcoin::hashes::Hash as _;
 use elements::encode::serialize_hex;
-use elements::hashes::hash160;
+use elements::hashes::{hash160, sha256, HashEngine as _};
 use elements::opcodes::all::{
     OP_CHECKSIG, OP_CLTV, OP_CSV, OP_DROP, OP_DUP, OP_EQUALVERIFY, OP_HASH160, OP_PUSHNUM_1,
-    OP_PUSHNUM_16,
+    OP_PUSHNUM_16, OP_RETURN,
 };
 use elements::script::{Builder, Instruction};
-use elements::secp256k1_zkp::{Message, PublicKey, Secp256k1, SecretKey};
+use elements::secp256k1_zkp::{Keypair, Message, PublicKey, Secp256k1, SecretKey};
 use elements::sighash::SighashCache;
 use elements::{
-    confidential, AssetId, EcdsaSighashType, LockTime, OutPoint, Script, Sequence, Transaction,
-    TxIn, TxInWitness, TxOut, TxOutWitness, Txid,
+    confidential, AssetId, BlockHash, EcdsaSighashType, LockTime, OutPoint, Script, Sequence,
+    Transaction, TxIn, TxInWitness, TxOut, TxOutWitness, Txid,
 };
 
 use crate::error::Error;
@@ -72,6 +93,22 @@ pub const UNBOND_MAX_FEE_PERMILLE: u64 = 10;
 
 /// The unbonding output's marker, byte for byte the node's `UNBOND_MARKER`.
 const UNBOND_MARKER: &[u8; 9] = b"SEQUNBOND";
+
+/// A record statement's marker, byte for byte the node's.
+const RECORD_STATEMENT_MARKER: &[u8; 6] = b"SEQREC";
+
+/// The tag of a record statement's hash.
+const RECORD_STATEMENT_TAG: &[u8] = b"Sequentia/stake-record-auth/v1";
+
+/// How many blocks past the tip a statement the kit signs for its own
+/// transaction stays valid, as the node wallet signs its own (`-posauthexpiry`):
+/// long enough to outlast an ordinary wait in the mempool, and counted in
+/// blocks so that a stalled chain does not use it up.
+pub const RECORD_STATEMENT_EXPIRY_BLOCKS: u32 = 144;
+
+/// The largest expiry a statement can carry: a script number of at most four
+/// bytes.
+pub const RECORD_STATEMENT_MAX_EXPIRY: u32 = 0x7fff_ffff;
 
 /// SIGHASH_ALL, as the byte appended to a DER signature.
 const SIGHASH_ALL_BYTE: u8 = 0x01;
@@ -609,16 +646,27 @@ pub struct RecordCreatePlan {
     pub dust_floor: u64,
     /// nLockTime, normally the current tip.
     pub locktime: u32,
+    /// The chain's genesis hash, which the record's statement signs so that it
+    /// is valid on this chain only.
+    pub genesis_hash: BlockHash,
+    /// The last block height the record's statement may be mined in, normally
+    /// [`record_statement_expiry`] of the tip.
+    pub expiry_height: u32,
 }
 
 /// Build and sign the transaction that creates a record, funded by a coin of
 /// its key and nothing else. Returns `(raw_hex, txid)`.
 ///
-/// Spending a coin only the key can spend is what authorises the record. The
-/// coin is a key-path `P2WPKH` spend, signed the same way in either generation
-/// of stake records; the transaction may spend it unconfirmed, so the payment
-/// that created it ([`crate::TxBuilder::add_record_authorization`]) and the
-/// record are mined together.
+/// Outputs, in order: the record (index 0), its statement (index 1), any
+/// change, the fee.
+///
+/// Two things authorise the record: the coin, which only the key can spend, and
+/// the key's statement over the record ([`record_statement_script`]), which the
+/// chain needs from its stake-authorization height. The coin is a key-path
+/// `P2WPKH` spend, signed the same way in either generation of stake records;
+/// the transaction may spend it unconfirmed, so the payment that created it
+/// ([`crate::TxBuilder::add_record_authorization`]) and the record are mined
+/// together.
 pub fn build_record_create_tx(plan: &RecordCreatePlan) -> Result<(String, Txid), Error> {
     let secp = Secp256k1::signing_only();
     let key = PublicKey::from_secret_key(&secp, &plan.key_secret)
@@ -648,11 +696,19 @@ pub fn build_record_create_tx(plan: &RecordCreatePlan) -> Result<(String, Txid),
         )));
     }
 
-    let mut output = vec![explicit_output(
-        plan.asset,
-        plan.record_value,
-        plan.record_script.clone(),
-    )];
+    let coin = OutPoint::new(plan.coin_txid, plan.coin_vout);
+    let statement = record_statement_script(
+        &plan.key_secret,
+        &plan.record_script,
+        plan.genesis_hash,
+        coin,
+        plan.expiry_height,
+        0,
+    )?;
+    let mut output = vec![
+        explicit_output(plan.asset, plan.record_value, plan.record_script.clone()),
+        explicit_output(plan.asset, 0, statement),
+    ];
     if change > 0 {
         output.push(explicit_output(plan.asset, change, plan.change_spk.clone()));
     }
@@ -661,7 +717,7 @@ pub fn build_record_create_tx(plan: &RecordCreatePlan) -> Result<(String, Txid),
         version: 2,
         lock_time: LockTime::from_consensus(plan.locktime),
         input: vec![TxIn {
-            previous_output: OutPoint::new(plan.coin_txid, plan.coin_vout),
+            previous_output: coin,
             is_pegin: false,
             script_sig: Script::new(),
             sequence: Sequence::from_consensus(0xffff_fffd),
@@ -670,9 +726,35 @@ pub fn build_record_create_tx(plan: &RecordCreatePlan) -> Result<(String, Txid),
         }],
         output,
     };
+    sign_key_coin_input(&mut tx, 0, plan.coin_value, &plan.key_secret)?;
+    debug_assert_eq!(key, tx.input[0].witness.script_witness[1]);
 
-    // P2WPKH: the segwit-v0 hash over the P2PKH script code of the key hash,
-    // committing to the coin's value; witness <signature> <pubkey>.
+    let txid = tx.txid();
+    Ok((serialize_hex(&tx), txid))
+}
+
+/// Sign the spend of a coin of `secret`'s key at `input_index`: a key-path
+/// `P2WPKH` spend ([`key_coin_script`]) of `value` explicit atoms, SIGHASH_ALL,
+/// witness `<signature> <pubkey>`. Sign after every input and output is in
+/// place: the signature commits to all of them.
+pub fn sign_key_coin_input(
+    tx: &mut Transaction,
+    input_index: usize,
+    value: u64,
+    secret: &SecretKey,
+) -> Result<(), Error> {
+    if input_index >= tx.input.len() {
+        return Err(Error::Generic(format!(
+            "input {input_index} is not in a transaction of {} inputs",
+            tx.input.len()
+        )));
+    }
+    let secp = Secp256k1::signing_only();
+    let key = PublicKey::from_secret_key(&secp, secret)
+        .serialize()
+        .to_vec();
+    // The segwit-v0 hash over the P2PKH script code of the key hash,
+    // committing to the coin's value.
     let pkh = hash160::Hash::hash(&key).to_byte_array();
     let script_code = Builder::new()
         .push_opcode(OP_DUP)
@@ -681,22 +763,125 @@ pub fn build_record_create_tx(plan: &RecordCreatePlan) -> Result<(String, Txid),
         .push_opcode(OP_EQUALVERIFY)
         .push_opcode(OP_CHECKSIG)
         .into_script();
-    let sighash = SighashCache::new(&tx).segwitv0_sighash(
-        0,
+    let sighash = SighashCache::new(&*tx).segwitv0_sighash(
+        input_index,
         &script_code,
-        confidential::Value::Explicit(plan.coin_value),
+        confidential::Value::Explicit(value),
         EcdsaSighashType::All,
     );
-    let signature = secp.sign_ecdsa(
-        &Message::from_digest(sighash.to_byte_array()),
-        &plan.key_secret,
-    );
+    let signature = secp.sign_ecdsa(&Message::from_digest(sighash.to_byte_array()), secret);
     let mut der = signature.serialize_der().to_vec();
     der.push(SIGHASH_ALL_BYTE);
-    tx.input[0].witness.script_witness = vec![der, key];
+    tx.input[input_index].witness.script_witness = vec![der, key];
+    Ok(())
+}
 
-    let txid = tx.txid();
-    Ok((serialize_hex(&tx), txid))
+/// The expiry the kit gives a statement for a transaction it builds against
+/// `tip_height`: [`RECORD_STATEMENT_EXPIRY_BLOCKS`] past the tip.
+pub fn record_statement_expiry(tip_height: u32) -> u32 {
+    tip_height
+        .saturating_add(RECORD_STATEMENT_EXPIRY_BLOCKS)
+        .min(RECORD_STATEMENT_MAX_EXPIRY)
+}
+
+/// The 32 bytes a record's statement signs (BIP340): the tagged hash, tag
+/// `Sequentia/stake-record-auth/v1`, of
+///
+/// ```text
+/// genesis || SHA256(record script) || first input's txid || its index (LE32) || expiry (LE32)
+/// ```
+///
+/// The genesis hash and the txid are in their internal byte order, the one
+/// they have inside a block header and a transaction input (the reverse of
+/// what RPCs display). The SHA256 is over the bare script bytes, with no length
+/// prefix.
+pub fn record_statement_hash(
+    genesis_hash: BlockHash,
+    record_script: &Script,
+    first_input: OutPoint,
+    expiry_height: u32,
+) -> [u8; 32] {
+    let tag = sha256::Hash::hash(RECORD_STATEMENT_TAG);
+    let mut engine = sha256::Hash::engine();
+    engine.input(tag.as_byte_array());
+    engine.input(tag.as_byte_array());
+    engine.input(genesis_hash.as_byte_array());
+    engine.input(sha256::Hash::hash(record_script.as_bytes()).as_byte_array());
+    engine.input(first_input.txid.as_byte_array());
+    engine.input(&first_input.vout.to_le_bytes());
+    engine.input(&expiry_height.to_le_bytes());
+    sha256::Hash::from_engine(engine).to_byte_array()
+}
+
+/// The statement output's script for a record at `record_vout`, signed by
+/// `key_secret`, which must be the key the record names (a delegation's
+/// controller, a payout's signer):
+/// `OP_RETURN <"SEQREC"> <record_vout> <expiry_height> <signature(64)>`, both
+/// numbers minimal script numbers.
+///
+/// The signature is BIP340 with no auxiliary randomness, so the same statement
+/// is built byte for byte wherever it is built. It covers everything but
+/// `record_vout`; a statement is valid for any transaction whose first input is
+/// `first_input` and which carries the record at `record_vout`, until it is
+/// mined or the chain passes `expiry_height`. Sign for a coin that is not the
+/// key's own only with a short expiry.
+pub fn record_statement_script(
+    key_secret: &SecretKey,
+    record_script: &Script,
+    genesis_hash: BlockHash,
+    first_input: OutPoint,
+    expiry_height: u32,
+    record_vout: u32,
+) -> Result<Script, Error> {
+    if expiry_height == 0 || expiry_height > RECORD_STATEMENT_MAX_EXPIRY {
+        return Err(Error::Generic(format!(
+            "a statement's expiry must be a height from 1 to {RECORD_STATEMENT_MAX_EXPIRY}, not {expiry_height}"
+        )));
+    }
+    let secp = Secp256k1::signing_only();
+    let keypair = Keypair::from_secret_key(&secp, key_secret);
+    let digest = record_statement_hash(genesis_hash, record_script, first_input, expiry_height);
+    let signature = secp.sign_schnorr_no_aux_rand(&Message::from_digest(digest), &keypair);
+    Ok(Builder::new()
+        .push_opcode(OP_RETURN)
+        .push_slice(RECORD_STATEMENT_MARKER)
+        .push_int(record_vout as i64)
+        .push_int(expiry_height as i64)
+        .push_slice(&signature.serialize())
+        .into_script())
+}
+
+/// A record statement read back: `(record_vout, expiry_height, signature)`,
+/// or `None` if `script` is not one in its canonical encoding.
+pub fn parse_record_statement(script: &Script) -> Option<(u32, u32, [u8; 64])> {
+    let mut ins = script.instructions();
+    if ins.next()?.ok()?.op()? != OP_RETURN {
+        return None;
+    }
+    if ins.next()?.ok()?.push_bytes()? != RECORD_STATEMENT_MARKER.as_slice() {
+        return None;
+    }
+    let vout = match ins.next()?.ok()? {
+        Instruction::PushBytes(b) if b.is_empty() => 0,
+        other => script_number(&other)?,
+    };
+    let expiry = script_number(&ins.next()?.ok()?)?;
+    let sig: [u8; 64] = ins.next()?.ok()?.push_bytes()?.try_into().ok()?;
+    if ins.next().is_some() || vout > u32::MAX as i64 || expiry < 1 {
+        return None;
+    }
+    if expiry > RECORD_STATEMENT_MAX_EXPIRY as i64 {
+        return None;
+    }
+    let (vout, expiry) = (vout as u32, expiry as u32);
+    let canonical = Builder::new()
+        .push_opcode(OP_RETURN)
+        .push_slice(RECORD_STATEMENT_MARKER)
+        .push_int(vout as i64)
+        .push_int(expiry as i64)
+        .push_slice(&sig)
+        .into_script();
+    (canonical == *script).then_some((vout, expiry, sig))
 }
 
 /// The `P2WPKH` script of a compressed key: the kind of coin of the key a
@@ -1041,6 +1226,96 @@ pub(crate) mod tests {
             ],
         };
         assert_eq!(find_key_coins(&tx, &pk, asset), vec![(1, 2_000)]);
+    }
+
+    /// Output `at` of `tx` is a zero-value explicit statement for the record at
+    /// `record_vout`, expiring at `expiry`, by `pk` (33 bytes), over the record's
+    /// script and the transaction's first input.
+    pub(crate) fn verify_statement(
+        tx: &Transaction,
+        at: usize,
+        record_vout: u32,
+        genesis: BlockHash,
+        expiry: u32,
+        pk: &[u8],
+    ) {
+        let out = &tx.output[at];
+        assert_eq!(out.value, confidential::Value::Explicit(0));
+        assert!(out.asset.is_explicit());
+        let (vout, exp, sig) = parse_record_statement(&out.script_pubkey).expect("a statement");
+        assert_eq!((vout, exp), (record_vout, expiry));
+        let digest = record_statement_hash(
+            genesis,
+            &tx.output[vout as usize].script_pubkey,
+            tx.input[0].previous_output,
+            expiry,
+        );
+        let xonly = PublicKey::from_slice(pk).unwrap().x_only_public_key().0;
+        Secp256k1::verification_only()
+            .verify_schnorr(
+                &elements::secp256k1_zkp::schnorr::Signature::from_slice(&sig).unwrap(),
+                &Message::from_digest(digest),
+                &xonly,
+            )
+            .expect("the statement is the key's");
+    }
+
+    #[test]
+    fn statement_encodes_its_numbers_minimally_and_parses_back() {
+        let (sk, pk) = key(10);
+        let record = crate::sequentia_delegation_script(&pk, &key(11).1);
+        let genesis = BlockHash::from_slice(&[1u8; 32]).unwrap();
+        let first = OutPoint::new(Txid::from_slice(&[2u8; 32]).unwrap(), 3);
+        // vout 0 is OP_0, 1..16 OP_N, then a push; expiry 300,000 is 3 bytes.
+        for (vout, expiry, len) in [
+            (0u32, 300_000u32, 78usize),
+            (1, 300_000, 78),
+            (16, 127, 76),
+            (17, 128, 78),
+            (2, RECORD_STATEMENT_MAX_EXPIRY, 79),
+        ] {
+            let script =
+                record_statement_script(&sk, &record, genesis, first, expiry, vout).unwrap();
+            assert_eq!(script.len(), len, "vout {vout} expiry {expiry}");
+            assert_eq!(parse_record_statement(&script).unwrap().0, vout);
+            assert_eq!(parse_record_statement(&script).unwrap().1, expiry);
+            assert!(script.is_provably_unspendable());
+        }
+        assert_eq!(
+            record_statement_script(&sk, &record, genesis, first, 300_000, 0)
+                .unwrap()
+                .as_bytes()[..9],
+            [0x6a, 0x06, b'S', b'E', b'Q', b'R', b'E', b'C', 0x00]
+        );
+        assert!(record_statement_script(&sk, &record, genesis, first, 0, 0).is_err());
+        assert!(record_statement_script(&sk, &record, genesis, first, 1 << 31, 0).is_err());
+        // The same statement wherever it is built.
+        assert_eq!(
+            record_statement_script(&sk, &record, genesis, first, 9, 0).unwrap(),
+            record_statement_script(&sk, &record, genesis, first, 9, 0).unwrap()
+        );
+        assert_eq!(record_statement_expiry(100), 244);
+        assert_eq!(
+            record_statement_expiry(u32::MAX),
+            RECORD_STATEMENT_MAX_EXPIRY
+        );
+        let _ = pk;
+    }
+
+    #[test]
+    fn statement_hash_commits_to_every_field_but_the_index() {
+        let (_, pk) = key(12);
+        let record = crate::sequentia_delegation_script(&pk, &key(13).1);
+        let other = crate::sequentia_delegation_script(&pk, &key(14).1);
+        let g = BlockHash::from_slice(&[1u8; 32]).unwrap();
+        let g2 = BlockHash::from_slice(&[4u8; 32]).unwrap();
+        let o = OutPoint::new(Txid::from_slice(&[2u8; 32]).unwrap(), 3);
+        let o2 = OutPoint::new(Txid::from_slice(&[2u8; 32]).unwrap(), 4);
+        let h = record_statement_hash(g, &record, o, 50);
+        assert_ne!(h, record_statement_hash(g2, &record, o, 50));
+        assert_ne!(h, record_statement_hash(g, &other, o, 50));
+        assert_ne!(h, record_statement_hash(g, &record, o2, 50));
+        assert_ne!(h, record_statement_hash(g, &record, o, 51));
     }
 
     /// The scriptSig is exactly one minimal push of a low-S DER signature with

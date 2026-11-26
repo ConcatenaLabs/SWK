@@ -73,15 +73,18 @@ use lwk_wollet::clients::LastUnused;
 use lwk_wollet::sequentia_stake_records::find_key_coins;
 use lwk_wollet::{
     build_delegation_create_tx, build_delegation_spend_tx, build_record_create_tx,
-    build_unbond_claim_tx, build_unbond_tx, pos_records_v2_height, sequentia_stake_script,
-    sign_stake_record_input, Chain, DelegationCreatePlan, DelegationSpendPlan, DownloadTxResult,
-    RecordCreatePlan, StakeOutput, StakeRecordSigning, TxBuilder, UnbondClaimPlan, UnbondPlan,
-    UnbondingOutput, Update, Wollet, WolletBuilder, WolletDescriptor,
+    build_unbond_claim_tx, build_unbond_tx, parse_record_statement, pos_records_v2_height,
+    record_statement_expiry, record_statement_script, sequentia_delegation_script,
+    sequentia_stake_script, sign_key_coin_input, sign_stake_record_input, Chain,
+    DelegationCreatePlan, DelegationSpendPlan, DownloadTxResult, RecordCreatePlan, StakeOutput,
+    StakeRecordSigning, TxBuilder, UnbondClaimPlan, UnbondPlan, UnbondingOutput, Update, Wollet,
+    WolletBuilder, WolletDescriptor,
 };
 use serde_json::{json, Value as Json};
 
 const COIN: u64 = 100_000_000;
-/// Network fee of every raw record transaction, in atoms: over 5 atoms a vbyte.
+/// Network fee of every raw record transaction, in atoms: over 4 atoms a vbyte
+/// for the largest, a record created with its statement and change.
 const FEE: u64 = 2_000;
 /// A record's own value.
 const RECORD: u64 = 100_000;
@@ -107,12 +110,30 @@ struct Node {
     chain_args: Vec<String>,
 }
 
+/// A port no one is listening on: from `TEST_RUNNER_PORT_MIN` upwards when it
+/// is set (as the node's own test framework takes it, so that suites sharing a
+/// machine keep to their own range), otherwise one the system picks.
 fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+    use std::sync::atomic::{AtomicU16, Ordering};
+    static NEXT: AtomicU16 = AtomicU16::new(0);
+    let Some(min) = std::env::var("TEST_RUNNER_PORT_MIN")
+        .ok()
+        .and_then(|v| v.parse::<u16>().ok())
+    else {
+        return TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+    };
+    let _ = NEXT.compare_exchange(0, min, Ordering::SeqCst, Ordering::SeqCst);
+    loop {
+        let port = NEXT.fetch_add(1, Ordering::SeqCst);
+        assert!(port < min.saturating_add(2_000), "no free port above {min}");
+        if TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            return port;
+        }
+    }
 }
 
 fn spawn(exe: &Path, dir: &Path, port: u16, args: &[String]) -> Child {
@@ -584,6 +605,10 @@ impl Kit {
         *self.network.policy_asset()
     }
 
+    fn genesis(&self) -> BlockHash {
+        self.network.genesis_hash()
+    }
+
     fn address_spk(&self, index: u32) -> Script {
         self.wollet
             .address(Some(index))
@@ -856,6 +881,8 @@ fn records_from_block_one() {
         fee_atoms: FEE,
         dust_floor: 1_000,
         locktime: node.tip(),
+        genesis_hash: kit.genesis(),
+        expiry_height: record_statement_expiry(node.tip()),
     })
     .unwrap();
     refused_everywhere(
@@ -912,6 +939,8 @@ fn records_from_block_one() {
         dust_floor: 1_000,
         locktime: node.tip(),
         signing,
+        genesis_hash: kit.genesis(),
+        expiry_height: record_statement_expiry(node.tip()),
     };
     let (legacy_raw, _) = build_delegation_spend_tx(&repoint(StakeRecordSigning::Legacy)).unwrap();
     let (repoint_raw, repoint_id) = build_delegation_spend_tx(&repoint(signing)).unwrap();
@@ -959,6 +988,8 @@ fn records_from_block_one() {
         dust_floor: 1_000,
         locktime: node.tip(),
         signing,
+        genesis_hash: kit.genesis(),
+        expiry_height: record_statement_expiry(node.tip()),
     };
     let (legacy_raw, _) = build_delegation_spend_tx(&reclaim(StakeRecordSigning::Legacy)).unwrap();
     let (reclaim_raw, reclaim_id) =
@@ -1027,6 +1058,8 @@ fn records_from_block_one() {
         fee_atoms: FEE,
         dust_floor: 1_000,
         locktime: node.tip(),
+        genesis_hash: kit.genesis(),
+        expiry_height: record_statement_expiry(node.tip()),
     })
     .unwrap();
     let pay_id = node.send(&hex_of(&pay));
@@ -1227,6 +1260,7 @@ fn records_across_the_fork_height() {
     let heights = [
         format!("-posrecordsv2height={FORK}"),
         format!("-poshardeningheight={FORK}"),
+        format!("-posstakeauthheight={FORK}"),
     ];
     let extra: Vec<&str> = heights.iter().map(String::as_str).collect();
     let mut node = Node::start("stake_records_fork", chain_args(&producer_pub, &extra));
@@ -1268,6 +1302,8 @@ fn records_across_the_fork_height() {
         dust_floor: 1_000,
         locktime: node.tip(),
         signing,
+        genesis_hash: kit.genesis(),
+        expiry_height: record_statement_expiry(node.tip()),
     };
     let (v2_raw, _) = build_delegation_spend_tx(&repoint(StakeRecordSigning::SegwitV0)).unwrap();
     let (repoint_raw, repoint_id) = build_delegation_spend_tx(&repoint(signing)).unwrap();
@@ -1324,6 +1360,8 @@ fn records_across_the_fork_height() {
         dust_floor: 1_000,
         locktime: node.tip(),
         signing,
+        genesis_hash: kit.genesis(),
+        expiry_height: record_statement_expiry(node.tip()),
     };
     let (legacy_raw, _) = build_delegation_spend_tx(&reclaim(StakeRecordSigning::Legacy)).unwrap();
     let (reclaim_raw, reclaim_id) = build_delegation_spend_tx(&reclaim(signing)).unwrap();
@@ -1367,4 +1405,503 @@ fn records_across_the_fork_height() {
         json!({"tip": FORK - 1, "v2_height": FORK, "expect": "segwitV0"}),
     ];
     wasm_half("stake_records_fork", &node, &kit, wasm, signing);
+}
+
+/// `tx` with its statement (output 1) replaced by `statement`, or removed when
+/// `None`, and input 0 signed again by `resign`: the same transaction a wallet
+/// that signed the wrong statement, or none, would have built.
+fn with_statement(
+    tx: &Transaction,
+    statement: Option<Script>,
+    resign: &dyn Fn(&mut Transaction),
+) -> Transaction {
+    let mut tx = tx.clone();
+    assert!(parse_record_statement(&tx.output[1].script_pubkey).is_some());
+    match statement {
+        Some(script) => tx.output[1].script_pubkey = script,
+        None => {
+            tx.output.remove(1);
+        }
+    }
+    resign(&mut tx);
+    tx
+}
+
+/// Every wrong statement on the record at output 0 of `good`, each refused by
+/// the mempool and by a block with the reason the node gives, while `good` is
+/// valid in that same block. `record` is the record's script, `other` the
+/// script of another output of the transaction, which the key never chose.
+#[allow(clippy::too_many_arguments)]
+fn wrong_statements_refused(
+    node: &Node,
+    kit: &Kit,
+    producer: &str,
+    good: &Transaction,
+    record: &Script,
+    other: &Script,
+    resign: &dyn Fn(&mut Transaction),
+    what: &str,
+) {
+    let first = good.input[0].previous_output;
+    let genesis = kit.genesis();
+    let expiry = record_statement_expiry(node.tip());
+    let (stranger, _) = random_key();
+    let sign = |key: &SecretKey, script: &Script, genesis, expiry| {
+        record_statement_script(key, script, genesis, first, expiry, 0).unwrap()
+    };
+    let other_chain = BlockHash::from_byte_array([7u8; 32]);
+    let cases: Vec<(&str, Option<Script>, &str)> = vec![
+        ("no statement", None, "bad-record-auth"),
+        (
+            "a statement by another key",
+            Some(sign(&stranger, record, genesis, expiry)),
+            "bad-record-auth",
+        ),
+        (
+            "a statement over another output's script",
+            Some(sign(&kit.staker_secret, other, genesis, expiry)),
+            "bad-record-auth",
+        ),
+        (
+            "a statement over another chain",
+            Some(sign(&kit.staker_secret, record, other_chain, expiry)),
+            "bad-record-auth",
+        ),
+        (
+            "a statement that expired at the tip",
+            Some(sign(&kit.staker_secret, record, genesis, node.tip())),
+            "bad-record-auth-expired",
+        ),
+    ];
+    for (case, statement, reason) in cases {
+        let bad = with_statement(good, statement, resign);
+        let label = format!("{what}: {case}");
+        let by_policy = node.refusal(&hex_of(&bad));
+        let verdicts = node.block_verdicts(producer, &[vec![bad], vec![good.clone()]]);
+        let by_block = verdicts[0]
+            .clone()
+            .expect_err("a block carrying it must be invalid");
+        println!("{label}: mempool \"{by_policy}\"; block {by_block}");
+        // The exact reason: "bad-record-auth" must not be the prefix of the
+        // expired one, so compare whole words.
+        let word = |text: &str| {
+            text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '-'))
+                .any(|w| w == reason)
+        };
+        assert!(word(&by_policy), "{label}: mempool said {by_policy}");
+        assert!(word(&by_block), "{label}: block said {by_block}");
+        verdicts[1]
+            .clone()
+            .expect("the same block carrying the kit's transaction is valid");
+    }
+    // The boundary: a statement expiring at the very block it enters is valid.
+    let last = with_statement(
+        good,
+        Some(sign(&kit.staker_secret, record, genesis, node.tip() + 1)),
+        resign,
+    );
+    node.block_verdicts(producer, &[vec![last]])[0]
+        .clone()
+        .expect("a statement is valid in the block at its expiry height");
+    println!("{what}: a statement expiring at the next block is valid in it");
+}
+
+/// Sizes, in virtual bytes, of what the statement adds.
+fn vsize(tx: &Transaction) -> usize {
+    tx.vsize()
+}
+
+#[test]
+fn record_statements_in_blocks() {
+    let (producer_sk, producer_pub) = random_key();
+    let producer = wif(&producer_sk);
+    // Every height at the custom chain's default: block 1.
+    let mut node = Node::start("stake_records_statements", chain_args(&producer_pub, &[]));
+    let mut kit = Kit::new(&node);
+    fund(&mut node, &mut kit, &producer);
+    let asset = kit.asset();
+    let staker = kit.staker.clone();
+    let staker_hex = staker.to_hex();
+    let (_, pool_p) = random_key();
+    let (_, pool_q) = random_key();
+    const EXTRA: u64 = 5_000;
+
+    // --- Create -------------------------------------------------------------
+    // The coin is confirmed first, so each wrong variant can be judged alone.
+    let pay = kit.pset_tx(
+        TxBuilder::new(kit.network).add_record_authorization(&staker, RECORD + FEE + EXTRA),
+    );
+    let pay_id = node.send(&hex_of(&pay));
+    assert!(node.produce(&producer).contains(&pay_id));
+    kit.applied(&pay);
+    let (coin_vout, coin_value) = find_key_coins(&pay, &staker, asset)[0];
+    let record = sequentia_delegation_script(&staker, &pool_p);
+    let change_spk = kit.address_spk(10);
+    let (create_raw, create_id) = build_delegation_create_tx(&DelegationCreatePlan {
+        coin_txid: pay_id,
+        coin_vout,
+        coin_value,
+        asset,
+        controller_secret: kit.staker_secret,
+        signer: pool_p.clone(),
+        record_value: RECORD,
+        change_spk: change_spk.clone(),
+        fee_atoms: FEE,
+        dust_floor: 1_000,
+        locktime: node.tip(),
+        genesis_hash: kit.genesis(),
+        expiry_height: record_statement_expiry(node.tip()),
+    })
+    .unwrap();
+    let create = decode(&create_raw);
+    assert_eq!(create.output[0].script_pubkey, record);
+    assert_eq!(create.output[2].script_pubkey, change_spk);
+
+    // The node's own signer, over the same record and input: the same script
+    // but for the signature (the node signs with random auxiliary data), and
+    // its signature verifies under the kit's hash.
+    let expiry = record_statement_expiry(node.tip());
+    let by_node = node.rpc(
+        "getrecordauthorization",
+        json!([
+            wif(&kit.staker_secret),
+            record.as_bytes().to_hex(),
+            pay_id.to_string(),
+            coin_vout,
+            0,
+            expiry
+        ]),
+    );
+    let node_script =
+        Script::from(Vec::<u8>::from_hex(by_node["script"].as_str().unwrap()).unwrap());
+    let kit_script = &create.output[1].script_pubkey;
+    assert_eq!(node_script.len(), kit_script.len());
+    let body = kit_script.len() - 64;
+    assert_eq!(
+        node_script.as_bytes()[..body],
+        kit_script.as_bytes()[..body]
+    );
+    let (_, _, node_sig) = parse_record_statement(&node_script).unwrap();
+    let digest = lwk_wollet::record_statement_hash(
+        kit.genesis(),
+        &record,
+        OutPoint::new(pay_id, coin_vout),
+        expiry,
+    );
+    Secp256k1::verification_only()
+        .verify_schnorr(
+            &elements::secp256k1_zkp::schnorr::Signature::from_slice(&node_sig).unwrap(),
+            &elements::secp256k1_zkp::Message::from_digest(digest),
+            &PublicKey::from_slice(&staker)
+                .unwrap()
+                .x_only_public_key()
+                .0,
+        )
+        .expect("the node's statement verifies under the kit's hash");
+    println!(
+        "the node's getrecordauthorization signs the kit's hash: {}",
+        by_node["script"]
+    );
+    let secret = kit.staker_secret;
+    let resign_coin = move |t: &mut Transaction| {
+        sign_key_coin_input(t, 0, coin_value, &secret).unwrap();
+    };
+    wrong_statements_refused(
+        &node,
+        &kit,
+        &producer,
+        &create,
+        &record,
+        &change_spk,
+        &resign_coin,
+        "create",
+    );
+    let without = with_statement(&create, None, &resign_coin);
+    println!(
+        "SIZE create with change: {} vB with the statement, {} vB without ({} bytes of script)",
+        vsize(&create),
+        vsize(&without),
+        create.output[1].script_pubkey.len()
+    );
+    assert_eq!(node.send(&create_raw), create_id);
+    assert!(node.produce(&producer).contains(&create_id));
+    assert_eq!(
+        node.rpc("getdelegationinfo", json!([]))[&staker_hex],
+        json!(pool_p.to_hex()),
+        "the delegation is in force"
+    );
+    println!("create {create_id} in block {}", node.tip());
+
+    // --- Move ---------------------------------------------------------------
+    let signing = kit.signing(&node, 1);
+    let (move_raw, move_id) = build_delegation_spend_tx(&DelegationSpendPlan {
+        record_txid: create_id,
+        record_vout: 0,
+        record_value: RECORD,
+        asset,
+        current_signer: pool_p.clone(),
+        controller_secret: kit.staker_secret,
+        rotate_to: Some(pool_q.clone()),
+        reclaim_spk: Script::new(),
+        fee_atoms: FEE,
+        dust_floor: 1_000,
+        locktime: node.tip(),
+        signing,
+        genesis_hash: kit.genesis(),
+        expiry_height: record_statement_expiry(node.tip()),
+    })
+    .unwrap();
+    let moved = decode(&move_raw);
+    let new_record = sequentia_delegation_script(&staker, &pool_q);
+    assert_eq!(moved.output[0].script_pubkey, new_record);
+    let resign_record = move |t: &mut Transaction| {
+        sign_stake_record_input(t, 0, &record, Value::Explicit(RECORD), &secret, signing).unwrap();
+    };
+    // The move has no other output but the fee; the record it spends is the
+    // other script in play.
+    let old_record = sequentia_delegation_script(&staker, &pool_p);
+    wrong_statements_refused(
+        &node,
+        &kit,
+        &producer,
+        &moved,
+        &new_record,
+        &old_record,
+        &resign_record,
+        "move",
+    );
+    let without = with_statement(&moved, None, &resign_record);
+    println!(
+        "SIZE move: {} vB with the statement, {} vB without",
+        vsize(&moved),
+        vsize(&without)
+    );
+    assert_eq!(node.send(&move_raw), move_id);
+    assert!(node.produce(&producer).contains(&move_id));
+    assert_eq!(
+        node.rpc("getdelegationinfo", json!([]))[&staker_hex],
+        json!(pool_q.to_hex()),
+        "the move is in force"
+    );
+    println!("move {move_id} in block {}", node.tip());
+
+    // --- A create mined with its unconfirmed coin, no change (the join) -----
+    let reclaim = |signing| DelegationSpendPlan {
+        record_txid: move_id,
+        record_vout: 0,
+        record_value: RECORD - FEE,
+        asset,
+        current_signer: pool_q.clone(),
+        controller_secret: kit.staker_secret,
+        rotate_to: None,
+        reclaim_spk: kit.address_spk(11),
+        fee_atoms: FEE,
+        dust_floor: 1_000,
+        locktime: node.tip(),
+        signing,
+        genesis_hash: kit.genesis(),
+        expiry_height: record_statement_expiry(node.tip()),
+    };
+    let (reclaim_raw, reclaim_id) = build_delegation_spend_tx(&reclaim(signing)).unwrap();
+    assert_eq!(
+        decode(&reclaim_raw).output.len(),
+        2,
+        "a reclaim signs nothing"
+    );
+    node.send(&reclaim_raw);
+    assert!(node.produce(&producer).contains(&reclaim_id));
+    let pay =
+        kit.pset_tx(TxBuilder::new(kit.network).add_record_authorization(&staker, RECORD + FEE));
+    let (coin_vout, coin_value) = find_key_coins(&pay, &staker, asset)[0];
+    let (join_raw, join_id) = build_delegation_create_tx(&DelegationCreatePlan {
+        coin_txid: pay.txid(),
+        coin_vout,
+        coin_value,
+        asset,
+        controller_secret: kit.staker_secret,
+        signer: pool_p.clone(),
+        record_value: RECORD,
+        change_spk: Script::new(),
+        fee_atoms: FEE,
+        dust_floor: 1_000,
+        locktime: node.tip(),
+        genesis_hash: kit.genesis(),
+        expiry_height: record_statement_expiry(node.tip()),
+    })
+    .unwrap();
+    let join = decode(&join_raw);
+    let join_without = with_statement(&join, None, &move |t: &mut Transaction| {
+        sign_key_coin_input(t, 0, coin_value, &secret).unwrap();
+    });
+    println!(
+        "SIZE create without change (the join): {} vB with the statement, {} vB without; \
+         the payment to the staking key {} vB",
+        vsize(&join),
+        vsize(&join_without),
+        vsize(&pay)
+    );
+    let pay_id = node.send(&hex_of(&pay));
+    assert_eq!(node.send(&join_raw), join_id);
+    let block = node.produce(&producer);
+    assert!(
+        block.contains(&pay_id) && block.contains(&join_id),
+        "mined together"
+    );
+    assert_eq!(
+        node.rpc("getdelegationinfo", json!([]))[&staker_hex],
+        json!(pool_p.to_hex())
+    );
+    println!(
+        "join {join_id} with its payment {pay_id} in block {}",
+        node.tip()
+    );
+}
+
+#[test]
+fn statements_below_the_height() {
+    let (producer_sk, producer_pub) = random_key();
+    let producer = wif(&producer_sk);
+    // Record hardening and the second generation from block 1; statements
+    // only from a height this test never reaches.
+    let mut node = Node::start(
+        "stake_records_below_auth",
+        chain_args(&producer_pub, &["-posstakeauthheight=1000"]),
+    );
+    let mut kit = Kit::new(&node);
+    fund(&mut node, &mut kit, &producer);
+    let asset = kit.asset();
+    let staker = kit.staker.clone();
+    let staker_hex = staker.to_hex();
+    let secret = kit.staker_secret;
+    let pools: Vec<Vec<u8>> = (0..4).map(|_| random_key().1).collect();
+
+    // The old form: the kit's create without its statement.
+    let pay =
+        kit.pset_tx(TxBuilder::new(kit.network).add_record_authorization(&staker, RECORD + FEE));
+    let (coin_vout, coin_value) = find_key_coins(&pay, &staker, asset)[0];
+    let plan = DelegationCreatePlan {
+        coin_txid: pay.txid(),
+        coin_vout,
+        coin_value,
+        asset,
+        controller_secret: secret,
+        signer: pools[0].clone(),
+        record_value: RECORD,
+        change_spk: Script::new(),
+        fee_atoms: FEE,
+        dust_floor: 1_000,
+        locktime: node.tip(),
+        genesis_hash: kit.genesis(),
+        expiry_height: record_statement_expiry(node.tip()),
+    };
+    let old = with_statement(
+        &decode(&build_delegation_create_tx(&plan).unwrap().0),
+        None,
+        &move |t: &mut Transaction| sign_key_coin_input(t, 0, coin_value, &secret).unwrap(),
+    );
+    let pay_id = node.send(&hex_of(&pay));
+    let old_id = node.send(&hex_of(&old));
+    let block = node.produce(&producer);
+    assert!(block.contains(&pay_id) && block.contains(&old_id));
+    assert_eq!(
+        node.rpc("getdelegationinfo", json!([]))[&staker_hex],
+        json!(pools[0].to_hex())
+    );
+    println!(
+        "below the height: create without a statement {old_id} in block {}",
+        node.tip()
+    );
+
+    // Moves: the new form, then the old one, then the new create.
+    let mut record = (old_id, RECORD, pools[0].clone());
+    for (i, with) in [(1usize, true), (2, false)] {
+        let signing = kit.signing(&node, 1);
+        let (raw, _) = build_delegation_spend_tx(&DelegationSpendPlan {
+            record_txid: record.0,
+            record_vout: 0,
+            record_value: record.1,
+            asset,
+            current_signer: record.2.clone(),
+            controller_secret: secret,
+            rotate_to: Some(pools[i].clone()),
+            reclaim_spk: Script::new(),
+            fee_atoms: FEE,
+            dust_floor: 1_000,
+            locktime: node.tip(),
+            signing,
+            genesis_hash: kit.genesis(),
+            expiry_height: record_statement_expiry(node.tip()),
+        })
+        .unwrap();
+        let spent = sequentia_delegation_script(&staker, &record.2);
+        let value = record.1;
+        let tx = if with {
+            decode(&raw)
+        } else {
+            with_statement(&decode(&raw), None, &move |t: &mut Transaction| {
+                sign_stake_record_input(t, 0, &spent, Value::Explicit(value), &secret, signing)
+                    .unwrap()
+            })
+        };
+        let id = node.send(&hex_of(&tx));
+        assert!(node.produce(&producer).contains(&id));
+        assert_eq!(
+            node.rpc("getdelegationinfo", json!([]))[&staker_hex],
+            json!(pools[i].to_hex())
+        );
+        println!(
+            "below the height: move {} a statement {id} in block {}",
+            if with { "with" } else { "without" },
+            node.tip()
+        );
+        record = (id, value - FEE, pools[i].clone());
+    }
+
+    // Leave, then join again the new way.
+    let signing = kit.signing(&node, 1);
+    let (reclaim_raw, reclaim_id) = build_delegation_spend_tx(&DelegationSpendPlan {
+        record_txid: record.0,
+        record_vout: 0,
+        record_value: record.1,
+        asset,
+        current_signer: record.2.clone(),
+        controller_secret: secret,
+        rotate_to: None,
+        reclaim_spk: kit.address_spk(12),
+        fee_atoms: FEE,
+        dust_floor: 1_000,
+        locktime: node.tip(),
+        signing,
+        genesis_hash: kit.genesis(),
+        expiry_height: 1,
+    })
+    .unwrap();
+    node.send(&reclaim_raw);
+    assert!(node.produce(&producer).contains(&reclaim_id));
+    kit.applied(&pay);
+    let pay =
+        kit.pset_tx(TxBuilder::new(kit.network).add_record_authorization(&staker, RECORD + FEE));
+    let (coin_vout, coin_value) = find_key_coins(&pay, &staker, asset)[0];
+    let (new_raw, new_id) = build_delegation_create_tx(&DelegationCreatePlan {
+        coin_txid: pay.txid(),
+        coin_vout,
+        coin_value,
+        signer: pools[3].clone(),
+        locktime: node.tip(),
+        expiry_height: record_statement_expiry(node.tip()),
+        ..plan
+    })
+    .unwrap();
+    let pay_id = node.send(&hex_of(&pay));
+    assert_eq!(node.send(&new_raw), new_id);
+    let block = node.produce(&producer);
+    assert!(block.contains(&pay_id) && block.contains(&new_id));
+    assert_eq!(
+        node.rpc("getdelegationinfo", json!([]))[&staker_hex],
+        json!(pools[3].to_hex())
+    );
+    println!(
+        "below the height: create with a statement {new_id} in block {}",
+        node.tip()
+    );
 }

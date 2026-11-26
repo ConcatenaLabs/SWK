@@ -779,11 +779,13 @@ impl TxBuilder {
     ///
     /// The network accepts a record only from a transaction that spends a coin
     /// of its controller (from `pos_hardening_height`: 163,000 on the testnet,
-    /// block 1 on every other chain), and the wallet's descriptor coins are not
-    /// the staking key's. A wallet creates the record with
+    /// block 1 on every other chain) and, from the stake-authorization height,
+    /// carries the controller's signed statement over the record. The wallet's
+    /// descriptor coins are not the staking key's, and this output carries no
+    /// statement. A wallet creates the record with
     /// [`Self::add_record_authorization`] and
     /// [`crate::build_delegation_create_tx`] instead; this output alone is valid
-    /// only below that height.
+    /// only below both heights.
     #[cfg(feature = "sequentia")]
     pub fn add_delegation_output(
         mut self,
