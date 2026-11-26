@@ -43,6 +43,13 @@ for (const c of fx.cases) {
     assert.strictEqual(built.rawHex, c.raw_hex, `${c.what}: the bindings built another transaction`);
     assert.strictEqual(built.txid, c.txid, c.what);
     if (c.signing !== undefined) assert.strictEqual(built.signing, c.signing, c.what);
+    // A join or a move carries the staking key's statement, valid for 144
+    // blocks past the tip unless the recipe names another expiry.
+    if (c.fn === 'buildDelegationCreateTx' || (c.fn === 'buildDelegationSpendTx' && c.recipe.rotateTo)) {
+        assert.strictEqual(built.expiryHeight, c.recipe.expiryHeight ?? c.recipe.locktime + 144, c.what);
+    } else {
+        assert.strictEqual(built.expiryHeight, undefined, c.what);
+    }
     console.log(`stake_records: ${c.fn} (${c.what}) gives ${built.txid}`);
     n++;
 }
@@ -51,4 +58,11 @@ for (const c of fx.cases) {
 assert.throws(() => lwk.buildDelegationSpendTx({
     mnemonic: fx.mnemonic, ...fx.cases.find(c => c.fn === 'buildDelegationSpendTx').recipe, locktime: 0,
 }, network), /chain tip is needed/);
+// A statement that has already expired could never be mined.
+const join = fx.cases.find(c => c.fn === 'buildDelegationCreateTx');
+if (join) {
+    assert.throws(() => lwk.buildDelegationCreateTx({
+        mnemonic: fx.mnemonic, ...join.recipe, expiryHeight: join.recipe.locktime,
+    }, network), /has passed/);
+}
 console.log(`stake_records: ${n} transactions built by the bindings, each the one the node confirmed`);

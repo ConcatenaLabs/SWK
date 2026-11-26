@@ -356,8 +356,9 @@ Changes by file:
     Below the height the node ignores the statement, so the kit always signs
     one. It adds 490 weight units (122.5 vbytes) to a transaction whose
     expiry is 32,768 or more, as on the testnet, and 486 (121.5 vbytes) below:
-    a join (the record from the staking key's coin, no change) is 369 vbytes
-    on an `elementsregtest` chain, a move 412. The builders put the record at
+    on an `elementsregtest` chain a join (the record from the staking key's
+    coin, no change) measures 368 to 369 vbytes and a move 411 to 412, the
+    spread being the length of the coin's DER signature. The builders put the record at
     output 0 and its statement at output 1. `parse_record_statement()` reads
     one back.
   - Also `parse_stake_script()`, `key_coin_script()` and `find_key_coins()`.
