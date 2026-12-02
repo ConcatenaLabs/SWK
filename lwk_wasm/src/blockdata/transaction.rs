@@ -99,6 +99,19 @@ impl Transaction {
         self.inner.fee_in((*policy_asset).into())
     }
 
+    /// The transaction's virtual size in vbytes: its weight divided by four,
+    /// rounded up, as the node's `decoderawtransaction` reports `vsize` and
+    /// as fee rates are counted.
+    pub fn vsize(&self) -> usize {
+        self.inner.vsize()
+    }
+
+    /// The transaction's weight in weight units, as the node's
+    /// `decoderawtransaction` reports `weight`.
+    pub fn weight(&self) -> usize {
+        self.inner.weight()
+    }
+
     /// Return the hex representation of the transaction. More precisely, they are the consensus encoded bytes of the transaction converted in hex.
     #[wasm_bindgen(js_name = toString)]
     pub fn to_string_js(&self) -> String {

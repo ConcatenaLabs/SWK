@@ -837,6 +837,9 @@ The fork is not published to npm; consumers build `pkg/` with `wasm-pack`.
   `lwk_wollet/tests/sequentia_stake_records.rs`: every recipe the test's
   confirmed transactions came from, through the bindings, must give the same
   transaction byte for byte.
+- `src/blockdata/transaction.rs`: `Transaction.vsize()` and `weight()`, the
+  sizes a fee rate is counted against, as the node's `decoderawtransaction`
+  reports them, so a wallet sizes a fee from the transaction it built.
 - `src/coinjoin.rs`: `coinjoinSignInputs`, `coinjoinUnblindOutputs`.
 - `src/openamp.rs`: the `Openamp` client class (`registerUser`, `getUser`,
   `enclaveAddress`, `assetInfo`, `createTransfer`, `completeTransfer`) and
