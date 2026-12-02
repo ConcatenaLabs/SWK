@@ -218,6 +218,11 @@ impl TxBuilder {
     /// `pubkey` (33-byte hex, normally `Signer.stakerPublicKey()`): the coin of
     /// the staking key that `buildDelegationCreateTx` spends to create a
     /// delegation record. Pay the record's value plus that transaction's fee.
+    ///
+    /// The record carries a statement signed for the network's genesis, so
+    /// on a network with a Liquid genesis (`Network.regtest`,
+    /// `Network.regtestDefault`) `finish` refuses this payment: use
+    /// `Network.regtestWithGenesis` with the chain's own genesis.
     #[wasm_bindgen(js_name = addRecordAuthorization)]
     pub fn add_record_authorization(self, pubkey: &str, satoshi: u64) -> Result<TxBuilder, Error> {
         let key = lwk_wollet::sequentia_delegation::delegation_pubkey_from_hex(pubkey, "key")?;

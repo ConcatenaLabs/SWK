@@ -172,8 +172,8 @@ unbond in two steps) on both sides of the chain's `pos_records_v2_height`, and
 then runs `tests/node/stake_records.js`, which builds each of them again
 through the bindings from the recipe a wallet would pass and must get the same
 transaction byte for byte. The wasm half needs the node package above, linked
-or installed as `lwk_node` in `tests/node/node_modules`, and is skipped, with a
-line saying so, without it:
+or installed as `lwk_node` in `tests/node/node_modules`, and the tests that run
+it fail without it:
 
 ```shell
 SEQUENTIAD_EXEC=/path/to/sequentiad cargo test -p lwk_wollet \

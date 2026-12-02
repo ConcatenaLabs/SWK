@@ -106,9 +106,29 @@ const RECORD_STATEMENT_TAG: &[u8] = b"Sequentia/stake-record-auth/v1";
 /// blocks so that a stalled chain does not use it up.
 pub const RECORD_STATEMENT_EXPIRY_BLOCKS: u32 = 144;
 
+/// How many blocks past the tip a statement for a coin that is not the key's
+/// own may stay valid, the node's default for one it signs for a transaction
+/// someone else assembles (`getrecordauthorization`). Such a statement is bound
+/// to a coin its signer cannot spend, so nothing the signer does later voids it,
+/// and until it expires it can be mined after the key has moved on. The kit
+/// signs for no one else's coin; a caller that ever does must give the
+/// statement at most this window.
+pub const RECORD_STATEMENT_THIRD_PARTY_EXPIRY_BLOCKS: u32 = 12;
+
+/// The longest window, in blocks past the tip, the kit signs a statement for:
+/// the most the node signs for on request (`getrecordauthorization`).
+pub const RECORD_STATEMENT_MAX_EXPIRY_BLOCKS: u32 = 10_080;
+
 /// The largest expiry a statement can carry: a script number of at most four
 /// bytes.
 pub const RECORD_STATEMENT_MAX_EXPIRY: u32 = 0x7fff_ffff;
+
+/// The largest output index a statement can name, a script number of at most
+/// four bytes as the node reads it; a larger one makes no statement at all.
+pub const RECORD_STATEMENT_MAX_VOUT: u32 = 0x7fff_ffff;
+
+/// The first nLockTime value that is a time, not a block height.
+const LOCKTIME_THRESHOLD: u32 = 500_000_000;
 
 /// SIGHASH_ALL, as the byte appended to a DER signature.
 const SIGHASH_ALL_BYTE: u8 = 0x01;
@@ -644,13 +664,15 @@ pub struct RecordCreatePlan {
     /// The dust floor the record and any change must clear to relay. 0
     /// disables it.
     pub dust_floor: u64,
-    /// nLockTime, normally the current tip.
+    /// nLockTime: the chain's tip height. The record's statement is bounded by
+    /// it ([`record_statement_script`]), so it must be a block height above 0.
     pub locktime: u32,
     /// The chain's genesis hash, which the record's statement signs so that it
     /// is valid on this chain only.
     pub genesis_hash: BlockHash,
     /// The last block height the record's statement may be mined in, normally
-    /// [`record_statement_expiry`] of the tip.
+    /// [`record_statement_expiry`] of the tip, and at most
+    /// [`RECORD_STATEMENT_MAX_EXPIRY_BLOCKS`] past it.
     pub expiry_height: u32,
 }
 
@@ -702,6 +724,7 @@ pub fn build_record_create_tx(plan: &RecordCreatePlan) -> Result<(String, Txid),
         &plan.record_script,
         plan.genesis_hash,
         coin,
+        plan.locktime,
         plan.expiry_height,
         0,
     )?;
@@ -815,17 +838,92 @@ pub fn record_statement_hash(
 
 /// The statement output's script for a record at `record_vout`, signed by
 /// `key_secret`, which must be the key the record names (a delegation's
-/// controller, a payout's signer):
+/// controller, a payout's signer), for a transaction built against the chain's
+/// tip `tip_height`:
 /// `OP_RETURN <"SEQREC"> <record_vout> <expiry_height> <signature(64)>`, both
 /// numbers minimal script numbers.
 ///
 /// The signature is BIP340 with no auxiliary randomness, so the same statement
 /// is built byte for byte wherever it is built. It covers everything but
 /// `record_vout`; a statement is valid for any transaction whose first input is
-/// `first_input` and which carries the record at `record_vout`, until it is
-/// mined or the chain passes `expiry_height`. Sign for a coin that is not the
-/// key's own only with a short expiry.
+/// `first_input` and which carries the record at `record_vout`, in any block at
+/// or below `expiry_height` until one is mined.
+///
+/// Refused here rather than at broadcast:
+///
+/// - a `tip_height` that is not a block height (0, or 500,000,000 and above,
+///   which is a time);
+/// - an `expiry_height` at or below the tip, which no block could mine, or more
+///   than [`RECORD_STATEMENT_MAX_EXPIRY_BLOCKS`] past it;
+/// - a `record_vout` above [`RECORD_STATEMENT_MAX_VOUT`], which the node reads
+///   as no statement;
+/// - a `genesis_hash` of a Liquid chain (mainnet, testnet, or the default
+///   regtest parameters), which no Sequentia node runs.
+///
+/// A statement for a coin that is not the key's own (input 0 another party's)
+/// must expire at most [`RECORD_STATEMENT_THIRD_PARTY_EXPIRY_BLOCKS`] past the
+/// tip: such a statement cannot be voided by its signer, and stays usable after
+/// the key has moved on until it expires. Every builder in the kit signs for the
+/// key's own coin, or for the record it spends, and uses
+/// [`record_statement_expiry`].
 pub fn record_statement_script(
+    key_secret: &SecretKey,
+    record_script: &Script,
+    genesis_hash: BlockHash,
+    first_input: OutPoint,
+    tip_height: u32,
+    expiry_height: u32,
+    record_vout: u32,
+) -> Result<Script, Error> {
+    if tip_height == 0 || tip_height >= LOCKTIME_THRESHOLD {
+        return Err(Error::Generic(format!(
+            "a statement needs the chain's height as its tip, not {tip_height}: it bounds the statement's expiry"
+        )));
+    }
+    if expiry_height <= tip_height {
+        return Err(Error::Generic(format!(
+            "an expiry of {expiry_height} is not above the tip {tip_height}, so no block could mine it; build the transaction again with the current tip"
+        )));
+    }
+    let ceiling = tip_height.saturating_add(RECORD_STATEMENT_MAX_EXPIRY_BLOCKS);
+    if expiry_height > ceiling {
+        return Err(Error::Generic(format!(
+            "an expiry of {expiry_height} is more than {RECORD_STATEMENT_MAX_EXPIRY_BLOCKS} blocks past the tip {tip_height}; the latest is {ceiling}"
+        )));
+    }
+    check_statement_genesis(genesis_hash)?;
+    sign_record_statement(
+        key_secret,
+        record_script,
+        genesis_hash,
+        first_input,
+        expiry_height,
+        record_vout,
+    )
+}
+
+/// Refuse a genesis no Sequentia chain has: Liquid's mainnet, testnet, and
+/// default regtest parameters, the last of which a network built without its
+/// own genesis (`ElementsParamsBuilder` with no `with_genesis_hash`) carries.
+/// A statement signed for one is refused by every Sequentia node.
+pub fn check_statement_genesis(genesis_hash: BlockHash) -> Result<(), Error> {
+    let liquid = [
+        lwk_common::Network::Liquid,
+        lwk_common::Network::TestnetLiquid,
+        lwk_common::Network::default_regtest(),
+    ];
+    match liquid.iter().find(|n| n.genesis_hash() == genesis_hash) {
+        Some(network) => Err(Error::Generic(format!(
+            "{genesis_hash} is the genesis of {}, not of a Sequentia chain: give the network its chain's genesis (getblockhash 0)",
+            network.as_str()
+        ))),
+        None => Ok(()),
+    }
+}
+
+/// [`record_statement_script`] without the tip: only the range checks the
+/// encoding itself needs.
+fn sign_record_statement(
     key_secret: &SecretKey,
     record_script: &Script,
     genesis_hash: BlockHash,
@@ -838,17 +936,32 @@ pub fn record_statement_script(
             "a statement's expiry must be a height from 1 to {RECORD_STATEMENT_MAX_EXPIRY}, not {expiry_height}"
         )));
     }
+    if record_vout > RECORD_STATEMENT_MAX_VOUT {
+        return Err(Error::Generic(format!(
+            "a statement names an output from 0 to {RECORD_STATEMENT_MAX_VOUT}, not {record_vout}"
+        )));
+    }
     let secp = Secp256k1::signing_only();
     let keypair = Keypair::from_secret_key(&secp, key_secret);
     let digest = record_statement_hash(genesis_hash, record_script, first_input, expiry_height);
     let signature = secp.sign_schnorr_no_aux_rand(&Message::from_digest(digest), &keypair);
-    Ok(Builder::new()
+    Ok(statement_bytes(
+        record_vout,
+        expiry_height,
+        &signature.serialize(),
+    ))
+}
+
+/// The statement's script around a signature, in the one encoding the node
+/// reads.
+fn statement_bytes(record_vout: u32, expiry_height: u32, signature: &[u8; 64]) -> Script {
+    Builder::new()
         .push_opcode(OP_RETURN)
         .push_slice(RECORD_STATEMENT_MARKER)
         .push_int(record_vout as i64)
         .push_int(expiry_height as i64)
-        .push_slice(&signature.serialize())
-        .into_script())
+        .push_slice(signature)
+        .into_script()
 }
 
 /// A record statement read back: `(record_vout, expiry_height, signature)`,
@@ -862,26 +975,19 @@ pub fn parse_record_statement(script: &Script) -> Option<(u32, u32, [u8; 64])> {
         return None;
     }
     let vout = match ins.next()?.ok()? {
-        Instruction::PushBytes(b) if b.is_empty() => 0,
+        Instruction::PushBytes([]) => 0,
         other => script_number(&other)?,
     };
     let expiry = script_number(&ins.next()?.ok()?)?;
     let sig: [u8; 64] = ins.next()?.ok()?.push_bytes()?.try_into().ok()?;
-    if ins.next().is_some() || vout > u32::MAX as i64 || expiry < 1 {
+    if ins.next().is_some() || vout > RECORD_STATEMENT_MAX_VOUT as i64 || expiry < 1 {
         return None;
     }
     if expiry > RECORD_STATEMENT_MAX_EXPIRY as i64 {
         return None;
     }
     let (vout, expiry) = (vout as u32, expiry as u32);
-    let canonical = Builder::new()
-        .push_opcode(OP_RETURN)
-        .push_slice(RECORD_STATEMENT_MARKER)
-        .push_int(vout as i64)
-        .push_int(expiry as i64)
-        .push_slice(&sig)
-        .into_script();
-    (canonical == *script).then_some((vout, expiry, sig))
+    (statement_bytes(vout, expiry, &sig) == *script).then_some((vout, expiry, sig))
 }
 
 /// The `P2WPKH` script of a compressed key: the kind of coin of the key a
@@ -1273,26 +1379,26 @@ pub(crate) mod tests {
             (16, 127, 76),
             (17, 128, 78),
             (2, RECORD_STATEMENT_MAX_EXPIRY, 79),
+            (RECORD_STATEMENT_MAX_VOUT, 32_768, 82),
         ] {
-            let script =
-                record_statement_script(&sk, &record, genesis, first, expiry, vout).unwrap();
+            let script = sign_record_statement(&sk, &record, genesis, first, expiry, vout).unwrap();
             assert_eq!(script.len(), len, "vout {vout} expiry {expiry}");
             assert_eq!(parse_record_statement(&script).unwrap().0, vout);
             assert_eq!(parse_record_statement(&script).unwrap().1, expiry);
             assert!(script.is_provably_unspendable());
         }
         assert_eq!(
-            record_statement_script(&sk, &record, genesis, first, 300_000, 0)
+            sign_record_statement(&sk, &record, genesis, first, 300_000, 0)
                 .unwrap()
                 .as_bytes()[..9],
             [0x6a, 0x06, b'S', b'E', b'Q', b'R', b'E', b'C', 0x00]
         );
-        assert!(record_statement_script(&sk, &record, genesis, first, 0, 0).is_err());
-        assert!(record_statement_script(&sk, &record, genesis, first, 1 << 31, 0).is_err());
+        assert!(sign_record_statement(&sk, &record, genesis, first, 0, 0).is_err());
+        assert!(sign_record_statement(&sk, &record, genesis, first, 1 << 31, 0).is_err());
         // The same statement wherever it is built.
         assert_eq!(
-            record_statement_script(&sk, &record, genesis, first, 9, 0).unwrap(),
-            record_statement_script(&sk, &record, genesis, first, 9, 0).unwrap()
+            sign_record_statement(&sk, &record, genesis, first, 9, 0).unwrap(),
+            sign_record_statement(&sk, &record, genesis, first, 9, 0).unwrap()
         );
         assert_eq!(record_statement_expiry(100), 244);
         assert_eq!(
@@ -1303,19 +1409,136 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn statement_names_only_an_index_the_node_reads() {
+        let (sk, pk) = key(15);
+        let record = crate::sequentia_delegation_script(&pk, &key(16).1);
+        let genesis = BlockHash::from_slice(&[1u8; 32]).unwrap();
+        let first = OutPoint::new(Txid::from_slice(&[2u8; 32]).unwrap(), 3);
+        let at = |vout| record_statement_script(&sk, &record, genesis, first, 100, 244, vout);
+        // The largest index is a four-byte script number; one more needs five,
+        // which the node reads as no statement.
+        assert!(at(RECORD_STATEMENT_MAX_VOUT).is_ok());
+        let e = at(RECORD_STATEMENT_MAX_VOUT + 1).unwrap_err().to_string();
+        assert!(e.contains("names an output from 0 to 2147483647"), "{e}");
+        assert!(at(u32::MAX).is_err());
+        // The parser refuses the five-byte form too, though it is otherwise
+        // the canonical encoding of 2^31.
+        let sig = [7u8; 64];
+        let five = statement_bytes(1 << 31, 244, &sig);
+        assert_eq!(five.len(), 82);
+        assert_eq!(parse_record_statement(&five), None);
+        let four = statement_bytes(RECORD_STATEMENT_MAX_VOUT, 244, &sig);
+        assert_eq!(
+            parse_record_statement(&four),
+            Some((RECORD_STATEMENT_MAX_VOUT, 244, sig))
+        );
+        // A five-byte expiry is refused the same way.
+        let mut five_expiry = statement_bytes(0, 1, &sig).to_bytes();
+        five_expiry.splice(9..10, [0x05, 0x00, 0x00, 0x00, 0x80, 0x00]);
+        assert_eq!(parse_record_statement(&Script::from(five_expiry)), None);
+    }
+
+    #[test]
+    fn statement_expiry_is_bounded_by_the_tip() {
+        let (sk, pk) = key(17);
+        let record = crate::sequentia_delegation_script(&pk, &key(18).1);
+        let genesis = BlockHash::from_slice(&[1u8; 32]).unwrap();
+        let first = OutPoint::new(Txid::from_slice(&[2u8; 32]).unwrap(), 3);
+        let sign =
+            |tip, expiry| record_statement_script(&sk, &record, genesis, first, tip, expiry, 0);
+        // The window is the next block to 10,080 blocks past the tip.
+        assert!(sign(1_000, 1_001).is_ok());
+        assert!(sign(1_000, 1_000 + RECORD_STATEMENT_MAX_EXPIRY_BLOCKS).is_ok());
+        let e = sign(1_000, 1_001 + RECORD_STATEMENT_MAX_EXPIRY_BLOCKS)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains("more than 10080 blocks past the tip 1000"),
+            "{e}"
+        );
+        assert!(sign(1_000, RECORD_STATEMENT_MAX_EXPIRY).is_err());
+        let e = sign(1_000, 1_000).unwrap_err().to_string();
+        assert!(
+            e.contains("no block could mine it; build the transaction again with the current tip"),
+            "{e}"
+        );
+        assert!(sign(1_000, 999).is_err());
+        // The tip is a block height: not 0 (no tip read), not a time.
+        for tip in [0, LOCKTIME_THRESHOLD, 1_700_000_000, u32::MAX] {
+            let e = sign(tip, tip.saturating_add(144)).unwrap_err().to_string();
+            assert!(
+                e.contains("needs the chain's height as its tip"),
+                "{tip}: {e}"
+            );
+        }
+        assert!(sign(LOCKTIME_THRESHOLD - 1, LOCKTIME_THRESHOLD + 143).is_ok());
+        // The kit's own window and the third-party window both fit.
+        assert!(sign(1_000, record_statement_expiry(1_000)).is_ok());
+        assert!(sign(1_000, 1_000 + RECORD_STATEMENT_THIRD_PARTY_EXPIRY_BLOCKS).is_ok());
+        assert_eq!(RECORD_STATEMENT_THIRD_PARTY_EXPIRY_BLOCKS, 12);
+        // Inside the window it is the tipless signer's statement, byte for byte.
+        assert_eq!(
+            sign(1_000, 1_144).unwrap(),
+            sign_record_statement(&sk, &record, genesis, first, 1_144, 0).unwrap()
+        );
+    }
+
+    #[test]
+    fn statement_refuses_a_liquid_genesis() {
+        let (sk, pk) = key(19);
+        let record = crate::sequentia_delegation_script(&pk, &key(20).1);
+        let first = OutPoint::new(Txid::from_slice(&[2u8; 32]).unwrap(), 3);
+        let sign = |genesis| record_statement_script(&sk, &record, genesis, first, 1_000, 1_144, 0);
+        for (network, name) in [
+            (lwk_common::Network::Liquid, "liquid"),
+            (lwk_common::Network::TestnetLiquid, "liquid-testnet"),
+            (lwk_common::Network::default_regtest(), "liquid-regtest"),
+            // A custom network given no genesis takes the default regtest one.
+            (
+                lwk_common::Network::CustomElements(
+                    lwk_common::ElementsParamsBuilder::new()
+                        .with_policy_asset(AssetId::from_slice(&[9u8; 32]).unwrap())
+                        .build()
+                        .unwrap(),
+                ),
+                "liquid-regtest",
+            ),
+        ] {
+            let e = sign(network.genesis_hash()).unwrap_err().to_string();
+            assert!(
+                e.contains(&format!(
+                    "is the genesis of {name}, not of a Sequentia chain"
+                )),
+                "{e}"
+            );
+        }
+        assert!(sign(lwk_common::Network::sequentia_testnet().genesis_hash()).is_ok());
+    }
+
+    #[test]
     fn statement_hash_commits_to_every_field_but_the_index() {
-        let (_, pk) = key(12);
+        let (sk, pk) = key(12);
         let record = crate::sequentia_delegation_script(&pk, &key(13).1);
         let other = crate::sequentia_delegation_script(&pk, &key(14).1);
         let g = BlockHash::from_slice(&[1u8; 32]).unwrap();
         let g2 = BlockHash::from_slice(&[4u8; 32]).unwrap();
         let o = OutPoint::new(Txid::from_slice(&[2u8; 32]).unwrap(), 3);
         let o2 = OutPoint::new(Txid::from_slice(&[2u8; 32]).unwrap(), 4);
+        let o3 = OutPoint::new(Txid::from_slice(&[5u8; 32]).unwrap(), 3);
         let h = record_statement_hash(g, &record, o, 50);
         assert_ne!(h, record_statement_hash(g2, &record, o, 50));
         assert_ne!(h, record_statement_hash(g, &other, o, 50));
         assert_ne!(h, record_statement_hash(g, &record, o2, 50));
+        assert_ne!(h, record_statement_hash(g, &record, o3, 50));
         assert_ne!(h, record_statement_hash(g, &record, o, 51));
+        // The index is outside the signature: two statements naming different
+        // outputs carry the same one.
+        let sig_of = |vout| {
+            parse_record_statement(&sign_record_statement(&sk, &record, g, o, 50, vout).unwrap())
+                .unwrap()
+                .2
+        };
+        assert_eq!(sig_of(0), sig_of(5));
     }
 
     /// The scriptSig is exactly one minimal push of a low-S DER signature with

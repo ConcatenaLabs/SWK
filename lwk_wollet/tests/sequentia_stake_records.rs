@@ -33,12 +33,20 @@
 //! signed the legacy way (the second-generation signature refused); at it the
 //! reclaim is signed the second-generation way (the legacy one refused).
 //!
-//! Each test then runs `lwk_wasm/tests/node/stake_records.js`, which builds
-//! every confirmed transaction again through the wasm bindings, from the recipe
-//! a browser wallet would pass, and must get it byte for byte. That half needs
-//! `node` and the wasm package built for node.js, linked as `lwk_node` in
-//! `lwk_wasm/tests/node/node_modules` (`lwk_wasm/README.md`); without the
-//! package it is skipped with a line saying so.
+//! `record_statements_in_blocks` creates and moves a record with its statement
+//! (one of 78 bytes among them, the length every testnet statement has), and
+//! refuses each wrong statement; `statements_below_the_height` confirms the
+//! forms with and without a statement below the stake-authorization height;
+//! `record_from_before_the_rule_moved_in_its_first_block` moves a record made
+//! with no statement in the first block that needs one.
+//!
+//! The first two tests then run `lwk_wasm/tests/node/stake_records.js`, which
+//! builds every confirmed transaction again through the wasm bindings, from the
+//! recipe a browser wallet would pass, and must get it byte for byte; checks
+//! what the bindings refuse to sign; and measures each transaction as the node
+//! does. That half needs `node` and the wasm package built for node.js, linked
+//! as `lwk_node` in `lwk_wasm/tests/node/node_modules` (`lwk_wasm/README.md`);
+//! without the package those tests fail.
 //!
 //! Needs `SEQUENTIAD_EXEC` (or `ELEMENTSD_EXEC`) pointing at a `sequentiad`:
 //!
@@ -769,19 +777,44 @@ fn wasm_case(what: &str, fun: &str, mut recipe: Json, raw: &str, signing: Option
 }
 
 /// The wasm half: `lwk_wasm/tests/node/stake_records.js` builds every case
-/// through the bindings and must get the transaction the node confirmed. It
-/// needs `node` and the wasm package built for node.js, linked as `lwk_node`
-/// in `lwk_wasm/tests/node/node_modules` (`lwk_wasm/README.md`); without them
-/// this half does not run, and says so.
-fn wasm_half(name: &str, node: &Node, kit: &Kit, cases: Vec<Json>, signing: Vec<Json>) {
+/// through the bindings and must get the transaction the node confirmed, and
+/// measures every case and each of `extra` (`(what, raw hex)`) as the node's
+/// `decoderawtransaction` does. It needs `node` and the wasm package built for
+/// node.js, linked as `lwk_node` in `lwk_wasm/tests/node/node_modules`
+/// (`lwk_wasm/README.md`); without them the test fails, since a half that
+/// cannot run must not pass.
+fn wasm_half(
+    name: &str,
+    node: &Node,
+    kit: &Kit,
+    cases: Vec<Json>,
+    signing: Vec<Json>,
+    extra: Vec<(&str, String)>,
+) {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../lwk_wasm/tests/node");
-    if !dir.join("node_modules/lwk_node").exists() {
-        println!(
-            "WASM HALF NOT RUN: no lwk_node package in {}/node_modules",
-            dir.display()
-        );
-        return;
-    }
+    assert!(
+        dir.join("node_modules/lwk_node").exists(),
+        "the wasm half needs the node.js package linked as lwk_node in {}/node_modules \
+         (lwk_wasm/README.md, \"Build for nodejs\")",
+        dir.display()
+    );
+    let mut measured: Vec<(String, String)> = cases
+        .iter()
+        .map(|c| {
+            (
+                c["what"].as_str().unwrap().to_string(),
+                c["raw_hex"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect();
+    measured.extend(extra.into_iter().map(|(w, h)| (w.to_string(), h)));
+    let sizes: Vec<Json> = measured
+        .into_iter()
+        .map(|(what, raw_hex)| {
+            let d = node.rpc("decoderawtransaction", json!([raw_hex]));
+            json!({"what": what, "raw_hex": raw_hex, "vsize": d["vsize"], "weight": d["weight"]})
+        })
+        .collect();
     let fixture = json!({
         "policy_asset": kit.asset().to_string(),
         "genesis_hash": node.rpc("getblockhash", json!([0])),
@@ -790,6 +823,7 @@ fn wasm_half(name: &str, node: &Node, kit: &Kit, cases: Vec<Json>, signing: Vec<
         "unbond_script": lwk_wollet::sequentia_unbond_script(&kit.staker).as_bytes().to_hex(),
         "signing": signing,
         "cases": cases,
+        "sizes": sizes,
     });
     let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("{name}.json"));
     std::fs::write(&path, serde_json::to_string_pretty(&fixture).unwrap()).unwrap();
@@ -894,6 +928,7 @@ fn records_from_block_one() {
         "bad-delegation-unauthorized",
         "bad-delegation-unauthorized",
     );
+    let join_payment = hex_of(&pay);
     let pay_id = node.send(&hex_of(&pay));
     assert_eq!(node.send(&create_raw), create_id);
     wasm.push(wasm_case(
@@ -1249,7 +1284,14 @@ fn records_from_block_one() {
         json!({"tip": 162_998, "v2_height": 163_000, "expect": "legacy"}),
         json!({"tip": 162_999, "v2_height": 163_000, "expect": "segwitV0"}),
     ];
-    wasm_half("stake_records_block_one", &node, &kit, wasm, signing);
+    wasm_half(
+        "stake_records_block_one",
+        &node,
+        &kit,
+        wasm,
+        signing,
+        vec![("payment to the staking key", join_payment)],
+    );
 }
 
 #[test]
@@ -1404,7 +1446,7 @@ fn records_across_the_fork_height() {
         json!({"tip": FORK - 2, "v2_height": FORK, "expect": "legacy"}),
         json!({"tip": FORK - 1, "v2_height": FORK, "expect": "segwitV0"}),
     ];
-    wasm_half("stake_records_fork", &node, &kit, wasm, signing);
+    wasm_half("stake_records_fork", &node, &kit, wasm, signing, vec![]);
 }
 
 /// `tx` with its statement (output 1) replaced by `statement`, or removed when
@@ -1446,8 +1488,14 @@ fn wrong_statements_refused(
     let genesis = kit.genesis();
     let expiry = record_statement_expiry(node.tip());
     let (stranger, _) = random_key();
+    // Signed as a wallet at the node's tip would sign it; the expired one as
+    // a wallet one block behind.
+    let tip = node.tip();
+    let sign_at = |tip, key: &SecretKey, script: &Script, genesis, expiry| {
+        record_statement_script(key, script, genesis, first, tip, expiry, 0).unwrap()
+    };
     let sign = |key: &SecretKey, script: &Script, genesis, expiry| {
-        record_statement_script(key, script, genesis, first, expiry, 0).unwrap()
+        sign_at(tip, key, script, genesis, expiry)
     };
     let other_chain = BlockHash::from_byte_array([7u8; 32]);
     let cases: Vec<(&str, Option<Script>, &str)> = vec![
@@ -1469,7 +1517,7 @@ fn wrong_statements_refused(
         ),
         (
             "a statement that expired at the tip",
-            Some(sign(&kit.staker_secret, record, genesis, node.tip())),
+            Some(sign_at(tip - 1, &kit.staker_secret, record, genesis, tip)),
             "bad-record-auth-expired",
         ),
     ];
@@ -1497,7 +1545,13 @@ fn wrong_statements_refused(
     // The boundary: a statement expiring at the very block it enters is valid.
     let last = with_statement(
         good,
-        Some(sign(&kit.staker_secret, record, genesis, node.tip() + 1)),
+        Some(sign_at(
+            node.tip(),
+            &kit.staker_secret,
+            record,
+            genesis,
+            node.tip() + 1,
+        )),
         resign,
     );
     node.block_verdicts(producer, &[vec![last]])[0]
@@ -1755,6 +1809,63 @@ fn record_statements_in_blocks() {
         "join {join_id} with its payment {pay_id} in block {}",
         node.tip()
     );
+
+    // --- A 78-byte statement: an expiry of 32,768 or more -----------------
+    // On the testnet every expiry is a three-byte number, and the statement
+    // one byte longer than at these heights. A wallet whose tip is 22,688 may
+    // sign up to 32,768 (10,080 blocks on); the statement is that wallet's,
+    // put on a move built here.
+    let signing = kit.signing(&node, 1);
+    let (move_raw, _) = build_delegation_spend_tx(&DelegationSpendPlan {
+        record_txid: join_id,
+        record_vout: 0,
+        record_value: RECORD,
+        asset,
+        current_signer: pool_p.clone(),
+        controller_secret: kit.staker_secret,
+        rotate_to: Some(pool_q.clone()),
+        reclaim_spk: Script::new(),
+        fee_atoms: FEE,
+        dust_floor: 1_000,
+        locktime: node.tip(),
+        signing,
+        genesis_hash: kit.genesis(),
+        expiry_height: record_statement_expiry(node.tip()),
+    })
+    .unwrap();
+    let joined = sequentia_delegation_script(&staker, &pool_p);
+    let long = record_statement_script(
+        &secret,
+        &new_record,
+        kit.genesis(),
+        OutPoint::new(join_id, 0),
+        32_768 - lwk_wollet::RECORD_STATEMENT_MAX_EXPIRY_BLOCKS,
+        32_768,
+        0,
+    )
+    .unwrap();
+    assert_eq!(long.len(), 78);
+    let short_move = decode(&move_raw);
+    assert_eq!(short_move.output[1].script_pubkey.len(), 77);
+    let long_move = with_statement(&short_move, Some(long), &move |t: &mut Transaction| {
+        sign_stake_record_input(t, 0, &joined, Value::Explicit(RECORD), &secret, signing).unwrap();
+    });
+    let long_id = node.send(&hex_of(&long_move));
+    assert!(node.produce(&producer).contains(&long_id));
+    assert_eq!(
+        node.rpc("getdelegationinfo", json!([]))[&staker_hex],
+        json!(pool_q.to_hex()),
+        "the move with a 78-byte statement is in force"
+    );
+    println!(
+        "SIZE move with a 78-byte statement (expiry 32,768): {} vB ({} WU), with a 77-byte one {} vB ({} WU); \
+         move {long_id} in block {}",
+        vsize(&long_move),
+        long_move.weight(),
+        vsize(&short_move),
+        short_move.weight(),
+        node.tip()
+    );
 }
 
 #[test]
@@ -1904,4 +2015,149 @@ fn statements_below_the_height() {
         "below the height: create with a statement {new_id} in block {}",
         node.tip()
     );
+}
+
+#[test]
+fn record_from_before_the_rule_moved_in_its_first_block() {
+    let (producer_sk, producer_pub) = random_key();
+    let producer = wif(&producer_sk);
+    // Statements from block 20: the record is created below it, and moved in
+    // block 20 itself.
+    const RULE: u32 = 20;
+    let mut node = Node::start(
+        "stake_records_first_rule_block",
+        chain_args(&producer_pub, &[&format!("-posstakeauthheight={RULE}")]),
+    );
+    let mut kit = Kit::new(&node);
+    fund(&mut node, &mut kit, &producer);
+    let asset = kit.asset();
+    let staker = kit.staker.clone();
+    let staker_hex = staker.to_hex();
+    let secret = kit.staker_secret;
+    let (_, pool_p) = random_key();
+    let (_, pool_q) = random_key();
+
+    // A record made the old way, with no statement, below the rule.
+    let pay =
+        kit.pset_tx(TxBuilder::new(kit.network).add_record_authorization(&staker, RECORD + FEE));
+    let (coin_vout, coin_value) = find_key_coins(&pay, &staker, asset)[0];
+    let old = with_statement(
+        &decode(
+            &build_delegation_create_tx(&DelegationCreatePlan {
+                coin_txid: pay.txid(),
+                coin_vout,
+                coin_value,
+                asset,
+                controller_secret: secret,
+                signer: pool_p.clone(),
+                record_value: RECORD,
+                change_spk: Script::new(),
+                fee_atoms: FEE,
+                dust_floor: 1_000,
+                locktime: node.tip(),
+                genesis_hash: kit.genesis(),
+                expiry_height: record_statement_expiry(node.tip()),
+            })
+            .unwrap()
+            .0,
+        ),
+        None,
+        &move |t: &mut Transaction| sign_key_coin_input(t, 0, coin_value, &secret).unwrap(),
+    );
+    assert!(old
+        .output
+        .iter()
+        .all(|o| parse_record_statement(&o.script_pubkey).is_none()));
+    let pay_id = node.send(&hex_of(&pay));
+    let old_id = node.send(&hex_of(&old));
+    let block = node.produce(&producer);
+    assert!(block.contains(&pay_id) && block.contains(&old_id));
+    let created_at = node.tip();
+    assert!(created_at < RULE - 2, "the record is made below the rule");
+    assert_eq!(
+        node.rpc("getdelegationinfo", json!([]))[&staker_hex],
+        json!(pool_p.to_hex())
+    );
+    println!("record {old_id} with no statement in block {created_at}");
+    while node.tip() < RULE - 2 {
+        node.produce(&producer);
+    }
+
+    // The kit's move, and the same move with no statement, built at RULE - 2.
+    let signing = kit.signing(&node, 1);
+    let (move_raw, move_id) = build_delegation_spend_tx(&DelegationSpendPlan {
+        record_txid: old_id,
+        record_vout: 0,
+        record_value: RECORD,
+        asset,
+        current_signer: pool_p.clone(),
+        controller_secret: secret,
+        rotate_to: Some(pool_q.clone()),
+        reclaim_spk: Script::new(),
+        fee_atoms: FEE,
+        dust_floor: 1_000,
+        locktime: node.tip(),
+        signing,
+        genesis_hash: kit.genesis(),
+        expiry_height: record_statement_expiry(node.tip()),
+    })
+    .unwrap();
+    let kit_move = decode(&move_raw);
+    let record = sequentia_delegation_script(&staker, &pool_p);
+    let bare = with_statement(&kit_move, None, &move |t: &mut Transaction| {
+        sign_stake_record_input(t, 0, &record, Value::Explicit(RECORD), &secret, signing).unwrap()
+    });
+
+    // In the last block below the rule the move needs no statement ...
+    node.block_verdicts(&producer, &[vec![bare.clone()]])[0]
+        .clone()
+        .expect("below the rule a move needs no statement");
+    assert_eq!(node.tip(), RULE - 1);
+    println!("a move with no statement is valid in block {}", RULE - 1);
+    // ... and in the rule's first block it does: the mempool and the block
+    // refuse it, and the same block carrying the kit's move is valid.
+    refused_everywhere(
+        &node,
+        &producer,
+        &bare,
+        &[&kit_move],
+        &format!("a move with no statement in block {RULE}"),
+        "bad-record-auth",
+        "bad-record-auth",
+    );
+    // That check left an empty block at RULE; take it back and mine the
+    // kit's move in block RULE itself.
+    let empty = node.rpc("getbestblockhash", json!([]));
+    assert_eq!(node.tip(), RULE);
+    node.rpc("invalidateblock", json!([empty]));
+    assert_eq!(node.tip(), RULE - 1);
+    assert_eq!(node.send(&move_raw), move_id);
+    // The producer signed the block taken back, and signs no other at that
+    // height until its wait for that block's certificate has run out (under a
+    // second); then it produces the block with the move.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        match node.try_rpc("generateposblock", json!([producer])) {
+            Ok(_) => break,
+            Err(e) if e.contains("signs no other block there") && Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(250))
+            }
+            Err(e) => panic!("generateposblock: {e}"),
+        }
+    }
+    assert_eq!(node.tip(), RULE, "mined in the rule's first block");
+    let best = node.rpc("getbestblockhash", json!([]));
+    assert!(
+        node.rpc("getblock", json!([best, 1]))["tx"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(move_id.to_string())),
+        "the block at {RULE} carries the move"
+    );
+    assert_eq!(
+        node.rpc("getdelegationinfo", json!([]))[&staker_hex],
+        json!(pool_q.to_hex()),
+        "the record made before the rule now names the new pool"
+    );
+    println!("the kit's move {move_id} of a record made before the rule in block {RULE}, the rule's first");
 }

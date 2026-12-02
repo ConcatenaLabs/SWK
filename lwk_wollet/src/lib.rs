@@ -197,13 +197,14 @@ pub use crate::sequentia_delegation::{
 };
 #[cfg(feature = "sequentia")]
 pub use crate::sequentia_stake_records::{
-    build_record_create_tx, build_unbond_claim_tx, build_unbond_tx, parse_record_statement,
-    parse_stake_script, parse_unbond_script, pos_records_v2_height, record_statement_expiry,
-    record_statement_hash, record_statement_script, sequentia_unbond_script, sign_key_coin_input,
-    sign_stake_record_input, stake_record_sighash, ParsedStakeScript, RecordCreatePlan,
-    StakeOutput, StakeRecordSigning, UnbondClaimPlan, UnbondPlan, UnbondingOutput,
-    RECORD_STATEMENT_EXPIRY_BLOCKS, RECORD_STATEMENT_MAX_EXPIRY,
-    SEQUENTIA_TESTNET_POS_RECORDS_V2_HEIGHT,
+    build_record_create_tx, build_unbond_claim_tx, build_unbond_tx, check_statement_genesis,
+    parse_record_statement, parse_stake_script, parse_unbond_script, pos_records_v2_height,
+    record_statement_expiry, record_statement_hash, record_statement_script,
+    sequentia_unbond_script, sign_key_coin_input, sign_stake_record_input, stake_record_sighash,
+    ParsedStakeScript, RecordCreatePlan, StakeOutput, StakeRecordSigning, UnbondClaimPlan,
+    UnbondPlan, UnbondingOutput, RECORD_STATEMENT_EXPIRY_BLOCKS, RECORD_STATEMENT_MAX_EXPIRY,
+    RECORD_STATEMENT_MAX_EXPIRY_BLOCKS, RECORD_STATEMENT_MAX_VOUT,
+    RECORD_STATEMENT_THIRD_PARTY_EXPIRY_BLOCKS, SEQUENTIA_TESTNET_POS_RECORDS_V2_HEIGHT,
 };
 #[cfg(feature = "sequentia")]
 pub use crate::staking_rewards::{

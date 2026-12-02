@@ -60,9 +60,51 @@ assert.throws(() => lwk.buildDelegationSpendTx({
 }, network), /chain tip is needed/);
 // A statement that has already expired could never be mined.
 const join = fx.cases.find(c => c.fn === 'buildDelegationCreateTx');
-if (join) {
-    assert.throws(() => lwk.buildDelegationCreateTx({
-        mnemonic: fx.mnemonic, ...join.recipe, expiryHeight: join.recipe.locktime,
-    }, network), /has passed/);
+const move = fx.cases.find(c => c.fn === 'buildDelegationSpendTx' && c.recipe.rotateTo);
+let refusals = 0;
+const refused = (fn, recipe, net, pattern, what) => {
+    assert.throws(() => lwk[fn]({ mnemonic: fx.mnemonic, ...recipe }, net), pattern, what);
+    console.log(`stake_records: ${fn} refuses ${what}`);
+    refusals++;
+};
+for (const c of [join, move].filter(Boolean)) {
+    const tip = c.recipe.locktime;
+    refused(c.fn, { ...c.recipe, expiryHeight: tip }, network,
+        /has passed: the next block is \d+; build the transaction again with the current tip/,
+        'an expiry at the tip');
+    // The ceiling: 10,080 blocks past the tip, as the node signs for at most.
+    refused(c.fn, { ...c.recipe, expiryHeight: tip + 10081 }, network,
+        /more than 10080 blocks past the tip/, 'an expiry 10,081 blocks past the tip');
+    const atCeiling = lwk[c.fn]({ mnemonic: fx.mnemonic, ...c.recipe, expiryHeight: tip + 10080 }, network);
+    assert.strictEqual(atCeiling.expiryHeight, tip + 10080, `${c.what}: the ceiling itself`);
+    refused(c.fn, { ...c.recipe, expiryHeight: 2147483647 }, network,
+        /more than 10080 blocks past the tip/, 'the largest expiry');
+    // A time lock is not the chain's height.
+    refused(c.fn, { ...c.recipe, locktime: 1700000000 }, network,
+        /is a time, not the chain's height: the chain tip is needed/, 'a time locktime as the tip');
+    refused(c.fn, { ...c.recipe, tipHeight: 500000000 }, network,
+        /is a time, not the chain's height: the chain tip is needed/, 'a tipHeight of 500,000,000');
+    // A network with Liquid's regtest genesis, which Network.regtest gives.
+    refused(c.fn, c.recipe, lwk.Network.regtest(new lwk.AssetId(fx.policy_asset)),
+        /is the genesis of liquid-regtest, not of a Sequentia chain/, 'Network.regtest');
 }
-console.log(`stake_records: ${n} transactions built by the bindings, each the one the node confirmed`);
+// The payment that funds a join is refused on that network too, before
+// anything is signed, so it cannot go out without its record.
+if (join) {
+    const liquid = lwk.Network.regtest(new lwk.AssetId(fx.policy_asset));
+    const wallet = new lwk.Wollet(liquid, signer.wpkhSlip77Descriptor());
+    assert.throws(() => new lwk.TxBuilder(liquid).addRecordAuthorization(fx.staker, 102000n).finish(wallet),
+        /is the genesis of liquid-regtest, not of a Sequentia chain/);
+    console.log('stake_records: addRecordAuthorization refuses Network.regtest at finish');
+    refusals++;
+}
+console.log(`stake_records: ${n} transactions built by the bindings, each the one the node confirmed; ${refusals} refusals`);
+
+// Each transaction's size, as the node's decoderawtransaction gives it.
+for (const s of fx.sizes) {
+    const tx = new lwk.Transaction(s.raw_hex);
+    assert.strictEqual(tx.vsize(), s.vsize, `${s.what}: vsize`);
+    assert.strictEqual(tx.weight(), s.weight, `${s.what}: weight`);
+    console.log(`stake_records: ${s.what} measures ${tx.vsize()} vB (${tx.weight()} WU), as the node says`);
+}
+assert(fx.sizes.length > 0, 'no sizes to check');

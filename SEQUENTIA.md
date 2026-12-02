@@ -351,10 +351,25 @@ Changes by file:
     order. The index is outside the signature. The statement is valid only in
     a block at or below its expiry: `record_statement_expiry()` gives 144
     blocks past the tip (`RECORD_STATEMENT_EXPIRY_BLOCKS`), as the node wallet
-    signs its own. A transaction not mined by then is refused for good
-    (`bad-record-auth-expired`) and must be built again, not re-broadcast.
-    Below the height the node ignores the statement, so the kit always signs
-    one. It adds 490 weight units (122.5 vbytes) to a transaction whose
+    signs its own. `record_statement_script()` takes the tip (the builders
+    pass their `locktime`, which must be the chain's height) and refuses an
+    expiry at or below it or more than 10,080 blocks past it
+    (`RECORD_STATEMENT_MAX_EXPIRY_BLOCKS`, the most the node's
+    `getrecordauthorization` signs for), a tip that is 0 or a time, an index
+    above 2^31-1 (`RECORD_STATEMENT_MAX_VOUT`, past which the node reads no
+    statement; `parse_record_statement()` refuses it too), and a Liquid
+    genesis (`check_statement_genesis()`), which a network built without its
+    own genesis carries; `TxBuilder::add_record_authorization()` refuses that
+    genesis as well, when the payment is built. The kit signs only for the
+    key's own coin or the record it spends; a statement for another party's
+    coin stays usable after the key has moved on, until it expires, and must
+    be given at most `RECORD_STATEMENT_THIRD_PARTY_EXPIRY_BLOCKS` (12, the
+    node's default for one). A transaction not mined by its expiry is refused
+    while the chain is past it (`bad-record-auth-expired`); build it again
+    with the current tip rather than re-broadcasting it. The rebuilt
+    transaction spends the same coin, so if a reorganization brings the chain
+    back below the old expiry at most one of the two is mined. Below the
+    height the node ignores the statement, so the kit always signs one. It adds 490 weight units (122.5 vbytes) to a transaction whose
     expiry is 32,768 or more, as on the testnet, and 486 (121.5 vbytes) below:
     on an `elementsregtest` chain a join (the record from the staking key's
     coin, no change) measures 368 to 369 vbytes and a move 411 to 412, the
@@ -596,14 +611,18 @@ Changes by file:
   creates and moves a record, each with its statement, and refuses each
   wrong statement (none, another key's, one over another script, one over
   another chain, an expired one); `statements_below_the_height` confirms the
-  forms with and without a statement below the stake-authorization height.
+  forms with and without a statement below the stake-authorization height;
+  `record_from_before_the_rule_moved_in_its_first_block` moves a record made
+  with no statement in the first block that needs one, where the same move
+  with no statement is refused. `record_statements_in_blocks` also mines a
+  move whose statement has an expiry of 32,768 (78 bytes, as on the testnet).
   Each wrong case (a record from wallet coins alone, a spend signed for the
   other generation, a claim before the unbonding depth, a wrong statement) is
   refused by the mempool and by a block (`testproposedblock` on the node's own
   next block with the transaction added), which accepts the right one. It
   needs `SEQUENTIAD_EXEC`, takes its ports from `TEST_RUNNER_PORT_MIN` upwards
-  when that is set, and runs `lwk_wasm/tests/node/stake_records.js` when the
-  node package is linked.
+  when that is set, and runs `lwk_wasm/tests/node/stake_records.js`, so it
+  also needs the node package linked, and fails without it.
 - `examples/rescue_test.rs`: live functional test of bump/replace/CPFP against
   the testnet (needs a funded wallet).
 
@@ -827,16 +846,22 @@ The fork is not published to npm; consumers build `pkg/` with `wasm-pack`.
   `parseDelegationScript`, `findDelegationRecords`, `buildDelegationCreateTx`,
   `buildDelegationSpendTx`, `stakeRecordSigning`. The builders take the chain
   tip (`tipHeight`, defaulting to `locktime`) and sign for the block after it.
-  A join and a move sign the staking key's statement over the new record for
-  the network's genesis, valid up to `expiryHeight` (default 144 blocks past
-  the tip), and return that `expiryHeight`: past it the transaction can never
-  be mined and must be built again rather than re-broadcast.
+  The tip must be a block height: a `tipHeight`, or a `locktime` standing in
+  for it, of 500,000,000 or more is a time and refused. A join and a move sign
+  the staking key's statement over the new record for the network's genesis
+  (refused for a Liquid genesis, which `Network.regtest` and
+  `Network.regtestDefault` carry: a custom chain takes
+  `Network.regtestWithGenesis`), valid up to `expiryHeight` (default 144
+  blocks past the tip, at most 10,080), and return that `expiryHeight`. Past
+  it the node refuses the transaction: build it again with the current tip
+  rather than re-broadcasting it.
 - `src/sequentia_stake_records.rs`: `buildUnbondTx` and `buildUnbondClaimTx`
   (the two steps of unbonding), `sequentiaUnbondScript`, `unbondFeeCap`.
 - `tests/node/stake_records.js`: the wasm half of
   `lwk_wollet/tests/sequentia_stake_records.rs`: every recipe the test's
   confirmed transactions came from, through the bindings, must give the same
-  transaction byte for byte.
+  transaction byte for byte, and `Transaction.vsize()` and `weight()` must
+  give each one's size as the node's `decoderawtransaction` does.
 - `src/blockdata/transaction.rs`: `Transaction.vsize()` and `weight()`, the
   sizes a fee rate is counted against, as the node's `decoderawtransaction`
   reports them, so a wallet sizes a fee from the transaction it built.

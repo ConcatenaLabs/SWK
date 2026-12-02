@@ -612,6 +612,12 @@ pub struct TxBuilder {
     #[cfg(feature = "sequentia")]
     avoid_utxos: Vec<OutPoint>,
 
+    /// Sequentia: the transaction pays a key for a record
+    /// ([`TxBuilder::add_record_authorization`]), whose statement must be signed
+    /// for this network's genesis.
+    #[cfg(feature = "sequentia")]
+    record_authorization: bool,
+
     // LiquiDEX fields
     is_liquidex_make: bool,
     liquidex_proposals: Vec<LiquidexProposal<Validated>>,
@@ -640,6 +646,8 @@ impl TxBuilder {
             enable_rbf: true,
             #[cfg(feature = "sequentia")]
             avoid_utxos: vec![],
+            #[cfg(feature = "sequentia")]
+            record_authorization: false,
             is_liquidex_make: false,
             liquidex_proposals: vec![],
         }
@@ -812,8 +820,14 @@ impl TxBuilder {
     /// ([`crate::build_delegation_create_tx`]). Pay the record's value plus
     /// the fee of that transaction, and spend the coin straight away; the two
     /// transactions are mined together.
+    ///
+    /// The record needs the key's statement, signed for this network's genesis,
+    /// so the transaction is refused when it is built on a network with a
+    /// Liquid genesis ([`crate::check_statement_genesis`]): the payment would
+    /// go out and the record could never follow it.
     #[cfg(feature = "sequentia")]
     pub fn add_record_authorization(mut self, pubkey: &[u8], satoshi: u64) -> Self {
+        self.record_authorization = true;
         let asset = *self.network().policy_asset();
         self.recipients.push(Recipient {
             satoshi,
@@ -1456,6 +1470,10 @@ impl TxBuilder {
     }
 
     fn finish_inner(self, wollet: &Wollet) -> Result<BuiltTx, Error> {
+        #[cfg(feature = "sequentia")]
+        if self.record_authorization {
+            crate::sequentia_stake_records::check_statement_genesis(self.network().genesis_hash())?;
+        }
         if self.is_liquidex_make {
             return self.finish_liquidex_make(wollet);
         } else if !self.liquidex_proposals.is_empty() {
@@ -2816,6 +2834,43 @@ mod data_output_tests {
             .add_data_output(&[0u8; 81], asset(FEE))
             .unwrap_err();
         assert!(e.to_string().contains("at most 80 bytes"), "{e}");
+    }
+
+    #[test]
+    fn record_authorization_refuses_a_liquid_genesis() {
+        let w = wollet();
+        let key = [2u8; 33];
+        // A network built with no genesis of its own carries Liquid's regtest
+        // one, which no Sequentia node runs: the payment is refused before
+        // anything is signed, since its record's statement could never be.
+        let e = TxBuilder::new(crate::Network::default_regtest())
+            .add_record_authorization(&key, 101_000)
+            .finish(&w)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("is the genesis of liquid-regtest"), "{e}");
+        // With the chain's own genesis the same payment gets past that check
+        // (and stops only because this wallet holds no Sequence token).
+        let own = crate::Network::CustomElements(
+            lwk_common::ElementsParamsBuilder::new()
+                .with_genesis_hash(elements::BlockHash::from_byte_array([7u8; 32]))
+                .build()
+                .unwrap(),
+        );
+        let e = TxBuilder::new(own)
+            .add_record_authorization(&key, 101_000)
+            .finish(&w)
+            .unwrap_err()
+            .to_string();
+        assert!(!e.contains("genesis"), "{e}");
+        // A payment with no record is not concerned.
+        let e = TxBuilder::new(crate::Network::default_regtest())
+            .add_data_output(&[1u8; 4], asset(FEE))
+            .unwrap()
+            .finish(&w)
+            .map(|_| String::new())
+            .unwrap_or_else(|e| e.to_string());
+        assert!(!e.contains("genesis"), "{e}");
     }
 
     /// The dust figure for each kind of change script, as a node at its default dust relay fee

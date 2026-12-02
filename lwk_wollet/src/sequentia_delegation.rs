@@ -129,7 +129,10 @@ pub struct DelegationSpendPlan {
     /// with barely more than the floor has nothing left after one fee, so this
     /// is a reachable refusal rather than a theoretical one. 0 disables it.
     pub dust_floor: u64,
-    /// nLockTime, normally the current tip (anti-fee-sniping).
+    /// nLockTime, normally the current tip (anti-fee-sniping). A re-point's
+    /// statement is bounded by it as the tip
+    /// ([`crate::sequentia_stake_records::record_statement_script`]), so for a
+    /// re-point it must be the chain's height, above 0.
     pub locktime: u32,
     /// The signature the next block wants
     /// ([`StakeRecordSigning::for_next_block`]).
@@ -139,7 +142,9 @@ pub struct DelegationSpendPlan {
     pub genesis_hash: BlockHash,
     /// The last block height the new record's statement may be mined in,
     /// normally [`crate::sequentia_stake_records::record_statement_expiry`] of
-    /// the tip. Unused by a reclaim.
+    /// the tip, and at most
+    /// [`crate::sequentia_stake_records::RECORD_STATEMENT_MAX_EXPIRY_BLOCKS`]
+    /// past it. Unused by a reclaim.
     pub expiry_height: u32,
 }
 
@@ -214,6 +219,7 @@ pub fn build_delegation_spend_tx(plan: &DelegationSpendPlan) -> Result<(String, 
                 &new_record,
                 plan.genesis_hash,
                 tx.input[0].previous_output,
+                plan.locktime,
                 plan.expiry_height,
                 0,
             )?);
@@ -276,13 +282,16 @@ pub struct DelegationCreatePlan {
     /// The dust floor the record and any change must clear to relay. 0
     /// disables it.
     pub dust_floor: u64,
-    /// nLockTime, normally the current tip.
+    /// nLockTime: the chain's tip height, above 0, which bounds the record's
+    /// statement ([`crate::sequentia_stake_records::RecordCreatePlan::locktime`]).
     pub locktime: u32,
     /// The chain's genesis hash, which the record's statement signs.
     pub genesis_hash: BlockHash,
     /// The last block height the record's statement may be mined in,
     /// normally [`crate::sequentia_stake_records::record_statement_expiry`] of
-    /// the tip.
+    /// the tip, and at most
+    /// [`crate::sequentia_stake_records::RECORD_STATEMENT_MAX_EXPIRY_BLOCKS`]
+    /// past it.
     pub expiry_height: u32,
 }
 
@@ -789,6 +798,59 @@ mod tests {
                 &elements::secp256k1_zkp::PublicKey::from_slice(&controller).unwrap(),
             )
             .expect("the controller's coin is signed by the controller");
+    }
+
+    #[test]
+    fn builders_bound_the_statement_by_their_locktime() {
+        let max = crate::sequentia_stake_records::RECORD_STATEMENT_MAX_EXPIRY_BLOCKS;
+        // A create: the locktime is the tip the expiry is bounded by.
+        let (mut p, _) = create_plan();
+        p.expiry_height = p.locktime + max;
+        assert!(build_delegation_create_tx(&p).is_ok());
+        p.expiry_height = p.locktime + max + 1;
+        let e = build_delegation_create_tx(&p).unwrap_err().to_string();
+        assert!(e.contains("more than 10080 blocks past the tip 7"), "{e}");
+        p.expiry_height = crate::RECORD_STATEMENT_MAX_EXPIRY;
+        assert!(build_delegation_create_tx(&p).is_err());
+        p.expiry_height = p.locktime;
+        let e = build_delegation_create_tx(&p).unwrap_err().to_string();
+        assert!(
+            e.contains("build the transaction again with the current tip"),
+            "{e}"
+        );
+        for locktime in [0, 500_000_000, 1_700_000_000] {
+            p.locktime = locktime;
+            p.expiry_height = locktime.saturating_add(144);
+            let e = build_delegation_create_tx(&p).unwrap_err().to_string();
+            assert!(e.contains("needs the chain's height as its tip"), "{e}");
+        }
+        // A re-point the same way.
+        let (_, new_signer) = key(11);
+        let (mut p, _) = plan(Some(new_signer));
+        p.expiry_height = p.locktime + max + 1;
+        let e = build_delegation_spend_tx(&p).unwrap_err().to_string();
+        assert!(e.contains("more than 10080 blocks past the tip 500"), "{e}");
+        p.locktime = 0;
+        p.expiry_height = 144;
+        assert!(build_delegation_spend_tx(&p).is_err());
+        // A reclaim signs no statement, so neither bound applies to it.
+        let (mut p, _) = plan(None);
+        p.locktime = 0;
+        p.expiry_height = 1;
+        assert!(build_delegation_spend_tx(&p).is_ok());
+    }
+
+    #[test]
+    fn builders_refuse_a_liquid_genesis() {
+        let (mut p, _) = create_plan();
+        p.genesis_hash = lwk_common::Network::default_regtest().genesis_hash();
+        let e = build_delegation_create_tx(&p).unwrap_err().to_string();
+        assert!(e.contains("not of a Sequentia chain"), "{e}");
+        let (_, new_signer) = key(11);
+        let (mut p, _) = plan(Some(new_signer));
+        p.genesis_hash = lwk_common::Network::Liquid.genesis_hash();
+        let e = build_delegation_spend_tx(&p).unwrap_err().to_string();
+        assert!(e.contains("not of a Sequentia chain"), "{e}");
     }
 
     #[test]
