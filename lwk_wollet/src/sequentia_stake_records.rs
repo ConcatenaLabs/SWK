@@ -111,8 +111,10 @@ pub const RECORD_STATEMENT_EXPIRY_BLOCKS: u32 = 144;
 /// someone else assembles (`getrecordauthorization`). Such a statement is bound
 /// to a coin its signer cannot spend, so nothing the signer does later voids it,
 /// and until it expires it can be mined after the key has moved on. The kit
-/// signs for no one else's coin; a caller that ever does must give the
-/// statement at most this window.
+/// signs for no one else's coin: its statement signer is private to it, so only
+/// a builder of the kit, which sees the coin it spends, can sign one. A builder
+/// that ever signs for another party's coin must give the statement at most
+/// this window.
 pub const RECORD_STATEMENT_THIRD_PARTY_EXPIRY_BLOCKS: u32 = 12;
 
 /// The longest window, in blocks past the tip, the kit signs a statement for:
@@ -665,7 +667,7 @@ pub struct RecordCreatePlan {
     /// disables it.
     pub dust_floor: u64,
     /// nLockTime: the chain's tip height. The record's statement is bounded by
-    /// it ([`record_statement_script`]), so it must be a block height above 0.
+    /// it, so it must be a block height above 0.
     pub locktime: u32,
     /// The chain's genesis hash, which the record's statement signs so that it
     /// is valid on this chain only.
@@ -683,8 +685,8 @@ pub struct RecordCreatePlan {
 /// change, the fee.
 ///
 /// Two things authorise the record: the coin, which only the key can spend, and
-/// the key's statement over the record ([`record_statement_script`]), which the
-/// chain needs from its stake-authorization height. The coin is a key-path
+/// the key's statement over the record ([`record_statement_hash`] is what it
+/// signs), which the chain needs from its stake-authorization height. The coin is a key-path
 /// `P2WPKH` spend, signed the same way in either generation of stake records;
 /// the transaction may spend it unconfirmed, so the payment that created it
 /// ([`crate::TxBuilder::add_record_authorization`]) and the record are mined
@@ -852,7 +854,9 @@ pub fn record_statement_hash(
 /// Refused here rather than at broadcast:
 ///
 /// - a `tip_height` that is not a block height (0, or 500,000,000 and above,
-///   which is a time);
+///   which is a time). A tip of 0 is refused although the node's own wallet
+///   signs at height 0: only a custom chain still at its genesis block meets
+///   it, and its wallet can sign once one block is on it;
 /// - an `expiry_height` at or below the tip, which no block could mine, or more
 ///   than [`RECORD_STATEMENT_MAX_EXPIRY_BLOCKS`] past it;
 /// - a `record_vout` above [`RECORD_STATEMENT_MAX_VOUT`], which the node reads
@@ -865,8 +869,9 @@ pub fn record_statement_hash(
 /// tip: such a statement cannot be voided by its signer, and stays usable after
 /// the key has moved on until it expires. Every builder in the kit signs for the
 /// key's own coin, or for the record it spends, and uses
-/// [`record_statement_expiry`].
-pub fn record_statement_script(
+/// [`record_statement_expiry`]. The signer is private to the kit for that
+/// reason: a caller signs through a builder, which sees the coin it spends.
+pub(crate) fn record_statement_script(
     key_secret: &SecretKey,
     record_script: &Script,
     genesis_hash: BlockHash,

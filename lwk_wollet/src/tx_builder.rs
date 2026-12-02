@@ -824,7 +824,8 @@ impl TxBuilder {
     /// The record needs the key's statement, signed for this network's genesis,
     /// so the transaction is refused when it is built on a network with a
     /// Liquid genesis ([`crate::check_statement_genesis`]): the payment would
-    /// go out and the record could never follow it.
+    /// go out and the record could never follow it. The check covers payments
+    /// made through this method, not an ordinary payment to the same address.
     #[cfg(feature = "sequentia")]
     pub fn add_record_authorization(mut self, pubkey: &[u8], satoshi: u64) -> Self {
         self.record_authorization = true;

@@ -199,7 +199,7 @@ pub use crate::sequentia_delegation::{
 pub use crate::sequentia_stake_records::{
     build_record_create_tx, build_unbond_claim_tx, build_unbond_tx, check_statement_genesis,
     parse_record_statement, parse_stake_script, parse_unbond_script, pos_records_v2_height,
-    record_statement_expiry, record_statement_hash, record_statement_script,
+    record_statement_expiry, record_statement_hash,
     sequentia_unbond_script, sign_key_coin_input, sign_stake_record_input, stake_record_sighash,
     ParsedStakeScript, RecordCreatePlan, StakeOutput, StakeRecordSigning, UnbondClaimPlan,
     UnbondPlan, UnbondingOutput, RECORD_STATEMENT_EXPIRY_BLOCKS, RECORD_STATEMENT_MAX_EXPIRY,

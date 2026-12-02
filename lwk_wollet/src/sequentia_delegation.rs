@@ -130,9 +130,8 @@ pub struct DelegationSpendPlan {
     /// is a reachable refusal rather than a theoretical one. 0 disables it.
     pub dust_floor: u64,
     /// nLockTime, normally the current tip (anti-fee-sniping). A re-point's
-    /// statement is bounded by it as the tip
-    /// ([`crate::sequentia_stake_records::record_statement_script`]), so for a
-    /// re-point it must be the chain's height, above 0.
+    /// statement is bounded by it as the tip, so for a re-point it must be the
+    /// chain's height, above 0.
     pub locktime: u32,
     /// The signature the next block wants
     /// ([`StakeRecordSigning::for_next_block`]).

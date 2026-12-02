@@ -16,8 +16,9 @@
 //! leaves. A bare script matches no descriptor, so the wallet's own signer will
 //! not touch either the record or the staking key's coin; this module signs
 //! both. Its signature is the one the chain wants at the next block, chosen
-//! from the chain tip (`tipHeight`): stake record spends commit to the amount
-//! from `pos_records_v2_height`, 163,000 on the testnet.
+//! from the chain tip (`locktime`, the chain's height; `tipHeight`, if given,
+//! must be the same): stake record spends commit to the amount from
+//! `pos_records_v2_height`, 163,000 on the testnet.
 //!
 //! Every record either builder creates (a join, and the new record of a move)
 //! carries the staking key's statement over it in the next output: the chain
@@ -172,10 +173,11 @@ struct DelegationSpendRecipeJson {
     reclaim_address: Option<String>,
     /// Network fee in atoms, taken out of the record.
     fee_atoms: String,
-    /// nLockTime, normally the current tip.
+    /// nLockTime: the chain's height, the tip the spend is built against. It
+    /// decides the signature and, for a move, bounds the statement's expiry.
     locktime: u32,
-    /// The chain tip the spend is built against, which decides its signature.
-    /// Defaults to `locktime`, which wallets set to the tip.
+    /// The chain tip, the same height as `locktime`. Optional: a different
+    /// one is refused, since the spend has one tip.
     #[serde(default)]
     tip_height: Option<u32>,
     /// The height the chain signs record spends the second-generation way
@@ -211,23 +213,30 @@ struct BuiltDelegationTx {
 /// The first nLockTime value that is a time, not a block height.
 const LOCKTIME_THRESHOLD: u32 = 500_000_000;
 
-/// The tip a transaction is built against: `tip_height`, or without one
-/// `locktime`, which wallets set to the tip. Either must be a block height: a
-/// time lock (500,000,000 and above) is not one.
+/// The tip a transaction is built against: its `locktime`, which must be the
+/// chain's height. A `tip_height` given as well must be the same height: the
+/// native signer bounds the statement by the lock time, so two different tips
+/// would build a transaction other than the one asked for. Either must be a
+/// block height: a time lock (500,000,000 and above) is not one.
 fn tip_of(tip_height: Option<u32>, locktime: u32) -> Result<u32, Error> {
     let tip = match tip_height {
+        Some(t) if t != locktime => {
+            return Err(Error::Generic(format!(
+                "tipHeight {t} and locktime {locktime} differ: both must be the chain's height, the tip the transaction is built against"
+            )))
+        }
         Some(t) => t,
         None if locktime > 0 => locktime,
         None => {
             return Err(Error::Generic(
-                "the chain tip is needed (tipHeight): it decides the signature and the statement's expiry"
+                "the chain tip is needed (locktime, the chain's height): it decides the signature and the statement's expiry"
                     .into(),
             ))
         }
     };
     if tip >= LOCKTIME_THRESHOLD {
         return Err(Error::Generic(format!(
-            "{tip} is a time, not the chain's height: the chain tip is needed (tipHeight), as a block height"
+            "{tip} is a time, not the chain's height: the chain tip is needed (locktime), as a block height"
         )));
     }
     Ok(tip)
@@ -284,8 +293,8 @@ pub(crate) fn staker_secret(
         .map_err(|e| Error::Generic(format!("invalid staking key: {e}")))
 }
 
-/// The signature a record spend built against `tip_height` (or, without one,
-/// `locktime`, which wallets set to the tip) needs in the next block.
+/// The signature a record spend built against its tip ([`tip_of`]) needs in
+/// the next block.
 pub(crate) fn record_signing(
     network: &Network,
     tip_height: Option<u32>,
@@ -416,10 +425,11 @@ struct DelegationCreateRecipeJson {
     change_address: Option<String>,
     /// Network fee in atoms, taken out of the coin.
     fee_atoms: String,
-    /// nLockTime, normally the current tip.
+    /// nLockTime: the chain's height, the tip the record is built against. It
+    /// bounds the statement's expiry.
     locktime: u32,
-    /// The chain tip the record is built against, a block height. Defaults to
-    /// `locktime`.
+    /// The chain tip, the same height as `locktime`. Optional: a different
+    /// one is refused, since the record has one tip.
     #[serde(default)]
     tip_height: Option<u32>,
     /// The last block height the record's statement may be mined in. Defaults

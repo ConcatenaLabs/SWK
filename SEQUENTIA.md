@@ -342,25 +342,30 @@ Changes by file:
     transaction creating a delegation or payout record must also carry, as a
     zero-value explicit output, the record key's statement:
     `OP_RETURN <"SEQREC"> <record_vout> <expiry_height> <BIP340 signature>`,
-    both numbers minimal script numbers. `record_statement_script()` signs
-    it, with the key the record names (a delegation's controller, a payout's
-    signer) and no auxiliary randomness, over `record_statement_hash()`: the
+    both numbers minimal script numbers. The kit's builders sign it, with the
+    key the record names (a delegation's controller, a payout's signer) and no
+    auxiliary randomness, over `record_statement_hash()`: the
     tagged hash (tag `Sequentia/stake-record-auth/v1`) of the genesis hash, the
     SHA256 of the record's script, the transaction's first input (txid and
     LE32 index) and the expiry (LE32), the hashes in their internal byte
     order. The index is outside the signature. The statement is valid only in
     a block at or below its expiry: `record_statement_expiry()` gives 144
     blocks past the tip (`RECORD_STATEMENT_EXPIRY_BLOCKS`), as the node wallet
-    signs its own. `record_statement_script()` takes the tip (the builders
-    pass their `locktime`, which must be the chain's height) and refuses an
+    signs its own. The signer, `record_statement_script()`, is private to the
+    crate, so a statement is signed only by a builder, which sees the coin it
+    spends. It takes the tip (the builders pass their `locktime`, which must
+    be the chain's height) and refuses an
     expiry at or below it or more than 10,080 blocks past it
     (`RECORD_STATEMENT_MAX_EXPIRY_BLOCKS`, the most the node's
-    `getrecordauthorization` signs for), a tip that is 0 or a time, an index
+    `getrecordauthorization` signs for), a tip that is 0 or a time (a tip of
+    0 although the node's own wallet signs at height 0: only a custom chain
+    still at its genesis block meets it), an index
     above 2^31-1 (`RECORD_STATEMENT_MAX_VOUT`, past which the node reads no
     statement; `parse_record_statement()` refuses it too), and a Liquid
     genesis (`check_statement_genesis()`), which a network built without its
     own genesis carries; `TxBuilder::add_record_authorization()` refuses that
-    genesis as well, when the payment is built. The kit signs only for the
+    genesis as well, when the payment is built (a payment made through it,
+    not an ordinary payment to the same address). The kit signs only for the
     key's own coin or the record it spends; a statement for another party's
     coin stays usable after the key has moved on, until it expires, and must
     be given at most `RECORD_STATEMENT_THIRD_PARTY_EXPIRY_BLOCKS` (12, the
@@ -845,9 +850,10 @@ The fork is not published to npm; consumers build `pkg/` with `wasm-pack`.
 - `src/sequentia_delegation.rs`: `sequentiaDelegationScript`,
   `parseDelegationScript`, `findDelegationRecords`, `buildDelegationCreateTx`,
   `buildDelegationSpendTx`, `stakeRecordSigning`. The builders take the chain
-  tip (`tipHeight`, defaulting to `locktime`) and sign for the block after it.
-  The tip must be a block height: a `tipHeight`, or a `locktime` standing in
-  for it, of 500,000,000 or more is a time and refused. A join and a move sign
+  tip as `locktime`, the chain's height, and sign for the block after it;
+  `tipHeight` is optional and, when given, must be the same height (a
+  different one is refused, as the transaction has one tip). The tip must be a
+  block height above 0: 500,000,000 or more is a time and refused. A join and a move sign
   the staking key's statement over the new record for the network's genesis
   (refused for a Liquid genesis, which `Network.regtest` and
   `Network.regtestDefault` carry: a custom chain takes

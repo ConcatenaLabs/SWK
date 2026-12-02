@@ -82,11 +82,22 @@ for (const c of [join, move].filter(Boolean)) {
     // A time lock is not the chain's height.
     refused(c.fn, { ...c.recipe, locktime: 1700000000 }, network,
         /is a time, not the chain's height: the chain tip is needed/, 'a time locktime as the tip');
-    refused(c.fn, { ...c.recipe, tipHeight: 500000000 }, network,
-        /is a time, not the chain's height: the chain tip is needed/, 'a tipHeight of 500,000,000');
+    refused(c.fn, { ...c.recipe, tipHeight: 500000000, locktime: 500000000 }, network,
+        /is a time, not the chain's height: the chain tip is needed/, 'a tip of 500,000,000');
     // A network with Liquid's regtest genesis, which Network.regtest gives.
     refused(c.fn, c.recipe, lwk.Network.regtest(new lwk.AssetId(fx.policy_asset)),
         /is the genesis of liquid-regtest, not of a Sequentia chain/, 'Network.regtest');
+}
+// One tip: a tipHeight other than the locktime is refused by every builder,
+// whichever of the two is the chain's height.
+for (const c of fx.cases) {
+    const tip = c.recipe.locktime;
+    refused(c.fn, { ...c.recipe, tipHeight: tip + 1 }, network,
+        /tipHeight \d+ and locktime \d+ differ: both must be the chain's height/,
+        `${c.what}: a tipHeight one above the locktime`);
+    refused(c.fn, { ...c.recipe, tipHeight: tip, locktime: 0 }, network,
+        /tipHeight \d+ and locktime 0 differ: both must be the chain's height/,
+        `${c.what}: a tipHeight with a locktime of 0`);
 }
 // The payment that funds a join is refused on that network too, before
 // anything is signed, so it cannot go out without its record.

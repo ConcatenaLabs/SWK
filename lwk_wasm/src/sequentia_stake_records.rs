@@ -13,7 +13,8 @@
 //!    refuses an earlier claim with `bad-unbond-premature`.
 //!
 //! Both are bare-script spends the wallet's PSET signer will not touch, signed
-//! here with the staking key for the next block (`tipHeight`).
+//! here with the staking key for the next block after the tip (`locktime`, the
+//! chain's height; `tipHeight`, if given, must be the same).
 
 use lwk_wollet::elements::hex::{FromHex, ToHex};
 use lwk_wollet::sequentia_delegation::{delegation_pubkey_from_hex, delegation_txid_from_hex};
@@ -63,9 +64,10 @@ struct UnbondRecipeJson {
     stakes: Vec<StakeJson>,
     /// Network fee in atoms, taken out of the stake (at most `unbondFeeCap`).
     fee_atoms: String,
-    /// nLockTime, normally the current tip.
+    /// nLockTime: the chain's height, the tip the spend is built against.
     locktime: u32,
-    /// The chain tip the spend is built against; defaults to `locktime`.
+    /// The chain tip, the same height as `locktime`. Optional: a different
+    /// one is refused.
     #[serde(default)]
     tip_height: Option<u32>,
     /// Overrides the network's fork height for a custom chain.
@@ -139,9 +141,10 @@ struct UnbondClaimRecipeJson {
     address: String,
     /// Network fee in atoms, taken out of the coins claimed.
     fee_atoms: String,
-    /// nLockTime, normally the current tip.
+    /// nLockTime: the chain's height, the tip the spend is built against.
     locktime: u32,
-    /// The chain tip the spend is built against; defaults to `locktime`.
+    /// The chain tip, the same height as `locktime`. Optional: a different
+    /// one is refused.
     #[serde(default)]
     tip_height: Option<u32>,
     /// Overrides the network's fork height for a custom chain.

@@ -82,7 +82,7 @@ use lwk_wollet::sequentia_stake_records::find_key_coins;
 use lwk_wollet::{
     build_delegation_create_tx, build_delegation_spend_tx, build_record_create_tx,
     build_unbond_claim_tx, build_unbond_tx, parse_record_statement, pos_records_v2_height,
-    record_statement_expiry, record_statement_script, sequentia_delegation_script,
+    record_statement_expiry, record_statement_hash, sequentia_delegation_script,
     sequentia_stake_script, sign_key_coin_input, sign_stake_record_input, Chain,
     DelegationCreatePlan, DelegationSpendPlan, DownloadTxResult, RecordCreatePlan, StakeOutput,
     StakeRecordSigning, TxBuilder, UnbondClaimPlan, UnbondPlan, UnbondingOutput, Update, Wollet,
@@ -1279,6 +1279,33 @@ fn records_from_block_one() {
     });
     assert!(claimed, "the wallet holds the claimed coins");
 
+    // An issuance and a reissuance, mined, so the sizes the wasm half checks
+    // include an issuing input and its denomination byte.
+    let [to_asset, to_token, to_reissued] = [10, 11, 12].map(|i| {
+        kit.wollet
+            .address(Some(i))
+            .unwrap()
+            .address()
+            .to_unconfidential()
+    });
+    let issuance = kit.pset_tx(
+        TxBuilder::new(kit.network)
+            .issue_asset(1_000_000, Some(to_asset), 1, Some(to_token), None)
+            .unwrap(),
+    );
+    let issuance_id = node.send(&hex_of(&issuance));
+    assert!(node.produce(&producer).contains(&issuance_id));
+    kit.applied(&issuance);
+    let (issued, _) = issuance.input[0].issuance_ids();
+    let reissuance = kit.pset_tx(
+        TxBuilder::new(kit.network)
+            .reissue_asset(issued, 500_000, Some(to_reissued), None)
+            .unwrap(),
+    );
+    let reissuance_id = node.send(&hex_of(&reissuance));
+    assert!(node.produce(&producer).contains(&reissuance_id));
+    kit.applied(&reissuance);
+
     let signing = vec![
         json!({"tip": 0, "v2_height": null, "expect": "segwitV0"}),
         json!({"tip": 162_998, "v2_height": 163_000, "expect": "legacy"}),
@@ -1290,7 +1317,11 @@ fn records_from_block_one() {
         &kit,
         wasm,
         signing,
-        vec![("payment to the staking key", join_payment)],
+        vec![
+            ("payment to the staking key", join_payment),
+            ("issuance", hex_of(&issuance)),
+            ("reissuance", hex_of(&reissuance)),
+        ],
     );
 }
 
@@ -1469,6 +1500,34 @@ fn with_statement(
     tx
 }
 
+/// A statement signed here, from the kit's public hash and the encoding the
+/// node reads, `OP_RETURN <"SEQREC"> <record_vout> <expiry> <signature>`: the
+/// kit's own signer is private to it, and refuses most of the wrong statements
+/// these tests need the node to refuse.
+fn statement(
+    key: &SecretKey,
+    record: &Script,
+    genesis: BlockHash,
+    first: OutPoint,
+    expiry: u32,
+    record_vout: u32,
+) -> Script {
+    let secp = Secp256k1::new();
+    let keypair = elements::secp256k1_zkp::Keypair::from_secret_key(&secp, key);
+    let digest = record_statement_hash(genesis, record, first, expiry);
+    let signature = secp.sign_schnorr_no_aux_rand(
+        &elements::secp256k1_zkp::Message::from_digest(digest),
+        &keypair,
+    );
+    elements::script::Builder::new()
+        .push_opcode(elements::opcodes::all::OP_RETURN)
+        .push_slice(b"SEQREC")
+        .push_int(record_vout as i64)
+        .push_int(expiry as i64)
+        .push_slice(&signature.serialize())
+        .into_script()
+}
+
 /// Every wrong statement on the record at output 0 of `good`, each refused by
 /// the mempool and by a block with the reason the node gives, while `good` is
 /// valid in that same block. `record` is the record's script, `other` the
@@ -1488,14 +1547,23 @@ fn wrong_statements_refused(
     let genesis = kit.genesis();
     let expiry = record_statement_expiry(node.tip());
     let (stranger, _) = random_key();
-    // Signed as a wallet at the node's tip would sign it; the expired one as
-    // a wallet one block behind.
+    // The test's own signer gives the kit's statement byte for byte.
+    let (vout, good_expiry, _) = parse_record_statement(&good.output[1].script_pubkey).unwrap();
+    assert_eq!(
+        statement(
+            &kit.staker_secret,
+            record,
+            genesis,
+            first,
+            good_expiry,
+            vout
+        ),
+        good.output[1].script_pubkey,
+        "{what}: the test signs statements as the kit does"
+    );
     let tip = node.tip();
-    let sign_at = |tip, key: &SecretKey, script: &Script, genesis, expiry| {
-        record_statement_script(key, script, genesis, first, tip, expiry, 0).unwrap()
-    };
     let sign = |key: &SecretKey, script: &Script, genesis, expiry| {
-        sign_at(tip, key, script, genesis, expiry)
+        statement(key, script, genesis, first, expiry, 0)
     };
     let other_chain = BlockHash::from_byte_array([7u8; 32]);
     let cases: Vec<(&str, Option<Script>, &str)> = vec![
@@ -1517,7 +1585,7 @@ fn wrong_statements_refused(
         ),
         (
             "a statement that expired at the tip",
-            Some(sign_at(tip - 1, &kit.staker_secret, record, genesis, tip)),
+            Some(sign(&kit.staker_secret, record, genesis, tip)),
             "bad-record-auth-expired",
         ),
     ];
@@ -1545,13 +1613,7 @@ fn wrong_statements_refused(
     // The boundary: a statement expiring at the very block it enters is valid.
     let last = with_statement(
         good,
-        Some(sign_at(
-            node.tip(),
-            &kit.staker_secret,
-            record,
-            genesis,
-            node.tip() + 1,
-        )),
+        Some(sign(&kit.staker_secret, record, genesis, node.tip() + 1)),
         resign,
     );
     node.block_verdicts(producer, &[vec![last]])[0]
@@ -1834,16 +1896,14 @@ fn record_statements_in_blocks() {
     })
     .unwrap();
     let joined = sequentia_delegation_script(&staker, &pool_p);
-    let long = record_statement_script(
+    let long = statement(
         &secret,
         &new_record,
         kit.genesis(),
         OutPoint::new(join_id, 0),
-        32_768 - lwk_wollet::RECORD_STATEMENT_MAX_EXPIRY_BLOCKS,
         32_768,
         0,
-    )
-    .unwrap();
+    );
     assert_eq!(long.len(), 78);
     let short_move = decode(&move_raw);
     assert_eq!(short_move.output[1].script_pubkey.len(), 77);
