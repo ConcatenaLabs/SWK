@@ -371,9 +371,20 @@ impl TxOutDetails {
         self.height
     }
 
-    /// Path
+    /// Path: below the account key for an output of the descriptor
+    /// (`chain/index`), and `2/0` below the master key for one of the wallet's
+    /// staking key ([`crate::staking_key`]).
     pub fn path(&self) -> Option<DerivationPath> {
         if let (Some(chain), Some(index)) = (self.ext_int, self.wildcard_index) {
+            // The staking key's slot (crate::staking_key): its path is m/2/0.
+            if index.is_hardened() {
+                return Some(DerivationPath::from(
+                    crate::staking_key::STAKING_KEY_PATH
+                        .iter()
+                        .map(|i| ChildNumber::from_normal_idx(*i).expect("unhardened"))
+                        .collect::<Vec<_>>(),
+                ));
+            }
             let chain = match chain {
                 Chain::External => 0,
                 Chain::Internal => 1,

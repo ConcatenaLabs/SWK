@@ -1,12 +1,28 @@
 use crate::blockdata::asset_id::AssetIds;
 use crate::{
-    AddressResult, Balance, Error, Network, Pset, PsetDetails, Transaction, TxBuilder,
+    AddressResult, Balance, Error, Network, OutPoint, Pset, PsetDetails, Transaction, TxBuilder,
     Txid, Update, WalletTx, WalletTxOut, WolletDescriptor,
 };
 use lwk_jade::derivation_path_to_vec;
 use lwk_wollet::elements::pset::PartiallySignedTransaction;
 use lwk_wollet::elements_miniscript::ForEachKey;
 use wasm_bindgen::prelude::*;
+
+/// A coin of the staking key, as `Wollet.stakingKeyCoins()` returns it.
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct StakingKeyCoinJs {
+    txid: String,
+    vout: u32,
+    asset: String,
+    value: String,
+    height: Option<u32>,
+    confidential: bool,
+    coinbase: bool,
+    blocks_to_spend: u32,
+    join_coin: bool,
+    spendable: bool,
+}
 
 /// A watch-only wallet defined by a CT descriptor.
 #[wasm_bindgen]
@@ -35,9 +51,34 @@ impl AsMut<lwk_wollet::Wollet> for Wollet {
 #[wasm_bindgen]
 impl Wollet {
     /// Create a `Wollet`
+    ///
+    /// `stakingPublicKey`, when given, is the wallet's staking key
+    /// (`Signer.stakerPublicKey()`, 33-byte compressed hex). The wallet then
+    /// tracks that key's address as part of itself: a scan reads it, its coins
+    /// (a pool's payouts, block rewards, the coin of a join that did not finish,
+    /// anything paid to it) count in `balance()`, and every transaction built
+    /// with `TxBuilder.finish(wollet)` may spend them, signed by `Signer.sign`
+    /// like any other input. The descriptor must carry its key origin, which
+    /// names the master fingerprint the key is under.
+    ///
+    /// `coinbaseMaturity`, when given, is the chain's coinbase maturity in
+    /// blocks; by default 1,000 on the Sequentia testnet and 100 on any other
+    /// network (a custom chain's `-con_coinbase_maturity` must be passed here).
     #[wasm_bindgen(constructor)]
-    pub fn new(network: &Network, descriptor: &WolletDescriptor) -> Result<Wollet, Error> {
-        let inner = lwk_wollet::WolletBuilder::new(network.into(), descriptor.into()).build()?;
+    pub fn new(
+        network: &Network,
+        descriptor: &WolletDescriptor,
+        staking_public_key: Option<String>,
+        coinbase_maturity: Option<u32>,
+    ) -> Result<Wollet, Error> {
+        let mut builder = lwk_wollet::WolletBuilder::new(network.into(), descriptor.into());
+        if let Some(key) = staking_public_key {
+            builder = builder.with_staking_key(&key);
+        }
+        if let Some(blocks) = coinbase_maturity {
+            builder = builder.with_coinbase_maturity(blocks);
+        }
+        let inner = builder.build()?;
         Ok(Self { inner })
     }
 
@@ -157,14 +198,81 @@ impl Wollet {
             .collect())
     }
 
-    /// Get the unspent transaction outputs of the wallet
+    /// Get the unspent transaction outputs on the descriptor's addresses.
+    ///
+    /// The staking key's coins are not listed (`stakingKeyCoins()` lists them):
+    /// a caller that signs a listed coin itself from `extInt()` and
+    /// `wildcardIndex()` would derive the wrong key for one of them.
+    /// `spendableUtxos()` lists what `balance()` counts.
     pub fn utxos(&self) -> Result<Vec<WalletTxOut>, Error> {
         Ok(self.inner.utxos()?.into_iter().map(Into::into).collect())
     }
 
-    /// Get all the transaction outputs of the wallet, both spent and unspent
+    /// Get all the transaction outputs on the descriptor's addresses, both spent and unspent
     pub fn txos(&self) -> Result<Vec<WalletTxOut>, Error> {
         Ok(self.inner.txos()?.into_iter().map(Into::into).collect())
+    }
+
+    /// The coins the next block may see spent, which `balance()` counts and
+    /// `TxBuilder.finish(wollet)` selects from: the descriptor's and the staking
+    /// key's, less any immature coinbase output and the join's coin
+    /// (`setJoinCoin`). Largest first. Sign them only through `Signer.sign`.
+    #[wasm_bindgen(js_name = spendableUtxos)]
+    pub fn spendable_utxos(&self) -> Result<Vec<WalletTxOut>, Error> {
+        Ok(self
+            .inner
+            .spendable_utxos()?
+            .into_iter()
+            .map(Into::into)
+            .collect())
+    }
+
+    /// Every unspent coin of the staking key, as plain objects
+    /// `{ txid, vout, asset, value, height, confidential, coinbase,
+    /// blocksToSpend, joinCoin, spendable }`: `value` is a decimal string of
+    /// atoms, `height` is null while unconfirmed, `blocksToSpend` counts the
+    /// blocks before an immature coinbase may be spent, `joinCoin` marks the
+    /// coin `setJoinCoin` names, and `spendable` is whether `balance()` counts
+    /// it. Empty for a wallet built without a staking key.
+    #[wasm_bindgen(js_name = stakingKeyCoins)]
+    pub fn staking_key_coins(&self) -> Result<JsValue, Error> {
+        let coins: Vec<StakingKeyCoinJs> = self
+            .inner
+            .staking_key_coins()?
+            .into_iter()
+            .map(|c| StakingKeyCoinJs {
+                txid: c.outpoint.txid.to_string(),
+                vout: c.outpoint.vout,
+                asset: c.asset.to_string(),
+                value: c.value.to_string(),
+                height: c.height,
+                confidential: c.confidential,
+                coinbase: c.coinbase,
+                blocks_to_spend: c.blocks_to_spend,
+                join_coin: c.join_coin,
+                spendable: c.spendable,
+            })
+            .collect();
+        Ok(serde_wasm_bindgen::to_value(&coins)?)
+    }
+
+    /// The staking key's script (its `P2WPKH`), or undefined for a wallet
+    /// built without one.
+    #[wasm_bindgen(js_name = stakingKeyScript)]
+    pub fn staking_key_script(&self) -> Option<crate::Script> {
+        self.inner.staking_key_script().map(Into::into)
+    }
+
+    /// Name the staking key's coin a join in flight is about to spend, or pass
+    /// nothing once the join has ended (its record is on the chain, or it was
+    /// given up). Until then `balance()` does not count it (the join's record
+    /// will hold it) and no transaction built with `finish(wollet)` spends it.
+    ///
+    /// The setting lives in this object only: set it again after building the
+    /// wallet anew while the join is in flight.
+    #[wasm_bindgen(js_name = setJoinCoin)]
+    pub fn set_join_coin(&mut self, coin: Option<OutPoint>) {
+        self.inner.set_join_coin(coin.map(Into::into));
     }
 
     /// Sequentia: build an opt-in-RBF *fee bump* for an unconfirmed transaction — re-pins the
@@ -430,7 +538,7 @@ mod tests {
     fn test_wollet_address() {
         let descriptor = WolletDescriptor::new(DESCRIPTOR).unwrap();
         let network = Network::mainnet();
-        let wollet = Wollet::new(&network, &descriptor).unwrap();
+        let wollet = Wollet::new(&network, &descriptor, None, None).unwrap();
         assert_eq!(
             wollet.address(Some(0)).unwrap().address().to_string(),
             "VJLAQiChRTcVDXEBKrRnSBnGccJLxNg45zW8cuDwkhbxb8NVFkb4U2QMWAzot4idqhLMWjtZ7SXA4nrA"
@@ -453,7 +561,7 @@ mod tests {
     async fn inner_test_balance_and_transactions(with_internet: bool) {
         let descriptor = WolletDescriptor::new(DESCRIPTOR).unwrap();
         let network = Network::mainnet();
-        let mut wollet = Wollet::new(&network, &descriptor).unwrap();
+        let mut wollet = Wollet::new(&network, &descriptor, None, None).unwrap();
 
         let update = if with_internet {
             let mut client = network.default_esplora_client();

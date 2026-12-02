@@ -213,8 +213,8 @@ New cargo features:
 
 Note: `src/pos.rs` (`PosConfig`, feature `prices`) is upstream LWK's
 point-of-sale module, not proof of stake. Proof-of-stake logic lives in
-`tx_builder.rs`, `sequentia_stake_records.rs`, `sequentia_delegation.rs`, and
-`staking_rewards.rs`.
+`tx_builder.rs`, `sequentia_stake_records.rs`, `sequentia_delegation.rs`,
+`staking_key.rs`, and `staking_rewards.rs`.
 
 Changes by file:
 
@@ -225,6 +225,31 @@ Changes by file:
   (Elements requires at least one blinded output to balance a blinded input).
   Also
   `Wollet::explicit_utxos()` and a valid zero anchor in the placeholder header.
+- `src/staking_key.rs`, `src/wollet.rs`, `src/update.rs`, `src/cache.rs`,
+  `src/clients/`: the wallet's staking key (`m/2/0`) as part of the wallet. A
+  wallet built with `WolletBuilder::with_staking_key(pubkey)` (wasm: the third
+  argument of `new Wollet(network, descriptor, stakingPublicKey)`) tracks the
+  key's `P2WPKH` beside its descriptor's scripts: every scan reads its history
+  (on the waterfalls path too), its coins (a split pool's payouts in any
+  asset, a solo staker's block rewards, the coin of a join whose record never
+  went out, anything paid to it, confidential ones sent to the key's own
+  `blech32` address) count in `balance()`, and every transaction the kit
+  builds may spend them, each input carrying the key's origin
+  `[fingerprint/2/0]` so the software signer signs it like any other. An
+  update made without the key gets the key's outputs read when it is applied,
+  so a join paid before the key was tracked is counted too. The key's slot
+  stays out of the wallet's state hash, so updates move between wallets with
+  and without it. `utxos()` and `txos()` keep listing the descriptor's coins
+  only, because a caller that signs a listed coin itself from its
+  `(ext_int, wildcard_index)` would derive the wrong key for one of the key's;
+  `staking_key_coins()` lists those (with `blocks_to_spend`, `join_coin` and
+  `spendable`), and a `WalletTxOut` of the key has `is_staking_key()` and the
+  hardened `wildcard_index` 2^31. `balance()` and coin selection count what
+  `spendable_utxos()` lists: everything but a coinbase output the next block
+  may not spend yet (1,000 blocks on the testnet, 100 on other networks,
+  `with_coinbase_maturity()` for any other figure) and the one coin
+  `set_join_coin()` names, the key's coin a join in flight is about to spend.
+  A `utxo_only` wallet refuses a staking key.
 - `src/tx_builder.rs`: coin selection. For each asset a send takes only the
   coins it needs, explicit before confidential and the larger first; for the
   asset that pays the fee it weighs the transaction and takes the next coin
@@ -720,7 +745,11 @@ The fork is not published to npm; consumers build `pkg/` with `wasm-pack`.
 - `src/tx_builder.rs`: `feeAsset()` (any-asset fees), `addExplicitRecipient()`,
   `addDataOutput()`, `addStakeOutput()`, `sequentiaStakeScript()`, `addRecordAuthorization()`,
   `addDelegationOutput()`.
-- `src/wollet.rs`: explicit-UTXO and rescue (bump/replace/CPFP) bindings.
+- `src/wollet.rs`: explicit-UTXO and rescue (bump/replace/CPFP) bindings;
+  `new Wollet(network, descriptor, stakingPublicKey?, coinbaseMaturity?)`,
+  `spendableUtxos()`, `stakingKeyCoins()`, `stakingKeyScript()` and
+  `setJoinCoin(outpoint?)` for the staking key's coins (`WolletBuilder`:
+  `withStakingKey`, `withCoinbaseMaturity`); `WalletTxOut.isStakingKey()`.
 - `src/network.rs`: `Network.regtestWithGenesis(policyAsset, genesisHash)`, a
   regtest network for a chain started with its own parameters, whose genesis
   hash a signer must know.
@@ -900,7 +929,7 @@ purposes (BIP44 `44'`, BIP49 `49'`, BIP84 `84'`, BIP86 `86'`, AMP2 `87'`):
 
 | Path | Key |
 |---|---|
-| `m/2/0` | The staking key: stake bonding and unbonding, staking-pool delegation (with the `P2WPKH` coin that authorises a record), and messages signed as the staker |
+| `m/2/0` | The staking key: stake bonding and unbonding, staking-pool delegation (with the `P2WPKH` coin that authorises a record), messages signed as the staker, and its `P2WPKH`, where pool payouts and block rewards land, as part of a wallet built with it |
 | `m/3/0` | The SeqDEX HTLC key (`htlcKeypair`), and the cross-chain swap's Sequentia claim key in its legacy relative mode; the cross-chain swap's own keys are at `m/84'/1'/0'/2/0` (BTC refund), `/3/0` (Sequentia claim) and `/4/0` (BTC claim) |
 | `m/5/0` | The OpenAMP enclave key, which signs raw 32-byte digests (`openampSignSighash`); the secret of a swap the wallet pays BTC for is a tagged hash of it and the swap's nonce (`swapSecret`) |
 | `m/6'/<account>'/c1'/c2'/c3'/c4'` | Arca leaf keys, one per leaf, from the leaf's owner nonce (`ark::keys`) |

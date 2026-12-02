@@ -241,7 +241,7 @@ mod tests {
     async fn balance_test(desc: &str, network: Network, expected_at_least: u64) {
         let descriptor = WolletDescriptor::new(desc).unwrap();
         let mut client = network.default_esplora_client();
-        let mut wollet = Wollet::new(&network, &descriptor).unwrap();
+        let mut wollet = Wollet::new(&network, &descriptor, None, None).unwrap();
         let update = client.full_scan(&wollet).await.unwrap().unwrap();
         wollet.apply_update(&update).unwrap();
         let balance = wollet.balance().unwrap().entries().unwrap();
@@ -264,7 +264,7 @@ mod tests {
         let descriptor = signer.wpkh_slip77_descriptor().unwrap();
         let expected = include_str!("../test_data/update_with_mnemonic/descriptor.txt");
         assert_eq!(format!("{}", descriptor), expected);
-        let mut wollet = Wollet::new(&Network::testnet(), &descriptor).unwrap();
+        let mut wollet = Wollet::new(&Network::testnet(), &descriptor, None, None).unwrap();
         let address = wollet.address(None).unwrap().address();
         let expected = "tlq1qqwql6y6tswwhdx5423yraz27fghllv04tutsgwje6sumc34ux8pmpv2n9ruj4sy23my2yvwz5cknhlcacjkavu07vn5fr5e8s";
         assert_eq!(address.to_string(), expected);
@@ -289,7 +289,7 @@ mod tests {
         let descriptor = signer.wpkh_slip77_descriptor().unwrap();
         let expected = include_str!("../test_data/update_with_mnemonic/descriptor2.txt");
         assert_eq!(format!("{}", descriptor), expected);
-        let mut wollet = Wollet::new(&Network::testnet(), &descriptor).unwrap();
+        let mut wollet = Wollet::new(&Network::testnet(), &descriptor, None, None).unwrap();
         let address = wollet.address(None).unwrap().address();
         let expected = "tlq1qqge8nc4myrnfhczje9axcu8agchucgllvcnrvc5ezufqt9guq00vwer0jdryetd8z9dkqjh25yr50vun7qd0yc6g6nv63n0ak";
         assert_eq!(address.to_string(), expected);

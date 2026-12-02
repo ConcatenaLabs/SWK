@@ -36,6 +36,20 @@ impl WolletBuilder {
             .into()
     }
 
+    /// Track the wallet's staking key (`Signer.stakerPublicKey()`, 33-byte
+    /// compressed hex) as part of the wallet, as `new Wollet(network,
+    /// descriptor, stakingPublicKey)` does.
+    #[wasm_bindgen(js_name = withStakingKey)]
+    pub fn with_staking_key(self, public_key: &str) -> Self {
+        self.inner.with_staking_key(public_key).into()
+    }
+
+    /// The chain's coinbase maturity, in blocks, when it is not the network's.
+    #[wasm_bindgen(js_name = withCoinbaseMaturity)]
+    pub fn with_coinbase_maturity(self, blocks: u32) -> Self {
+        self.inner.with_coinbase_maturity(blocks).into()
+    }
+
     /// Set the wallet as "utxo only".
     ///
     /// **Experimental**: This API may change without notice.

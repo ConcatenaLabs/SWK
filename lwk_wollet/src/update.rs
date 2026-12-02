@@ -579,11 +579,12 @@ impl Wollet {
         }
         let descriptor = self.wollet_descriptor();
         let utxo_only = self.utxo_only();
+        let staking_script = self.staking_key_script();
         let cache = &mut self.cache;
         let Update {
             version,
             wollet_status: _,
-            new_txs,
+            mut new_txs,
             txid_height_new,
             txid_height_delete,
             timestamps,
@@ -594,7 +595,7 @@ impl Wollet {
         } = update;
 
         let scripts_with_blinding_pubkey =
-            compute_blinding_pubkey_if_missing(scripts_with_blinding_pubkey, descriptor)?;
+            compute_blinding_pubkey_if_missing(scripts_with_blinding_pubkey, descriptor.clone())?;
 
         if tip != default_blockheader() {
             if tip.height + 1 < cache.tip.0 {
@@ -608,6 +609,31 @@ impl Wollet {
             cache.tip = (tip.height, tip.block_hash());
         }
 
+        // An update made without the staking key (by a wallet built without it,
+        // or persisted before it was added) holds transactions that pay the key
+        // but carries no secrets for those outputs: read them here, so that the
+        // coin of a join made before the key was tracked is counted too.
+        if let Some(script) = staking_script {
+            for (txid, _) in txid_height_new.iter() {
+                let Some(tx) = cache.tx_as_fallback(txid, &new_txs.txs) else {
+                    continue;
+                };
+                for (vout, output) in tx.output.iter().enumerate() {
+                    if output.script_pubkey != script {
+                        continue;
+                    }
+                    let outpoint = OutPoint::new(*txid, vout as u32);
+                    if cache.get_unblinded(&outpoint).is_some()
+                        || new_txs.unblinds.iter().any(|(o, _)| *o == outpoint)
+                    {
+                        continue;
+                    }
+                    if let Ok(secrets) = try_unblind(output, &descriptor) {
+                        new_txs.unblinds.push((outpoint, secrets));
+                    }
+                }
+            }
+        }
         cache.extend_unblinded(new_txs.unblinds);
         cache.scripts.extend(
             scripts_with_blinding_pubkey

@@ -181,15 +181,7 @@ pub trait BlockchainBackend {
         }
         let descriptor = state.descriptor();
 
-        let Data {
-            txid_height,
-            scripts,
-            last_unused,
-            height_blockhash,
-            height_timestamp: _height_timestamp,
-            tip: _,
-            unspent,
-        } = if self.capabilities().contains(&Capability::Waterfalls) {
+        let mut data = if self.capabilities().contains(&Capability::Waterfalls) {
             match self.get_history_waterfalls(&descriptor, state, index) {
                 Ok(d) => d,
                 Err(Error::UsingWaterfallsWithElip151) => {
@@ -200,6 +192,21 @@ pub trait BlockchainBackend {
         } else {
             self.get_history(&descriptor, state, index, state.last_unused())?
         };
+        // The staking key's script, beside the descriptor's on either path: a
+        // transaction of the wallet's that no scan returns is deleted from it.
+        if let Some(script) = state.staking_key_script() {
+            let history = self.get_scripts_history(&[&script])?;
+            data.add_history(history.into_iter().flatten());
+        }
+        let Data {
+            txid_height,
+            scripts,
+            last_unused,
+            height_blockhash,
+            height_timestamp: _height_timestamp,
+            tip: _,
+            unspent,
+        } = data;
 
         let tip = self.tip()?;
 

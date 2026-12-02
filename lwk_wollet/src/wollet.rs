@@ -13,6 +13,10 @@ use crate::model::{
 };
 use crate::tx_builder::{extract_issuances, WolletTxBuilder};
 use crate::update::UpdatesPersister;
+use crate::staking_key::{
+    coinbase_blocks_to_spend, coinbase_maturity, StakingKey, StakingKeyCoin, STAKING_KEY_SLOT,
+    STAKING_KEY_WILDCARD_INDEX,
+};
 use crate::util::EC;
 use crate::Network;
 use crate::{BlindingPublicKey, WolletDescriptor};
@@ -54,6 +58,14 @@ pub struct Wollet {
     /// cached value
     max_weight_to_satisfy: usize,
     utxo_only: bool,
+
+    /// The wallet's staking key, tracked beside the descriptor
+    /// ([`crate::staking_key`]).
+    pub(crate) staking_key: Option<StakingKey>,
+    /// The staking key's coin a join in flight is about to spend.
+    join_coin: Option<OutPoint>,
+    /// The chain's coinbase maturity, when it is not the network's default.
+    coinbase_maturity: Option<u32>,
 }
 
 /// A builder for constructing [`Wollet`] instances
@@ -69,6 +81,8 @@ pub struct WolletBuilder {
     txs_store: Arc<dyn DynStore>,
     encrypt_txs_store: Option<bool>,
     utxo_only: bool,
+    staking_key: Option<String>,
+    coinbase_maturity: Option<u32>,
 }
 
 impl WolletBuilder {
@@ -84,7 +98,27 @@ impl WolletBuilder {
             encrypt_txs_store: None,
             merge_threshold: None,
             utxo_only: false,
+            staking_key: None,
+            coinbase_maturity: None,
         }
+    }
+
+    /// Track the wallet's staking key (`m/2/0` under the master key, given as a
+    /// 33-byte compressed public key in hex) as part of the wallet: its coins
+    /// count in the balance and every transaction the kit builds may spend them
+    /// ([`crate::staking_key`]). The key's origin is the master fingerprint of
+    /// the descriptor's key origin, so the descriptor must carry one.
+    pub fn with_staking_key(mut self, public_key: &str) -> Self {
+        self.staking_key = Some(public_key.to_string());
+        self
+    }
+
+    /// The chain's coinbase maturity, in blocks, when it is not the network's
+    /// ([`crate::staking_key::coinbase_maturity`]): a custom chain started with
+    /// `-con_coinbase_maturity`, or the Sequentia mainnet (1,000).
+    pub fn with_coinbase_maturity(mut self, blocks: u32) -> Self {
+        self.coinbase_maturity = Some(blocks);
+        self
     }
 
     /// Set all key-value stores for peristence
@@ -233,7 +267,26 @@ impl WolletBuilder {
             self.updates_store
         };
 
-        let cache = Cache::new(txs_store);
+        let staking_key = match &self.staking_key {
+            Some(key) => {
+                if self.utxo_only {
+                    return Err(Error::Generic(
+                        "a staking key needs a wallet that reads whole histories, not a utxo_only one".into(),
+                    ));
+                }
+                Some(StakingKey::new(&self.descriptor, key)?)
+            }
+            None => None,
+        };
+        let mut cache = Cache::new(txs_store);
+        // The staking key's script takes its slot before any persisted update is
+        // replayed, so that its coins are tracked from the first one.
+        if let Some(key) = &staking_key {
+            cache.paths.insert(key.script.clone(), STAKING_KEY_SLOT);
+            cache
+                .scripts
+                .insert(STAKING_KEY_SLOT, (key.script.clone(), key.blinding_pubkey));
+        }
         let max_weight_to_satisfy = match self.descriptor.definite_descriptor(Chain::External, 0) {
             Ok(d) => d.max_weight_to_satisfy()?,
             Err(_) => 0, // If we don't have the descriptor we don't know this value
@@ -246,6 +299,9 @@ impl WolletBuilder {
             updates_persister,
             max_weight_to_satisfy,
             utxo_only: self.utxo_only,
+            staking_key,
+            join_coin: None,
+            coinbase_maturity: self.coinbase_maturity,
         };
 
         wollet.restore_updates()?;
@@ -268,6 +324,7 @@ pub struct WolletConciseState {
     tip: (Height, BlockHash),
     last_unused: LastUnused,
     utxo_only: bool,
+    staking_key_script: Option<Script>,
 }
 
 pub trait WolletState {
@@ -285,6 +342,11 @@ pub trait WolletState {
     fn descriptor(&self) -> WolletDescriptor;
     fn wollet_status(&self) -> u64;
     fn utxo_only(&self) -> bool;
+    /// The wallet's staking key script, which every scan reads beside the
+    /// descriptor's scripts ([`crate::staking_key`]).
+    fn staking_key_script(&self) -> Option<Script> {
+        None
+    }
 }
 
 impl WolletState for WolletConciseState {
@@ -376,6 +438,10 @@ impl WolletState for WolletConciseState {
     fn utxo_only(&self) -> bool {
         self.utxo_only
     }
+
+    fn staking_key_script(&self) -> Option<Script> {
+        self.staking_key_script.clone()
+    }
 }
 
 impl std::fmt::Debug for Wollet {
@@ -432,6 +498,10 @@ impl WolletState for Wollet {
 
     fn utxo_only(&self) -> bool {
         self.utxo_only
+    }
+
+    fn staking_key_script(&self) -> Option<Script> {
+        self.staking_key.as_ref().map(|k| k.script.clone())
     }
 }
 
@@ -493,6 +563,7 @@ impl Wollet {
                 external: cache.last_unused_external.load(atomic::Ordering::Relaxed),
             },
             utxo_only: self.utxo_only,
+            staking_key_script: self.staking_key.as_ref().map(|k| k.script.clone()),
         }
     }
 
@@ -751,16 +822,30 @@ impl Wollet {
         Ok(txos)
     }
 
-    /// Get the wallet UTXOs
+    /// Get the wallet UTXOs: the unspent outputs on the descriptor's scripts.
+    ///
+    /// The staking key's coins are not listed here, since a caller that signs a
+    /// listed coin itself from its `ext_int` and `wildcard_index` would derive
+    /// the wrong key for one of them; [`Wollet::staking_key_coins`] lists those.
+    /// [`Wollet::spendable_utxos`] lists what the balance counts and the kit's
+    /// transactions may spend.
     pub fn utxos(&self) -> Result<Vec<WalletTxOut>, Error> {
-        let mut utxos = self.utxos_inner()?;
+        let mut utxos: Vec<_> = self
+            .utxos_inner()?
+            .into_iter()
+            .filter(|u| !u.is_staking_key())
+            .collect();
         utxos.sort_by(|a, b| b.unblinded.value.cmp(&a.unblinded.value));
         Ok(utxos)
     }
 
-    /// Get the wallet outputs, including spent ones
+    /// Get the wallet outputs on the descriptor's scripts, including spent ones
     pub fn txos(&self) -> Result<Vec<WalletTxOut>, Error> {
-        self.txos_inner()
+        Ok(self
+            .txos_inner()?
+            .into_iter()
+            .filter(|u| !u.is_staking_key())
+            .collect())
     }
 
     pub(crate) fn txos_map(&self) -> Result<HashMap<OutPoint, WalletTxOut>, Error> {
@@ -771,12 +856,122 @@ impl Wollet {
             .collect())
     }
 
+    /// The coins a transaction the kit builds may select: [`Wollet::spendable_utxos`].
     pub(crate) fn utxos_map(&self) -> Result<HashMap<OutPoint, WalletTxOut>, Error> {
         Ok(self
-            .utxos_inner()?
+            .spendable_utxos()?
             .into_iter()
             .map(|txo| (txo.outpoint, txo))
             .collect())
+    }
+
+    /// The coins the wallet can spend in the next block, which are what
+    /// [`Wollet::balance`] counts and what every transaction the kit builds
+    /// selects from: the descriptor's coins and the staking key's
+    /// ([`crate::staking_key`]), less any coinbase output the next block may not
+    /// spend yet and the staking key's coin a join in flight is about to spend
+    /// ([`Wollet::set_join_coin`]). Largest first.
+    pub fn spendable_utxos(&self) -> Result<Vec<WalletTxOut>, Error> {
+        let mut utxos = vec![];
+        for u in self.utxos_inner()? {
+            if self.join_coin == Some(u.outpoint) || is_empty_key_coin(&u) {
+                continue;
+            }
+            if self.blocks_to_spend(&u)? > 0 {
+                continue;
+            }
+            utxos.push(u);
+        }
+        utxos.sort_by(|a, b| b.unblinded.value.cmp(&a.unblinded.value));
+        Ok(utxos)
+    }
+
+    /// Whether `script_pubkey` is the wallet's staking key's.
+    pub fn is_staking_key_script(&self, script_pubkey: &Script) -> bool {
+        self.staking_key
+            .as_ref()
+            .is_some_and(|k| k.script == *script_pubkey)
+    }
+
+    /// The wallet's staking key's `P2WPKH`, when the wallet was built with one
+    /// ([`WolletBuilder::with_staking_key`]).
+    pub fn staking_key_script(&self) -> Option<Script> {
+        self.staking_key.as_ref().map(|k| k.script.clone())
+    }
+
+    /// Name the staking key's coin a join in flight is about to spend, or
+    /// `None` once the join has ended (its record is on the chain, or it was
+    /// given up). The coin is then left out of [`Wollet::spendable_utxos`], so
+    /// the balance does not count it (the join's record will hold it) and no
+    /// transaction the kit builds spends it, until it is released.
+    ///
+    /// The setting lives in this object only: set it again whenever the wallet
+    /// is built anew while the join is still in flight.
+    pub fn set_join_coin(&mut self, coin: Option<OutPoint>) {
+        self.join_coin = coin;
+    }
+
+    /// The coin [`Wollet::set_join_coin`] names, if any.
+    pub fn join_coin(&self) -> Option<OutPoint> {
+        self.join_coin
+    }
+
+    /// The chain's coinbase maturity for a spend in the block at `spend_height`
+    /// ([`WolletBuilder::with_coinbase_maturity`], or the network's).
+    pub fn coinbase_maturity(&self, spend_height: u32) -> u32 {
+        self.coinbase_maturity
+            .unwrap_or_else(|| coinbase_maturity(&self.network, spend_height))
+    }
+
+    /// Blocks before the next block may spend `utxo`: 0 for any coin but an
+    /// immature coinbase output.
+    pub fn blocks_to_spend(&self, utxo: &WalletTxOut) -> Result<u32, Error> {
+        let tx = match self.cache.tx(&utxo.outpoint.txid) {
+            Some(tx) => tx,
+            None => return Ok(0),
+        };
+        if !tx.is_coinbase() {
+            return Ok(0);
+        }
+        let tip = self.cache.tip.0;
+        let maturity = self.coinbase_maturity(tip.saturating_add(1));
+        Ok(coinbase_blocks_to_spend(utxo.height, tip, maturity))
+    }
+
+    /// Every unspent coin of the wallet's staking key, including those the
+    /// balance does not count yet: an immature coinbase, and the coin a join in
+    /// flight is about to spend. Empty when the wallet has no staking key.
+    pub fn staking_key_coins(&self) -> Result<Vec<StakingKeyCoin>, Error> {
+        let mut coins = vec![];
+        for u in self.utxos_inner()? {
+            if !u.is_staking_key() || is_empty_key_coin(&u) {
+                continue;
+            }
+            let coinbase = self
+                .cache
+                .tx(&u.outpoint.txid)
+                .is_some_and(|tx| tx.is_coinbase());
+            let blocks_to_spend = self.blocks_to_spend(&u)?;
+            let join_coin = self.join_coin == Some(u.outpoint);
+            coins.push(StakingKeyCoin {
+                outpoint: u.outpoint,
+                asset: u.unblinded.asset,
+                value: u.unblinded.value,
+                height: u.height,
+                confidential: !is_explicit(&u.unblinded),
+                coinbase,
+                blocks_to_spend,
+                join_coin,
+                spendable: blocks_to_spend == 0 && !join_coin,
+            });
+        }
+        coins.sort_by(|a, b| {
+            b.value
+                .cmp(&a.value)
+                .then_with(|| a.outpoint.txid.cmp(&b.outpoint.txid))
+                .then_with(|| a.outpoint.vout.cmp(&b.outpoint.vout))
+        });
+        Ok(coins)
     }
     /// Get the explicit UTXOs sent to script pubkeys owned by the wallet
     ///
@@ -1116,15 +1311,16 @@ impl Wollet {
         Ok(r.into())
     }
 
-    /// Get the wallet balance
+    /// Get the wallet balance: what [`Wollet::spendable_utxos`] holds, per asset.
     pub fn balance(&self) -> Result<Balance, Error> {
-        let utxos = self.utxos()?;
+        let utxos = self.spendable_utxos()?;
         self.balance_from_utxos(&utxos)
     }
 
-    /// Get the asset identifiers owned by the wallet
+    /// Get the asset identifiers owned by the wallet: those of every unspent
+    /// coin, the staking key's included.
     pub fn assets_owned(&self) -> Result<HashSet<AssetId>, Error> {
-        let utxos = self.utxos()?;
+        let utxos = self.utxos_inner()?;
         Ok(utxos.iter().map(|utxo| utxo.unblinded.asset).collect())
     }
 
@@ -1253,12 +1449,15 @@ impl Wollet {
             .get(script_pubkey)
             .ok_or_else(|| Error::ScriptNotMine)?;
         let index = match index {
-            ChildNumber::Normal { index } => index,
+            ChildNumber::Normal { index } => *index,
+            ChildNumber::Hardened { index: _ } if self.is_staking_key_script(script_pubkey) => {
+                STAKING_KEY_WILDCARD_INDEX
+            }
             ChildNumber::Hardened { index: _ } => {
                 return Err(Error::Generic("unexpected hardened derivation".into()));
             }
         };
-        Ok((*ext_int, *index))
+        Ok((*ext_int, index))
     }
 
     // TODO: move to WolletDescriptor::definite_descriptor(index)
@@ -1266,6 +1465,11 @@ impl Wollet {
         &self,
         script_pubkey: &Script,
     ) -> Result<Descriptor<DefiniteDescriptorKey>, Error> {
+        if let Some(key) = self.staking_key.as_ref() {
+            if key.script == *script_pubkey {
+                return Ok(key.descriptor.clone());
+            }
+        }
         let (ext_int, utxo_index) = self.index(script_pubkey)?;
         self.descriptor.definite_descriptor(ext_int, utxo_index)
     }
@@ -1435,6 +1639,13 @@ impl Wollet {
     pub fn never_scanned(&self) -> bool {
         self.cache.tip == (0, BlockHash::all_zeros())
     }
+}
+
+/// An explicit output of value 0 at the staking key: worth nothing to list or
+/// spend, and a cost to spend. The node pays a block's producer no output at
+/// all when the block collected no fee; anyone may still pay the key zero.
+fn is_empty_key_coin(utxo: &WalletTxOut) -> bool {
+    utxo.is_staking_key() && is_explicit(&utxo.unblinded) && utxo.unblinded.value == 0
 }
 
 fn is_explicit(txoutsecrets: &TxOutSecrets) -> bool {

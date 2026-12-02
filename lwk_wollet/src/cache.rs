@@ -83,12 +83,25 @@ impl std::hash::Hash for Cache {
         vec.sort();
         vec.hash(state);
 
-        let mut vec: Vec<_> = self.paths.iter().collect();
+        // A hardened slot is the staking key's (crate::staking_key), which the
+        // wallet holds from how it was built, not from what it scanned. Leaving
+        // it out keeps the state, and so an update's status, the same with or
+        // without the key.
+        let mut vec: Vec<_> = self
+            .paths
+            .iter()
+            .filter(|(_, (_, child))| child.is_normal())
+            .collect();
         vec.sort();
         vec.hash(state);
 
         // We don't hash the blinding public key for backward compatibility reasons
-        let mut vec: Vec<_> = self.scripts.iter().map(|(k, v)| (k, &v.0)).collect();
+        let mut vec: Vec<_> = self
+            .scripts
+            .iter()
+            .filter(|(k, _)| k.1.is_normal())
+            .map(|(k, v)| (k, &v.0))
+            .collect();
         vec.sort();
         vec.hash(state);
 

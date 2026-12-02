@@ -296,7 +296,7 @@ mod tests {
         let descriptor = include_str!("../test_data/pset_details/desc");
         let descriptor = WolletDescriptor::new(descriptor).unwrap();
         let network = Network::regtest_default();
-        let wollet = Wollet::new(&network, &descriptor).unwrap();
+        let wollet = Wollet::new(&network, &descriptor, None, None).unwrap();
 
         let details = wollet.pset_details(&pset).unwrap();
         assert_eq!(details.balance().fees_in(network.policy_asset()), 254);

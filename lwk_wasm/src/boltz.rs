@@ -500,7 +500,7 @@ mod tests {
         let mnemonic = Mnemonic::new("abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about").unwrap();
         let signer = Signer::new(&mnemonic, &network).unwrap();
         let desc = signer.wpkh_slip77_descriptor().unwrap();
-        let mut wollet = Wollet::new(&network, &desc).unwrap();
+        let mut wollet = Wollet::new(&network, &desc, None, None).unwrap();
 
         let mut client =
             EsploraClient::new(&network, "http://127.0.0.1:4003/api/", false, 4, false).unwrap();

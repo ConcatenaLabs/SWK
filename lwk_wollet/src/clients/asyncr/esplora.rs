@@ -570,15 +570,7 @@ impl EsploraClient {
         let descriptor = wollet.wollet_descriptor();
         let cache = &wollet.cache;
 
-        let Data {
-            txid_height,
-            scripts,
-            last_unused,
-            height_blockhash,
-            height_timestamp,
-            tip,
-            unspent,
-        } = if self.waterfalls {
+        let mut data = if self.waterfalls {
             match self
                 .get_history_waterfalls(&descriptor, wollet, index)
                 .await
@@ -594,6 +586,21 @@ impl EsploraClient {
             self.get_history(&descriptor, cache, index, wollet.last_unused())
                 .await?
         };
+        // The staking key's script, beside the descriptor's on either path: a
+        // transaction of the wallet's that no scan returns is deleted from it.
+        if let Some(script) = wollet.staking_key_script() {
+            let history = self.get_scripts_history(&[&script]).await?;
+            data.add_history(history.into_iter().flatten());
+        }
+        let Data {
+            txid_height,
+            scripts,
+            last_unused,
+            height_blockhash,
+            height_timestamp,
+            tip,
+            unspent,
+        } = data;
 
         let tip = if let Some(tip) = tip {
             self.header(tip).await?

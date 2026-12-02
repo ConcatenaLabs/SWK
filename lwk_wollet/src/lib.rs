@@ -139,6 +139,8 @@ pub mod sequentia_stake_records;
 // convert. Pure; the light wallets share this rather than each inventing one.
 #[cfg(feature = "sequentia")]
 pub mod staking_rewards;
+// The wallet's staking key, tracked as part of the wallet.
+pub mod staking_key;
 // SEQUENTIA coinjoin: sign the coordinator's round transaction for our own inputs.
 #[cfg(feature = "sequentia")]
 mod coinjoin;
@@ -235,6 +237,7 @@ pub use crate::seqdex_swap::{SeqdexSwapRequest, SeqdexSwapRequestOpts, SeqdexUnb
 pub use crate::coinjoin::{sign_coinjoin_inputs, CoinjoinInput};
 pub use crate::update::{DownloadTxResult, Update};
 pub use crate::util::EC;
+pub use crate::staking_key::{StakingKeyCoin, STAKING_KEY_PATH, STAKING_KEY_WILDCARD_INDEX};
 pub use crate::wollet::{Tip, Wollet, WolletBuilder};
 pub use lwk_common::{
     BoxError, DynStore, EncryptedStore, EncryptedStoreError, FakeStore, FileStore, MemoryStore,
