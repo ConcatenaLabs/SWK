@@ -61,7 +61,9 @@ its `sequentia` cargo feature:
 - `src/transaction.rs` (+ `src/issuance.rs`, `src/pset/map/input.rs`,
   `src/sighash.rs`, `src/blind.rs` touch points): Sequentia issuance
   transactions carry an extra `nDenomination` byte; the feature adds it to
-  issuance (de)serialization, PSET input mapping, and sighash computation.
+  issuance (de)serialization, the transaction's size (`Transaction::weight`,
+  so `vsize` and the fees sized from it match the node's), PSET input
+  mapping, and sighash computation.
   The PSET format has no field for it, so a PSET input keeps it in a
   proprietary key (prefix `sequentia`, subtype `0x00`, one byte;
   `Input::issuance_denomination`, `set_issuance_denomination`), written only
@@ -232,6 +234,12 @@ Changes by file:
   `01 00 … 00`), without which consensus reads the input as a new issuance and
   refuses the transaction (`bad-txns-in-ne-out`).
 - `src/tx_builder.rs`:
+  - Fee size of an explicit transaction: a transaction whose outputs are all
+    explicit is not blinded, so it has no witness until it is signed. The
+    builder adds the empty witness fields signing gives it (per input, two
+    rangeproof lengths and the peg-in witness count; per output, two proof
+    lengths) to the size it takes the fee from, so the fee covers the signed
+    transaction's size at any rate, the node's floor included.
   - Any-asset fees: `TxBuilder::fee_asset(asset, rate)` pays the fee in any
     accepted asset at a given rate, per Sequentia's open fee market (no
     privileged fee asset). Fee-rate units are the chosen asset's own units per

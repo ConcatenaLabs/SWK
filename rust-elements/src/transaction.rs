@@ -76,6 +76,14 @@ serde_struct_impl!(AssetIssuance, asset_blinding_nonce, asset_entropy, amount, i
 #[cfg(feature = "sequentia")]
 serde_struct_impl!(AssetIssuance, asset_blinding_nonce, asset_entropy, amount, inflation_keys, denomination);
 
+/// Bytes an issuance's `denomination` adds to its serialization: one on
+/// Sequentia, none elsewhere. [`Transaction::weight`] counts them, so the size
+/// it reports is the size the node reports.
+#[cfg(feature = "sequentia")]
+const ISSUANCE_DENOMINATION_LEN: usize = 1;
+#[cfg(not(feature = "sequentia"))]
+const ISSUANCE_DENOMINATION_LEN: usize = 0;
+
 // SEQUENTIA: hand-written so the extra `denomination` byte (present only in the
 // `sequentia` build) is (de)serialized after `inflation_keys`, byte-for-byte
 // matching Sequentia's `CAssetIssuance`. Non-sequentia builds are unchanged.
@@ -1018,7 +1026,8 @@ impl Transaction {
                 input.script_sig.len() + if input.has_issuance() {
                     64 +
                     input.asset_issuance.amount.encoded_length() +
-                    input.asset_issuance.inflation_keys.encoded_length()
+                    input.asset_issuance.inflation_keys.encoded_length() +
+                    ISSUANCE_DENOMINATION_LEN
                 } else {
                     0
                 }
