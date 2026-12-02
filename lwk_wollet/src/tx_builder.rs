@@ -95,6 +95,25 @@ pub fn sequentia_stake_script(staker_pubkey: &[u8], csv: u32) -> Script {
         .into_script()
 }
 
+/// The weight of the witness fields a signed transaction carries for each of
+/// its inputs and outputs, when the unsigned `tx` has no witness to count them.
+///
+/// A transaction whose outputs are all explicit is not blinded, so before it
+/// is signed it has no witness at all, and its weight leaves the witness
+/// section out. Signing gives it one, and then every input carries two empty
+/// rangeproof lengths and an empty peg-in witness count, and every output two
+/// empty proof lengths: one byte each. The input's satisfaction weight covers
+/// its script witness and nothing else, so these are added here. A blinded
+/// transaction counts them already.
+#[cfg(feature = "sequentia")]
+fn empty_witness_weight(tx: &Transaction) -> usize {
+    if tx.has_witness() {
+        0
+    } else {
+        3 * tx.input.len() + 2 * tx.output.len()
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn add_input_inner(
     pset: &mut PartiallySignedTransaction,
@@ -1509,11 +1528,14 @@ impl TxBuilder {
             }
             let tx_weight = {
                 let tx = temp_pset.extract_tx()?;
-                if self.ct_discount {
+                let weight = if self.ct_discount {
                     tx.discount_weight()
                 } else {
                     tx.weight()
-                }
+                };
+                #[cfg(feature = "sequentia")]
+                let weight = weight + empty_witness_weight(&tx);
+                weight
             };
             inp_weight + tx_weight
         };
@@ -2031,6 +2053,53 @@ mod tests {
     use crate::{
         clients::LastUnused, update::default_blockheader, DownloadTxResult, WolletBuilder,
     };
+
+    /// The weight of a transaction with an issuance counts every byte the
+    /// transaction serializes to, the issuance's denomination included: the
+    /// fee the builder sizes from it is the fee the node asks for.
+    #[test]
+    fn issuance_weight_counts_every_serialized_byte() {
+        use elements::encode::serialize;
+        use elements::{AssetIssuance, LockTime, Sequence, TxIn, TxInWitness};
+        let issuing = |amount: u64, keys: u64| TxIn {
+            previous_output: OutPoint::default(),
+            is_pegin: false,
+            script_sig: Script::new(),
+            sequence: Sequence::MAX,
+            asset_issuance: AssetIssuance {
+                asset_entropy: [1; 32],
+                amount: Value::Explicit(amount),
+                inflation_keys: if keys > 0 {
+                    Value::Explicit(keys)
+                } else {
+                    Value::Null
+                },
+                ..Default::default()
+            },
+            witness: TxInWitness::default(),
+        };
+        let mut tx = Transaction {
+            version: 2,
+            lock_time: LockTime::ZERO,
+            input: vec![issuing(1_000, 1), issuing(250, 0)],
+            output: vec![TxOut::new_fee(100, AssetId::default())],
+        };
+        assert!(tx.input.iter().all(|i| i.has_issuance()));
+        // Without a witness, every byte weighs four.
+        assert_eq!(tx.weight(), 4 * serialize(&tx).len());
+        // With one, the base bytes weigh four and the witness bytes one.
+        for input in tx.input.iter_mut() {
+            input.witness.script_witness = vec![vec![0x30; 72], vec![0x02; 33]];
+        }
+        let total = serialize(&tx).len();
+        let mut stripped = tx.clone();
+        for input in stripped.input.iter_mut() {
+            input.witness = TxInWitness::default();
+        }
+        let base = serialize(&stripped).len();
+        assert_eq!(tx.weight(), 3 * base + total);
+        assert_eq!(tx.vsize(), (3 * base + total).div_ceil(4));
+    }
 
     #[test]
     fn test_extract_issuances() {
