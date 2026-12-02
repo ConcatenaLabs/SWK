@@ -49,7 +49,10 @@ pub use crate::precision::Precision;
 pub use crate::pset::{get_genesis_hash, set_genesis_hash};
 pub use crate::qr::*;
 pub use crate::segwit::is_provably_segwit;
-pub use crate::sighash_rule::{allowed_sighash_from_name, sighash_refusal, sighash_type_name};
+pub use crate::sighash_rule::{
+    allowed_sighash_from_name, sighash_refusal, sighash_type_name, SighashNameRefusal,
+    SighashRefusal,
+};
 #[cfg(feature = "amp0")]
 pub use crate::signer::amp0::{Amp0Signer, Amp0SignerData};
 pub use crate::signer::Signer;

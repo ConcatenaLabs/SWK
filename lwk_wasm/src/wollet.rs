@@ -221,29 +221,36 @@ impl Wollet {
     }
 
     /// What this wallet's signatures over a PSET someone else built would commit it to, read only
-    /// from the transaction the signer extracts and from this wallet's own records (its unspent
-    /// coins by outpoint, its scripts and blinding keys), never from a field written beside the
-    /// transaction. Throws, with a reason a site can show, when the wallet signs nothing: a coin
-    /// it does not hold or whose witness utxo is not its stored output, an issuance or peg-in on
-    /// its coin, a hash type outside the rule (`all`; `single`, `all|anyonecanpay`,
-    /// `single|anyonecanpay` only when listed in `allowSighash`; never `none`).
+    /// from the transaction the signer extracts, witnesses and script_sigs aside, and from this
+    /// wallet's own records (its unspent coins by outpoint, its scripts); never from a witness, a
+    /// proof, or a PSET field the signature hash does not reach (`lwk_wollet::Wollet::signing_scope`).
+    /// A blinded output to the wallet's own script is reported as `hiddenToWallet` and not counted.
     ///
-    /// Returns JSON: `{ txid, lockTime, digest, signed: [{ index, outpoint, asset, value, sighash,
-    /// sighashName, output, thisInputOnly }], outputs: [{ index, script, mine, mineUnopened, fee,
+    /// Returns JSON. When the wallet signs nothing: `{ refusal: { code, input, sighash,
+    /// sighashName, name, message } }`, `code` one of `unreadable`, `no-own-input`,
+    /// `coin-not-held`, `witness-utxo-mismatch`, `issuance-on-own-coin`, `pegin-on-own-coin`,
+    /// `sighash-covers-no-output`, `sighash-no-output-at-index`, `sighash-not-allowed`,
+    /// `sighash-rangeproof-flag`, `sighash-unsupported`, `sighash-name-covers-no-output`,
+    /// `sighash-name-unknown`, for the application to word. Otherwise `{ refusal: null,
+    /// signedTxid, lockTime, digest, signed: [{ index, outpoint, asset, value, sighash,
+    /// sighashName, output, thisInputOnly }], outputs: [{ index, script, mine, hiddenToWallet, fee,
     /// asset, value }], covered, balance: { asset: atoms }, fee: { asset, value } | null,
-    /// feeCovered, otherIssuances }`, amounts as decimal strings of atoms. `value` and `asset` of an
-    /// output are null when the wallet cannot establish them. Sign what it shows with
+    /// feeCovered, otherIssuances }`, amounts as decimal strings of atoms. `allowSighash` lists the
+    /// hash types besides `all` the caller accepts, by the kit's names. Sign what it shows with
     /// `Signer.signScoped(wollet, pset, allowSighash, digest)`.
     #[wasm_bindgen(js_name = signingScope)]
     pub fn signing_scope(&self, pset: &Pset, allow_sighash: Vec<String>) -> Result<String, Error> {
-        let allowed = allowed_sighash(&allow_sighash)?;
+        let allowed = match allowed_sighash(&allow_sighash) {
+            Ok(a) => a,
+            Err(r) => return Ok(serde_json::json!({ "refusal": r }).to_string()),
+        };
         let mut p: PartiallySignedTransaction = pset.clone().into();
         lwk_wollet::strip_key_origins(&mut p);
-        let scope = self
-            .inner
-            .signing_scope(&p, &allowed)
-            .map_err(|e| Error::Generic(e.to_string()))?;
-        Ok(scope_json(&scope).to_string())
+        Ok(match self.inner.signing_scope(&p, &allowed) {
+            Ok(scope) => scope_json(&scope),
+            Err(r) => serde_json::json!({ "refusal": scope_refusal_json(&r) }),
+        }
+        .to_string())
     }
 
     /// Get a copy of the wallet descriptor of this wallet.
@@ -304,19 +311,47 @@ impl Tip {
     }
 }
 
-/// The values of the kit's names of the hash types a caller allows besides `all`.
-pub(crate) fn allowed_sighash(names: &[String]) -> Result<Vec<u32>, Error> {
+/// The values of the kit's names of the hash types a caller allows besides `all`, or the refusal
+/// of a name, as JSON.
+pub(crate) fn allowed_sighash(names: &[String]) -> Result<Vec<u32>, serde_json::Value> {
     names
         .iter()
-        .map(|n| lwk_common::allowed_sighash_from_name(n).map_err(Error::Generic))
+        .map(|n| {
+            lwk_common::allowed_sighash_from_name(n).map_err(|r| {
+                refusal_json(r.code(), None, None, Some(r.name()), r.to_string())
+            })
+        })
         .collect()
 }
 
-/// A signing scope as JSON for the page: ids in display hex, amounts as strings of atoms.
+/// A refusal as JSON: a stable code for the application to word, and a neutral sentence.
+pub(crate) fn refusal_json(
+    code: &str,
+    input: Option<usize>,
+    sighash: Option<u32>,
+    name: Option<&str>,
+    message: String,
+) -> serde_json::Value {
+    serde_json::json!({
+        "code": code,
+        "input": input,
+        "sighash": sighash,
+        "sighashName": sighash.map(lwk_common::sighash_type_name),
+        "name": name,
+        "message": message,
+    })
+}
+
+pub(crate) fn scope_refusal_json(r: &lwk_wollet::ScopeRefusal) -> serde_json::Value {
+    refusal_json(r.code(), r.input(), r.sighash(), None, r.to_string())
+}
+
+/// A signing scope as JSON: ids in display hex, amounts as strings of atoms.
 pub(crate) fn scope_json(s: &lwk_wollet::SigningScope) -> serde_json::Value {
     use serde_json::json;
     json!({
-        "txid": s.txid.to_string(),
+        "refusal": null,
+        "signedTxid": s.signed_txid.to_string(),
         "lockTime": s.lock_time,
         "digest": s.digest,
         "signed": s.signed.iter().map(|c| json!({
@@ -333,7 +368,7 @@ pub(crate) fn scope_json(s: &lwk_wollet::SigningScope) -> serde_json::Value {
             "index": o.index,
             "script": o.script,
             "mine": o.mine,
-            "mineUnopened": o.mine_unopened,
+            "hiddenToWallet": o.hidden_to_wallet,
             "fee": o.fee,
             "asset": o.asset.map(|a| a.to_string()),
             "value": o.value.map(|v| v.to_string()),

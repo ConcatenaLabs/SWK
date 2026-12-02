@@ -628,22 +628,26 @@ The fork is not published to npm; consumers build `pkg/` with `wasm-pack`.
   `SIGHASH_DEFAULT` and `SIGHASH_ALL` the caller accepts (`"none"`,
   `"single"`, `"all|anyonecanpay"`, `"none|anyonecanpay"`,
   `"single|anyonecanpay"`).
-- `src/wollet.rs` and `src/signer.rs`: a PSET someone else built (a site's).
+- `src/wollet.rs` and `src/signer.rs`: a PSET someone else built.
   `Wollet.signingScope(pset, allowSighash)` answers, as JSON, what this wallet's
-  signatures would commit it to, read only from the transaction the signer extracts and
-  the wallet's own records (`lwk_wollet::Wollet::signing_scope`): the coins it signs are
-  its unspent outputs found by outpoint, with their asset and amount from its records; an
-  output counts as the wallet's only when its script is the wallet's and, if blinded, the
-  wallet opens it itself; the fee is the fee output; each signature's scope follows its hash
-  type. It throws, with a sentence a site can show, on a witness utxo that is not the
-  wallet's stored output, a coin of the wallet it does not hold unspent, an issuance or a
-  peg-in on its coin, or a hash type outside `lwk_common::sighash_refusal` (`all`; the names
-  in `allowSighash` among `single`, `all|anyonecanpay`, `single|anyonecanpay`; never `none`,
-  nor `single` with no output at its index). `Signer.signScoped(wollet, pset,
-  allowSighash, digest)` reads it again, signs only those coins when the reading gives
-  `digest`, and returns it with no key origin. `Signer.signOwn(wollet, pset, allowSighash)`
-  signs a PSET the wallet built itself, for its own unspent coins only. Every signer refuses
-  `none` and `single` with no output at its index (`SwSigner::sign_filtered`).
+  signatures would commit it to, read only from the transaction the signer extracts,
+  witnesses and script_sigs aside, and from the wallet's own records
+  (`lwk_wollet::Wollet::signing_scope`): the coins it signs are its unspent outputs
+  found by outpoint, with their asset and amount from its records; an output counts as
+  received only when its script is the wallet's and its asset and amount are explicit, and a
+  blinded output to the wallet's script is reported as hidden and not counted (opening it
+  takes its range proof, which no signature covers); the fee is the fee output; each
+  signature's scope follows its hash type. Nothing in the reading comes from a witness or a
+  PSET field outside the signature hash (`the_reading_is_the_same_whatever_the_witnesses`).
+  When the wallet signs nothing the answer is `{ refusal: { code, ... } }`, with a stable
+  code (a witness utxo that is not the stored output, a coin it does not hold unspent, an
+  issuance or peg-in on its coin, a hash type outside `lwk_common::sighash_refusal`, ...) for
+  the application to word. `Signer.signScoped(wollet, pset, allowSighash, digest)` reads it
+  again, signs only those coins when the reading gives `digest`, and returns it with no key
+  origin. `Signer.signOwn(wollet, pset, allowSighash)` signs a PSET the wallet built itself,
+  for its own unspent coins only. Every signer refuses `none`, and `single` with no output at
+  its index (`SwSigner::sign_filtered`); a builder whose script needs such a signature
+  computes the signature hash itself and signs it with a key from `SwSigner::derive_xprv`.
 - `src/tapscript.rs`: `tapscriptSighash(...)`, the same signature hash without a
   key, and `tapscriptDescribe(...)`, the plain lines of what a signature over
   the spend authorises. Prevouts are consensus-serialised hex in input order;

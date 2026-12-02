@@ -57,9 +57,9 @@ pub enum SignError {
     Bip85Derivation(String),
 
     /// An input this signer would sign asks for a signature hash type it does not make
-    /// ([`lwk_common::sighash_refusal`])
+    /// ([`lwk_common::sighash_refusal`]; [`lwk_common::SighashRefusal::code`] names which)
     #[error("{0}")]
-    SighashRefused(String),
+    SighashRefused(lwk_common::SighashRefusal),
 }
 
 /// Possible errors when creating a new software signer [`SwSigner`]
@@ -376,6 +376,12 @@ impl SwSigner {
     ///
     /// Nothing is signed when any input it would sign asks for a type it refuses
     /// ([`lwk_common::sighash_refusal`]): the error names the input and the type.
+    ///
+    /// `none` in any combination, and `single` on an input with no output at its index, are refused
+    /// for every caller, [`Signer::sign`] included: such a signature covers no output. A builder
+    /// whose script needs one computes the signature hash itself
+    /// (`elements_miniscript::psbt::PsbtExt::sighash_msg`) and signs it with a key from
+    /// [`SwSigner::derive_xprv`], outside this signer.
     pub fn sign_filtered(
         &self,
         pset: &mut PartiallySignedTransaction,
@@ -416,8 +422,8 @@ impl SwSigner {
                     .sighash_type
                     .map(|h| h.to_u32())
                     .unwrap_or(if is_taproot { 0x00 } else { 0x01 });
-                if let Some(why) = lwk_common::sighash_refusal(i, t, tx.output.len(), allowed) {
-                    return Err(SignError::SighashRefused(why));
+                if let Some(r) = lwk_common::sighash_refusal(i, t, tx.output.len(), allowed) {
+                    return Err(SignError::SighashRefused(r));
                 }
             }
             let msg = if mine {
@@ -782,18 +788,18 @@ mod tests {
             pset
         };
         let refused = |r: Result<u32, SignError>, want: &str| match r {
-            Err(SignError::SighashRefused(m)) => assert!(m.contains(want), "{m}"),
-            other => panic!("expected a refusal containing {want:?}, got {other:?}"),
+            Err(SignError::SighashRefused(m)) => assert_eq!(m.code(), want, "{m}"),
+            other => panic!("expected a refusal {want:?}, got {other:?}"),
         };
         // none, every caller
         for t in [0x02, 0x82] {
             let mut p = make(None, Some(t));
-            refused(signer.sign(&mut p), "cover none of the outputs");
+            refused(signer.sign(&mut p), "sighash-covers-no-output");
             assert!(p.inputs()[0].partial_sigs.is_empty(), "nothing signed");
         }
         // single at input 1 with one output: covers nothing
         let mut p = make(None, Some(0x83));
-        refused(signer.sign(&mut p), "has no output 1");
+        refused(signer.sign(&mut p), "sighash-no-output-at-index");
         // single at input 0 has its output: signed without a list
         let mut p = make(Some(0x83), None);
         assert_eq!(signer.sign(&mut p).unwrap(), 2);
@@ -801,7 +807,7 @@ mod tests {
         let mut p = make(Some(0x83), None);
         refused(
             signer.sign_filtered(&mut p, None, Some(&[])),
-            "did not declare",
+            "sighash-not-allowed",
         );
         assert!(p.inputs()[1].partial_sigs.is_empty(), "nothing signed");
         let mut p = make(Some(0x83), None);
