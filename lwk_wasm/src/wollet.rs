@@ -220,6 +220,32 @@ impl Wollet {
         Ok(details.into())
     }
 
+    /// What this wallet's signatures over a PSET someone else built would commit it to, read only
+    /// from the transaction the signer extracts and from this wallet's own records (its unspent
+    /// coins by outpoint, its scripts and blinding keys), never from a field written beside the
+    /// transaction. Throws, with a reason a site can show, when the wallet signs nothing: a coin
+    /// it does not hold or whose witness utxo is not its stored output, an issuance or peg-in on
+    /// its coin, a hash type outside the rule (`all`; `single`, `all|anyonecanpay`,
+    /// `single|anyonecanpay` only when listed in `allowSighash`; never `none`).
+    ///
+    /// Returns JSON: `{ txid, lockTime, digest, signed: [{ index, outpoint, asset, value, sighash,
+    /// sighashName, output, thisInputOnly }], outputs: [{ index, script, mine, mineUnopened, fee,
+    /// asset, value }], covered, balance: { asset: atoms }, fee: { asset, value } | null,
+    /// feeCovered, otherIssuances }`, amounts as decimal strings of atoms. `value` and `asset` of an
+    /// output are null when the wallet cannot establish them. Sign what it shows with
+    /// `Signer.signScoped(wollet, pset, allowSighash, digest)`.
+    #[wasm_bindgen(js_name = signingScope)]
+    pub fn signing_scope(&self, pset: &Pset, allow_sighash: Vec<String>) -> Result<String, Error> {
+        let allowed = allowed_sighash(&allow_sighash)?;
+        let mut p: PartiallySignedTransaction = pset.clone().into();
+        lwk_wollet::strip_key_origins(&mut p);
+        let scope = self
+            .inner
+            .signing_scope(&p, &allowed)
+            .map_err(|e| Error::Generic(e.to_string()))?;
+        Ok(scope_json(&scope).to_string())
+    }
+
     /// Get a copy of the wallet descriptor of this wallet.
     pub fn descriptor(&self) -> Result<WolletDescriptor, Error> {
         Ok(self.inner.wollet_descriptor().into())
@@ -276,6 +302,48 @@ impl Tip {
     pub fn timestamp(&self) -> Option<u32> {
         self.inner.timestamp()
     }
+}
+
+/// The values of the kit's names of the hash types a caller allows besides `all`.
+pub(crate) fn allowed_sighash(names: &[String]) -> Result<Vec<u32>, Error> {
+    names
+        .iter()
+        .map(|n| lwk_common::allowed_sighash_from_name(n).map_err(Error::Generic))
+        .collect()
+}
+
+/// A signing scope as JSON for the page: ids in display hex, amounts as strings of atoms.
+pub(crate) fn scope_json(s: &lwk_wollet::SigningScope) -> serde_json::Value {
+    use serde_json::json;
+    json!({
+        "txid": s.txid.to_string(),
+        "lockTime": s.lock_time,
+        "digest": s.digest,
+        "signed": s.signed.iter().map(|c| json!({
+            "index": c.index,
+            "outpoint": c.outpoint.to_string(),
+            "asset": c.asset.to_string(),
+            "value": c.value.to_string(),
+            "sighash": c.sighash,
+            "sighashName": c.sighash_name,
+            "output": c.output,
+            "thisInputOnly": c.this_input_only,
+        })).collect::<Vec<_>>(),
+        "outputs": s.outputs.iter().map(|o| json!({
+            "index": o.index,
+            "script": o.script,
+            "mine": o.mine,
+            "mineUnopened": o.mine_unopened,
+            "fee": o.fee,
+            "asset": o.asset.map(|a| a.to_string()),
+            "value": o.value.map(|v| v.to_string()),
+        })).collect::<Vec<_>>(),
+        "covered": s.covered,
+        "balance": s.balance.iter().map(|(a, v)| (a.to_string(), json!(v.to_string()))).collect::<serde_json::Map<_, _>>(),
+        "fee": s.fee.map(|(a, v)| json!({ "asset": a.to_string(), "value": v.to_string() })),
+        "feeCovered": s.fee_covered,
+        "otherIssuances": s.other_issuances,
+    })
 }
 
 #[cfg(all(test, target_arch = "wasm32"))]

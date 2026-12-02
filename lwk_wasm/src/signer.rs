@@ -86,6 +86,72 @@ impl Signer {
         Ok(pset.into())
     }
 
+    /// Sign a PSET someone else built, as `Wollet.signingScope` showed it: every key origin on
+    /// it is taken off, the scope is read again and must give `shownDigest`, the wallet's own
+    /// origins are added, and exactly the coins the scope names are signed, each with the hash
+    /// type the scope allowed. Nothing is signed otherwise. Returns the PSET with no key origin
+    /// left on it, neither finalized nor broadcast.
+    #[wasm_bindgen(js_name = signScoped)]
+    pub fn sign_scoped(
+        &self,
+        wollet: &crate::Wollet,
+        pset: &Pset,
+        allow_sighash: Vec<String>,
+        shown_digest: &str,
+    ) -> Result<Pset, Error> {
+        let allowed = crate::wollet::allowed_sighash(&allow_sighash)?;
+        let w: &lwk_wollet::Wollet = wollet.as_ref();
+        let mut p: PartiallySignedTransaction = pset.clone().into();
+        lwk_wollet::strip_key_origins(&mut p);
+        let scope = w
+            .signing_scope(&p, &allowed)
+            .map_err(|e| Error::Generic(e.to_string()))?;
+        if scope.digest != shown_digest {
+            return Err(Error::Generic(
+                "the transaction is not the one shown; nothing was signed".to_string(),
+            ));
+        }
+        w.add_details(&mut p)?;
+        let only: Vec<usize> = scope.signed.iter().map(|c| c.index).collect();
+        let added = self
+            .inner
+            .sign_filtered(&mut p, Some(&only), Some(&allowed))?;
+        if added as usize != only.len() {
+            return Err(Error::Generic(
+                "the wallet could not sign every coin it showed; nothing was signed".to_string(),
+            ));
+        }
+        lwk_wollet::strip_key_origins(&mut p);
+        Ok(p.into())
+    }
+
+    /// Sign a PSET this wallet built itself: only the inputs that spend the wallet's unspent
+    /// coins, each one's witness utxo being the wallet's stored output (`lwk_wollet::Wollet::own_inputs`),
+    /// with `all` (or `default`) and the types listed in `allowSighash`. Refuses, signing
+    /// nothing, any other input it would sign with another type, and every `none`.
+    #[wasm_bindgen(js_name = signOwn)]
+    pub fn sign_own(
+        &self,
+        wollet: &crate::Wollet,
+        pset: Pset,
+        allow_sighash: Vec<String>,
+    ) -> Result<Pset, Error> {
+        let allowed = crate::wollet::allowed_sighash(&allow_sighash)?;
+        let w: &lwk_wollet::Wollet = wollet.as_ref();
+        let mut p: PartiallySignedTransaction = pset.into();
+        let own = w
+            .own_inputs(&p)
+            .map_err(|e| Error::Generic(e.to_string()))?;
+        w.add_details(&mut p)?;
+        let added = self
+            .inner
+            .sign_filtered(&mut p, Some(&own), Some(&allowed))?;
+        if added == 0 {
+            return Err(Error::Generic("No signature added".to_string()));
+        }
+        Ok(p.into())
+    }
+
     /// Sign a message with the master key, return the signature as a base64 string
     #[wasm_bindgen(js_name = signMessage)]
     pub fn sign_message(&self, message: &str) -> Result<String, Error> {
