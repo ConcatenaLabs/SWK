@@ -186,10 +186,10 @@ SEQUENTIAD_EXEC=/path/to/sequentiad cargo test -p lwk_wollet \
 key and scans it with the kit's `EsploraClient` against
 `lwk_wollet/tests/node_esplora.py`, a small esplora answering from a
 `sequentiad`'s RPC. A split pool pays the wallet at its staking key in two
-assets, joins leave and use coins at the key, someone else pays it in the
-clear and in confidence, and a block reward there waits out its maturity:
-each is counted and spent by ordinary sends, mined in blocks the node
-produces. It then runs `tests/node/staking_key.js`, which makes the browser
+assets, joins leave and use coins at the key, a record the network drops
+gives its coin back, someone else pays the key in the clear and in
+confidence, and a block reward there waits out its maturity: each is
+counted and spent by ordinary sends, mined in blocks the node produces. It then runs `tests/node/staking_key.js`, which makes the browser
 wallets' calls through the bindings against the same chain. It needs the node
 package above linked as `lwk_node`, `python3`, and a `sequentiad`:
 

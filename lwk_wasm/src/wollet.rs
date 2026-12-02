@@ -1,6 +1,6 @@
 use crate::blockdata::asset_id::AssetIds;
 use crate::{
-    AddressResult, Balance, Error, Network, OutPoint, Pset, PsetDetails, Transaction, TxBuilder,
+    AddressResult, Balance, Error, Network, Pset, PsetDetails, Transaction, TxBuilder,
     Txid, Update, WalletTx, WalletTxOut, WolletDescriptor,
 };
 use lwk_jade::derivation_path_to_vec;
@@ -20,7 +20,6 @@ struct StakingKeyCoinJs {
     confidential: bool,
     coinbase: bool,
     blocks_to_spend: u32,
-    join_coin: bool,
     spendable: bool,
 }
 
@@ -215,8 +214,8 @@ impl Wollet {
 
     /// The coins the next block may see spent, which `balance()` counts and
     /// `TxBuilder.finish(wollet)` selects from: the descriptor's and the staking
-    /// key's, less any immature coinbase output and the join's coin
-    /// (`setJoinCoin`). Largest first. Sign them only through `Signer.sign`.
+    /// key's, less any immature coinbase output. Largest first. Sign them only
+    /// through `Signer.sign`.
     #[wasm_bindgen(js_name = spendableUtxos)]
     pub fn spendable_utxos(&self) -> Result<Vec<WalletTxOut>, Error> {
         Ok(self
@@ -229,11 +228,13 @@ impl Wollet {
 
     /// Every unspent coin of the staking key, as plain objects
     /// `{ txid, vout, asset, value, height, confidential, coinbase,
-    /// blocksToSpend, joinCoin, spendable }`: `value` is a decimal string of
-    /// atoms, `height` is null while unconfirmed, `blocksToSpend` counts the
-    /// blocks before an immature coinbase may be spent, `joinCoin` marks the
-    /// coin `setJoinCoin` names, and `spendable` is whether `balance()` counts
-    /// it. Empty for a wallet built without a staking key.
+    /// blocksToSpend, spendable }`: `value` is a decimal string of atoms,
+    /// `height` is null while unconfirmed, `blocksToSpend` counts the blocks
+    /// before an immature coinbase may be spent, and `spendable` is whether
+    /// `balance()` counts it. Empty for a wallet built without a staking key.
+    ///
+    /// A coin that can fund a record (`buildDelegationCreateTx`) is one whose
+    /// asset is the Sequence token, which is not confidential and is spendable.
     #[wasm_bindgen(js_name = stakingKeyCoins)]
     pub fn staking_key_coins(&self) -> Result<JsValue, Error> {
         let coins: Vec<StakingKeyCoinJs> = self
@@ -249,7 +250,6 @@ impl Wollet {
                 confidential: c.confidential,
                 coinbase: c.coinbase,
                 blocks_to_spend: c.blocks_to_spend,
-                join_coin: c.join_coin,
                 spendable: c.spendable,
             })
             .collect();
@@ -261,18 +261,6 @@ impl Wollet {
     #[wasm_bindgen(js_name = stakingKeyScript)]
     pub fn staking_key_script(&self) -> Option<crate::Script> {
         self.inner.staking_key_script().map(Into::into)
-    }
-
-    /// Name the staking key's coin a join in flight is about to spend, or pass
-    /// nothing once the join has ended (its record is on the chain, or it was
-    /// given up). Until then `balance()` does not count it (the join's record
-    /// will hold it) and no transaction built with `finish(wollet)` spends it.
-    ///
-    /// The setting lives in this object only: set it again after building the
-    /// wallet anew while the join is in flight.
-    #[wasm_bindgen(js_name = setJoinCoin)]
-    pub fn set_join_coin(&mut self, coin: Option<OutPoint>) {
-        self.inner.set_join_coin(coin.map(Into::into));
     }
 
     /// Sequentia: build an opt-in-RBF *fee bump* for an unconfirmed transaction — re-pins the

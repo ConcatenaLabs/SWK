@@ -242,14 +242,16 @@ Changes by file:
   and without it. `utxos()` and `txos()` keep listing the descriptor's coins
   only, because a caller that signs a listed coin itself from its
   `(ext_int, wildcard_index)` would derive the wrong key for one of the key's;
-  `staking_key_coins()` lists those (with `blocks_to_spend`, `join_coin` and
-  `spendable`), and a `WalletTxOut` of the key has `is_staking_key()` and the
-  hardened `wildcard_index` 2^31. `balance()` and coin selection count what
+  `staking_key_coins()` lists those (with `blocks_to_spend` and `spendable`),
+  and a `WalletTxOut` of the key has `is_staking_key()` and the hardened
+  `wildcard_index` 2^31. `balance()` and coin selection count what
   `spendable_utxos()` lists: everything but a coinbase output the next block
   may not spend yet (1,000 blocks on the testnet, 100 on other networks,
-  `with_coinbase_maturity()` for any other figure) and the one coin
-  `set_join_coin()` names, the key's coin a join in flight is about to spend.
-  A `utxo_only` wallet refuses a staking key.
+  `with_coinbase_maturity()` for any other figure). Nothing else can be set
+  aside. Stake and record outputs are bare scripts, never the wallet's coins.
+  A transaction the network drops (a record at its statement's expiry, with
+  what was built on it) leaves the history at the next scan, and the coins it
+  spent are spendable again. A `utxo_only` wallet refuses a staking key.
 - `src/tx_builder.rs`: coin selection. For each asset a send takes only the
   coins it needs, explicit before confidential and the larger first; for the
   asset that pays the fee it weighs the transaction and takes the next coin
@@ -747,8 +749,8 @@ The fork is not published to npm; consumers build `pkg/` with `wasm-pack`.
   `addDelegationOutput()`.
 - `src/wollet.rs`: explicit-UTXO and rescue (bump/replace/CPFP) bindings;
   `new Wollet(network, descriptor, stakingPublicKey?, coinbaseMaturity?)`,
-  `spendableUtxos()`, `stakingKeyCoins()`, `stakingKeyScript()` and
-  `setJoinCoin(outpoint?)` for the staking key's coins (`WolletBuilder`:
+  `spendableUtxos()`, `stakingKeyCoins()` and `stakingKeyScript()` for the
+  staking key's coins (`WolletBuilder`:
   `withStakingKey`, `withCoinbaseMaturity`); `WalletTxOut.isStakingKey()`.
 - `src/network.rs`: `Network.regtestWithGenesis(policyAsset, genesisHash)`, a
   regtest network for a chain started with its own parameters, whose genesis

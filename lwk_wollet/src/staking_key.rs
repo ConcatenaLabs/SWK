@@ -21,13 +21,17 @@
 //!   `(ext_int, wildcard_index)` would derive the wrong key for one of the
 //!   staking key's coins; [`crate::Wollet::staking_key_coins`] lists those.
 //!
-//! Two kinds of coin are held back from [`crate::Wollet::balance`] and from coin
-//! selection, wherever they are:
+//! One kind of coin is held back from [`crate::Wollet::balance`] and from coin
+//! selection, wherever it is: a coinbase output until the next block may spend
+//! it (the chain's coinbase maturity, [`coinbase_maturity`]). Nothing else can
+//! be set aside. Stake and record outputs are bare scripts of the key, not its
+//! `P2WPKH`, so the wallet never holds them as coins and never selects them.
 //!
-//! * a coinbase output until the next block may spend it (the chain's coinbase
-//!   maturity, [`coinbase_maturity`]);
-//! * the staking key's coin that a join in flight is about to spend, named with
-//!   [`crate::Wollet::set_join_coin`]. The join's record will hold it.
+//! A join builds and signs its payment to the key (when no coin there is large
+//! enough) and its record before sending either, so no other transaction can
+//! take the coin between them. A record that is never mined (dropped by the
+//! network at its statement's expiry, or never relayed) leaves the wallet's
+//! history at the next scan, and the coin it spent is spendable again.
 
 use std::str::FromStr;
 
@@ -200,11 +204,8 @@ pub struct StakingKeyCoin {
     /// Blocks before the next block may spend it: 0 for any coin but an
     /// immature coinbase output.
     pub blocks_to_spend: u32,
-    /// Whether it is the coin a join in flight is about to spend
-    /// ([`crate::Wollet::set_join_coin`]).
-    pub join_coin: bool,
     /// Whether the wallet's balance counts it and a transaction the kit builds
-    /// may spend it: neither an immature coinbase nor the join's coin.
+    /// may spend it: any coin but an immature coinbase output.
     pub spendable: bool,
 }
 

@@ -62,8 +62,6 @@ pub struct Wollet {
     /// The wallet's staking key, tracked beside the descriptor
     /// ([`crate::staking_key`]).
     pub(crate) staking_key: Option<StakingKey>,
-    /// The staking key's coin a join in flight is about to spend.
-    join_coin: Option<OutPoint>,
     /// The chain's coinbase maturity, when it is not the network's default.
     coinbase_maturity: Option<u32>,
 }
@@ -300,7 +298,6 @@ impl WolletBuilder {
             max_weight_to_satisfy,
             utxo_only: self.utxo_only,
             staking_key,
-            join_coin: None,
             coinbase_maturity: self.coinbase_maturity,
         };
 
@@ -869,12 +866,11 @@ impl Wollet {
     /// [`Wollet::balance`] counts and what every transaction the kit builds
     /// selects from: the descriptor's coins and the staking key's
     /// ([`crate::staking_key`]), less any coinbase output the next block may not
-    /// spend yet and the staking key's coin a join in flight is about to spend
-    /// ([`Wollet::set_join_coin`]). Largest first.
+    /// spend yet. Largest first.
     pub fn spendable_utxos(&self) -> Result<Vec<WalletTxOut>, Error> {
         let mut utxos = vec![];
         for u in self.utxos_inner()? {
-            if self.join_coin == Some(u.outpoint) || is_empty_key_coin(&u) {
+            if is_empty_key_coin(&u) {
                 continue;
             }
             if self.blocks_to_spend(&u)? > 0 {
@@ -899,23 +895,6 @@ impl Wollet {
         self.staking_key.as_ref().map(|k| k.script.clone())
     }
 
-    /// Name the staking key's coin a join in flight is about to spend, or
-    /// `None` once the join has ended (its record is on the chain, or it was
-    /// given up). The coin is then left out of [`Wollet::spendable_utxos`], so
-    /// the balance does not count it (the join's record will hold it) and no
-    /// transaction the kit builds spends it, until it is released.
-    ///
-    /// The setting lives in this object only: set it again whenever the wallet
-    /// is built anew while the join is still in flight.
-    pub fn set_join_coin(&mut self, coin: Option<OutPoint>) {
-        self.join_coin = coin;
-    }
-
-    /// The coin [`Wollet::set_join_coin`] names, if any.
-    pub fn join_coin(&self) -> Option<OutPoint> {
-        self.join_coin
-    }
-
     /// The chain's coinbase maturity for a spend in the block at `spend_height`
     /// ([`WolletBuilder::with_coinbase_maturity`], or the network's).
     pub fn coinbase_maturity(&self, spend_height: u32) -> u32 {
@@ -938,9 +917,9 @@ impl Wollet {
         Ok(coinbase_blocks_to_spend(utxo.height, tip, maturity))
     }
 
-    /// Every unspent coin of the wallet's staking key, including those the
-    /// balance does not count yet: an immature coinbase, and the coin a join in
-    /// flight is about to spend. Empty when the wallet has no staking key.
+    /// Every unspent coin of the wallet's staking key, including an immature
+    /// coinbase output, which the balance does not count yet. Empty when the
+    /// wallet has no staking key.
     pub fn staking_key_coins(&self) -> Result<Vec<StakingKeyCoin>, Error> {
         let mut coins = vec![];
         for u in self.utxos_inner()? {
@@ -952,7 +931,6 @@ impl Wollet {
                 .tx(&u.outpoint.txid)
                 .is_some_and(|tx| tx.is_coinbase());
             let blocks_to_spend = self.blocks_to_spend(&u)?;
-            let join_coin = self.join_coin == Some(u.outpoint);
             coins.push(StakingKeyCoin {
                 outpoint: u.outpoint,
                 asset: u.unblinded.asset,
@@ -961,8 +939,7 @@ impl Wollet {
                 confidential: !is_explicit(&u.unblinded),
                 coinbase,
                 blocks_to_spend,
-                join_coin,
-                spendable: blocks_to_spend == 0 && !join_coin,
+                spendable: blocks_to_spend == 0,
             });
         }
         coins.sort_by(|a, b| {

@@ -10,9 +10,15 @@
 //! `pool_payouts_and_joins`, a split pool with the kit wallet as a member:
 //!
 //! - two joins' payments to the staking key, neither followed by its record:
-//!   both coins are counted; one is named the join's coin and is then neither
-//!   counted nor spent by a send; the join is then finished from it, and the
-//!   other is spent by an ordinary send;
+//!   both coins are counted and a send may spend either, also when the scan
+//!   that holds them was made by a wallet built without the key;
+//! - a record spending one of them, with a send built on its change, that the
+//!   network drops (at the statement's expiry on a node with the rule, by a
+//!   restart without the mempool on one without it): after the next scan both
+//!   are gone from the history and the coin is spendable again, through the
+//!   native client and through the bindings;
+//! - the join finished from the other coin, and the first coin spent by an
+//!   ordinary send; the stake and the record are never selected;
 //! - a split pool's claim pays the member at its staking key, in the Sequence
 //!   token and in a second asset whose fees went into the pool's pots: the
 //!   balance shows both after one scan, and ordinary sends spend them, the
@@ -64,8 +70,9 @@ use lwk_wollet::blocking::BlockchainBackend;
 use lwk_wollet::clients::blocking::EsploraClient;
 use lwk_wollet::sequentia_stake_records::{find_key_coins, key_coin_script};
 use lwk_wollet::{
-    build_delegation_create_tx, record_statement_expiry, sign_key_coin_input, DelegationCreatePlan,
-    TxBuilder, Wollet, WolletBuilder, WolletDescriptor, STAKING_KEY_WILDCARD_INDEX,
+    build_delegation_create_tx, record_statement_expiry, sequentia_stake_script,
+    sign_key_coin_input, DelegationCreatePlan, TxBuilder, Wollet, WolletBuilder, WolletDescriptor,
+    STAKING_KEY_WILDCARD_INDEX,
 };
 use serde_json::{json, Value as Json};
 
@@ -849,39 +856,143 @@ fn pool_payouts_and_joins() {
     assert!(listed.is_staking_key());
     assert_eq!(listed.wildcard_index, STAKING_KEY_WILDCARD_INDEX);
 
-    // Join A in flight: its coin is neither counted nor spent.
-    let with_a = kit.balance_of(seq);
-    kit.wollet.set_join_coin(Some(coin_a));
-    assert_eq!(
-        kit.balance_of(seq),
-        with_a - a_value,
-        "the join's coin is not counted"
-    );
+    // Any coin at the key is ordinary balance: a send of everything takes both.
     let drain_all = kit.signed(
         TxBuilder::new(kit.network)
             .drain_lbtc_wallet()
             .drain_lbtc_to(kit.address(5)),
     );
     assert!(
-        !spent(&drain_all).contains(&coin_a),
-        "a send never spends the join's coin"
-    );
-    assert!(
-        spent(&drain_all).contains(&coin_b),
-        "a send spends every other coin at the key"
-    );
-    // A send that needs more than the rest of the wallet holds is refused.
-    let short = TxBuilder::new(kit.network)
-        .add_explicit_recipient(&kit.address(6), kit.balance_of(seq) + 1, seq)
-        .unwrap()
-        .fee_rate(Some(FEE_RATE))
-        .finish(&kit.wollet);
-    assert!(
-        matches!(short, Err(lwk_wollet::Error::InsufficientFunds { .. })),
-        "{short:?}"
+        spent(&drain_all).contains(&coin_a) && spent(&drain_all).contains(&coin_b),
+        "a send may spend every coin at the key"
     );
 
-    // The join is finished from coin A: its record spends it.
+    // --- A record the network drops, with what was built on it -------------
+    // A record spending coin B, with change to the wallet, and a send built on
+    // that change. Neither is mined: the producer is told to leave the record
+    // out (prioritisetransaction), and the send cannot go without it. A node
+    // with the rule drops both once the record's statement expires; a node
+    // without it keeps them until it restarts without its mempool.
+    let tip = node.tip();
+    let expiry = tip + 2;
+    let (drop_raw, drop_id) = build_delegation_create_tx(&DelegationCreatePlan {
+        coin_txid: pay_b_id,
+        coin_vout: b_vout,
+        coin_value: 3 * COIN,
+        asset: seq,
+        controller_secret: kit.staker_secret,
+        signer: pool_pub.clone(),
+        record_value: RECORD,
+        change_spk: kit.address(8).script_pubkey(),
+        fee_atoms: RECORD_FEE,
+        dust_floor: 1_000,
+        locktime: tip,
+        genesis_hash: kit.network.genesis_hash(),
+        expiry_height: expiry,
+    })
+    .unwrap();
+    let dropped = decode_hex(&drop_raw);
+    let with_b = kit.balance_of(seq);
+    assert_eq!(kit.broadcast(&node, &dropped), drop_id);
+    node.rpc(
+        "prioritisetransaction",
+        json!([drop_id.to_string(), 0, -100_000_000]),
+    );
+    kit.scan(&node);
+    let change = find_coin(&dropped, &kit.address(8).script_pubkey(), seq);
+    let child = kit.signed(
+        TxBuilder::new(kit.network)
+            .set_wallet_utxos(vec![change])
+            .add_explicit_recipient(&node_to, COIN, seq)
+            .unwrap(),
+    );
+    let child_id = kit.broadcast(&node, &child);
+    kit.scan(&node);
+    assert!(
+        !kit.wollet
+            .spendable_utxos()
+            .unwrap()
+            .iter()
+            .any(|u| u.outpoint == coin_b),
+        "coin B is spent by the waiting record"
+    );
+    let waiting_balance = kit.balance_of(seq);
+    assert!(waiting_balance < with_b);
+    // The bindings' wallet sees the same, and keeps what it saw.
+    let update_path = Path::new(env!("CARGO_TARGET_TMPDIR")).join("staking_key_dropped.update");
+    let before_drop = json!({
+            "phase": "dropped-before",
+            "policy_asset": seq.to_string(),
+            "genesis_hash": kit.network.genesis_hash().to_string(),
+            "mnemonic": MNEMONIC,
+            "staker": kit.staker.to_hex(),
+            "esplora_url": node.esplora_url,
+            "update_path": update_path.display().to_string(),
+            "record": drop_id.to_string(),
+            "child": child_id.to_string(),
+            "coin": {"txid": coin_b.txid.to_string(), "vout": coin_b.vout},
+            "balance": waiting_balance.to_string(),
+    });
+    wasm_half(&before_drop);
+    let mut gone_at = None;
+    for _ in 0..4 {
+        node.produce(&pool);
+        let pool_now: Vec<String> = node
+            .rpc("getrawmempool", json!([]))
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t.as_str().unwrap().to_string())
+            .collect();
+        if !pool_now.contains(&drop_id.to_string()) {
+            assert!(
+                !pool_now.contains(&child_id.to_string()),
+                "dropped with the record"
+            );
+            gone_at = Some(node.tip());
+            break;
+        }
+    }
+    match gone_at {
+        Some(h) => println!(
+            "the record {drop_id} (expiry {expiry}) and the send on it were dropped by the node at block {h}"
+        ),
+        None => {
+            println!("the node kept the record past its expiry {expiry}: dropped by a restart without its mempool");
+            node.restart(&[]);
+            node.rpc("setfeeexchangerates", json!([rates]));
+        }
+    }
+    // The node no longer has it anywhere: not in a block, not waiting.
+    assert!(node
+        .try_rpc("getrawtransaction", json!([drop_id.to_string(), true]))
+        .is_err());
+    // The bindings first, then the native client: each checks on its own.
+    let mut after_drop = before_drop.clone();
+    after_drop["phase"] = json!("dropped-after");
+    after_drop["esplora_url"] = json!(node.esplora_url);
+    after_drop["balance"] = json!(with_b.to_string());
+    wasm_half(&after_drop);
+    kit.scan(&node);
+    assert!(
+        !kit.wollet
+            .transactions()
+            .unwrap()
+            .iter()
+            .any(|t| t.txid == drop_id || t.txid == child_id),
+        "the dropped record and the send on it leave the history"
+    );
+    assert!(
+        kit.wollet
+            .spendable_utxos()
+            .unwrap()
+            .iter()
+            .any(|u| u.outpoint == coin_b),
+        "coin B is spendable again"
+    );
+    assert_eq!(kit.balance_of(seq), with_b, "and counted again");
+
+    // --- The join, finished from coin A; coin B in an ordinary send --------
     let tip = node.tip();
     let (create_raw, create_id) = build_delegation_create_tx(&DelegationCreatePlan {
         coin_txid: pay_a_id,
@@ -901,7 +1012,6 @@ fn pool_payouts_and_joins() {
     .unwrap();
     let create = decode_hex(&create_raw);
     assert_eq!(kit.broadcast(&node, &create), create_id);
-    // Coin B goes out in an ordinary send, which the wallet built with A named.
     let send_b = kit.signed(
         TxBuilder::new(kit.network)
             .set_wallet_utxos(vec![coin_b])
@@ -916,10 +1026,36 @@ fn pool_payouts_and_joins() {
         "both mined"
     );
     kit.scan(&node);
-    kit.wollet.set_join_coin(None);
     assert!(
         kit.wollet.staking_key_coins().unwrap().is_empty(),
         "both coins spent"
+    );
+
+    // The stake and the record are the key's too, but never coins of the
+    // wallet: no selection takes them.
+    let stake_coin = find_coin(&bond, &sequentia_stake_script(&kit.staker, UNBONDING), seq);
+    assert_eq!(
+        create.output[0].value.explicit(),
+        Some(RECORD),
+        "the record is output 0"
+    );
+    let record_coin = OutPoint::new(create_id, 0);
+    let held: HashSet<OutPoint> = kit
+        .wollet
+        .spendable_utxos()
+        .unwrap()
+        .iter()
+        .map(|u| u.outpoint)
+        .collect();
+    assert!(!held.contains(&stake_coin) && !held.contains(&record_coin));
+    let drain_now = kit.signed(
+        TxBuilder::new(kit.network)
+            .drain_lbtc_wallet()
+            .drain_lbtc_to(kit.address(9)),
+    );
+    assert!(
+        !spent(&drain_now).contains(&stake_coin) && !spent(&drain_now).contains(&record_coin),
+        "a send takes neither the stake nor the record"
     );
     assert_eq!(
         node.rpc("getdelegationinfo", json!([]))[kit.staker.to_hex()],
@@ -1036,7 +1172,9 @@ fn pool_payouts_and_joins() {
         },
         "key_coins": [coin_json(&seq_coin, seq, paid[&seq]), coin_json(&gold_coin, gold, paid[&gold])],
     });
-    let wasm_send = wasm_half(&fixture);
+    let mut fixture = fixture;
+    fixture["phase"] = json!("payout");
+    let wasm_send = Txid::from_str(&wasm_half(&fixture)).unwrap();
     let wasm_tx = node_tx(&node, &wasm_send);
     assert_eq!(
         spent(&wasm_tx),
@@ -1089,8 +1227,8 @@ fn pool_payouts_and_joins() {
 /// Run `lwk_wasm/tests/node/staking_key.js` on `fixture`; it needs `node` and
 /// the wasm package built for node.js, linked as `lwk_node` in
 /// `lwk_wasm/tests/node/node_modules` (`lwk_wasm/README.md`), and fails the
-/// test without them. Returns the txid of the send it broadcast.
-fn wasm_half(fixture: &Json) -> Txid {
+/// test without them. Returns the last line it prints.
+fn wasm_half(fixture: &Json) -> String {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../lwk_wasm/tests/node");
     assert!(
         dir.join("node_modules/lwk_node").exists(),
@@ -1111,7 +1249,7 @@ fn wasm_half(fixture: &Json) -> Txid {
     println!("{stdout}");
     eprintln!("{}", String::from_utf8_lossy(&out.stderr));
     assert!(out.status.success(), "staking_key.js failed");
-    Txid::from_str(stdout.lines().last().unwrap().trim()).unwrap()
+    stdout.lines().last().unwrap().trim().to_string()
 }
 
 #[test]
