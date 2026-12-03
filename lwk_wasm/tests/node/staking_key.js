@@ -72,6 +72,40 @@ async function main() {
         console.log('ok');
         return;
     }
+    if (fx.phase === 'own-send') {
+        // The wallet's own send, applied as the apps apply their broadcast,
+        // seen waiting, then read confirmed after the block the Rust half
+        // makes: the send and the coins it made, at that height.
+        const wollet = new lwk.Wollet(network, descriptor, signer.stakerPublicKey());
+        await scan(wollet);
+        const pset = network.txBuilder()
+            .addExplicitRecipient(new lwk.Address(fx.pay_to), 5000000n, new lwk.AssetId(fx.policy_asset))
+            .feeRate(2000)
+            .finish(wollet);
+        const tx = wollet.finalize(signer.sign(pset)).extractTx();
+        const client = new lwk.EsploraClient(network, fx.esplora_url, false, 1, false);
+        const txid = (await client.broadcastTx(tx)).toString();
+        wollet.applyTransaction(tx);
+        const heightOf = () => wollet.transactions().find(t => t.txid().toString() === txid).height();
+        assert.strictEqual(heightOf(), undefined, 'applied: height not known');
+        await scan(wollet);
+        assert.strictEqual(heightOf(), undefined, 'waiting');
+        fs.writeFileSync(fx.sent_path, txid);
+        const t0 = Date.now();
+        while (!fs.existsSync(fx.mined_path)) {
+            if (Date.now() - t0 > 120000) throw new Error('no block came');
+            await new Promise(r => setTimeout(r, 200));
+        }
+        const height = Number(fs.readFileSync(fx.mined_path, 'utf8'));
+        await scan(wollet);
+        assert.strictEqual(heightOf(), height, 'confirmed at its block');
+        const made = wollet.spendableUtxos().filter(u => u.outpoint().txid().toString() === txid);
+        assert.ok(made.length > 0, 'the send made a coin of the wallet');
+        assert.ok(made.every(u => u.height() === height), 'its coins are confirmed');
+        console.log(`staking_key: own-send ${txid} read confirmed at ${height}`);
+        console.log('ok');
+        return;
+    }
     if (fx.phase === 'history') {
         const wollet = new lwk.Wollet(network, descriptor, signer.stakerPublicKey());
         await scan(wollet);

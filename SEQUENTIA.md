@@ -235,17 +235,24 @@ Changes by file:
   (wasm `checkStakingKey`) checks it. Every scan reads the key's whole
   history, following the server's pages on the esplora and the waterfalls
   protocols (`get_script_history_complete`; Electrum answers whole histories).
+  Every pager ends: a waterfalls answer for another page than the one asked
+  for, or a history past the pages a server may answer in, is an error, never
+  a shorter history.
   Its coins (a split pool's payouts in any asset, a solo staker's block
   rewards, the coin of a join whose record never went out, anything paid to
   it, confidential ones sent to the key's own `blech32` address) count in
   `balance()`, and every transaction the kit builds may spend them, each input
   carrying the key's origin `[fingerprint/2/0]` so the software signer signs it
-  like any other. `get_details` (wasm `psetDetails`) counts an input or output
-  on any script the wallet holds, the key's included, as the wallet's own,
-  whether or not the PSET carries key origins, at the wallet's own record of a
-  coin it holds, and reads explicit amounts as they are
-  (`lwk_common::pset_balance_with`), so a PSET someone else built that spends a
-  coin at the key shows the debit. A store of updates saved by a wallet
+  like any other. `get_details` (wasm `psetDetails`) is the reading for a
+  transaction this wallet built: a transaction anyone else built is read by the
+  signing-approval reading only. It counts an input or output on any script the
+  wallet holds, the key's included, as the wallet's own, whether or not the
+  PSET carries key origins, at the wallet's own record of a coin it holds, and
+  reads explicit amounts as they are (`lwk_common::pset_balance_with`). An input
+  on the wallet's script whose coin is not in its records yet is refused
+  (`InputNotInRecords`: update and try again), never read at the asset the PSET
+  states, and an output to the wallet's script that it cannot open is refused
+  too. A store of updates saved by a wallet
   without the key replays, update by update, into a wallet with it: the key's
   outputs in those updates are read as they are applied and kept out of the
   wallet's state hash, like the key's slot itself, so each later update still
@@ -258,13 +265,16 @@ Changes by file:
   `is_staking_key()` and the hardened `wildcard_index` 2^31. `balance()` and
   coin selection count what `spendable_utxos()` lists: everything but a
   coinbase output the next block may not spend yet (1,000 blocks on the
-  testnet and on the mainnet, which the kit knows by its `bc`/`sqb` addresses,
+  testnet, which the kit knows by its genesis hash however the network value
+  was built, and on the mainnet, which it knows by its `bc`/`sqb` addresses,
   100 on any other network; `with_coinbase_maturity()` for a custom chain's
   own figure). Nothing else can be set aside. Stake and record outputs are
   bare scripts, never the wallet's coins. A transaction that leaves the chain
   and the mempool (a record at its statement's expiry, with what was built on
   it) leaves the history at the next scan, whether or not a block came, and
-  the coins it spent are spendable again. A `utxo_only` wallet refuses a
+  the coins it spent are spendable again; a transaction the wallet applied
+  itself when it sent it reads as confirmed, with its block's height, at the
+  first scan that finds it in a block, even at the same tip. A `utxo_only` wallet refuses a
   staking key.
 - `src/tx_builder.rs`: coin selection. For each asset a send takes only the
   coins it needs, explicit before confidential and the larger first; for the

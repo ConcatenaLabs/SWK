@@ -1443,12 +1443,30 @@ impl Wollet {
             .ok_or_else(|| Error::MissingIssuance)
     }
 
-    /// Get the PSET details with respect to the wallet
+    /// Get the PSET details with respect to the wallet: the net effect on its
+    /// balance, the fee, the recipients, the signatures and issuances.
+    ///
+    /// This reading is for a transaction **this wallet built**
+    /// ([`crate::TxBuilder::finish`]), where the wallet chose the inputs and
+    /// did any blinding itself. A transaction built by anyone else is read by
+    /// the signing-approval reading only, never by this one, and an app shows
+    /// this reading for no such transaction: it counts a blinded output to the
+    /// wallet's script once its value proof checks, which proves nothing about
+    /// whether the wallet can open it.
+    ///
+    /// Sequentia: an input on any script the wallet holds, its staking key's
+    /// included, is the wallet's, with or without key origins in the PSET, and
+    /// is read at the wallet's own record of the coin. An input of the wallet's
+    /// whose coin is not in its records (a payment it has not scanned yet) is
+    /// refused ([`lwk_common::Error::InputNotInRecords`]: update and try
+    /// again), never read at the asset and amount the PSET states.
     pub fn get_details(&self, pset: &PartiallySignedTransaction) -> Result<PsetDetails, Error> {
         // Sequentia: what the wallet holds counts as its own, its staking key's
         // scripts and coins included ([`crate::staking_key`]), whether or not
         // the PSET carries key origins; a coin it holds is counted at the
-        // wallet's own record of it; explicit amounts are read as they are.
+        // wallet's own record of it, and an input of its own whose coin it has
+        // no record of refuses the reading; explicit amounts are read as they
+        // are.
         #[cfg(feature = "sequentia")]
         let balance = lwk_common::pset_balance_with(
             pset,
@@ -1456,6 +1474,7 @@ impl Wollet {
             self.network.address_params(),
             &|s| self.cache.paths.contains_key(s),
             &|o| self.cache.get_unblinded(o).copied(),
+            true,
             true,
         )?;
         #[cfg(not(feature = "sequentia"))]

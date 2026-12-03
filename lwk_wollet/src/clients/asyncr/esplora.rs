@@ -873,7 +873,7 @@ impl EsploraClient {
         }
         let base_desc = descriptor.bitcoin_descriptor_without_key_origin()?;
 
-        let mut page = 0;
+        let mut page: u16 = 0;
         let mut data = Data::default();
         let mut scripts_by_address = HashMap::new();
         let mut first_pages: HashMap<String, Vec<History>> = HashMap::new();
@@ -923,6 +923,15 @@ impl EsploraClient {
             }
 
             let waterfalls_result: WaterfallsResult = serde_json::from_str(&body)?;
+            // The child indexes below are counted from the page number, so a
+            // server that answers another page than the one asked for is not
+            // read at all.
+            if waterfalls_result.page != page {
+                return Err(Error::Generic(format!(
+                    "the waterfalls server answered page {} when page {page} was asked for",
+                    waterfalls_result.page
+                )));
+            }
             // An address this answer says has more is read whole later, and merged from that
             // reading alone: its first page here is not merged.
             let follows: HashSet<String> = waterfalls_result
@@ -991,7 +1000,9 @@ impl EsploraClient {
                 }
             }
             data.tip = waterfalls_result.tip;
-            page = waterfalls_result.page + 1;
+            page = page
+                .checked_add(1)
+                .ok_or_else(|| history_too_long("the wallet's descriptor"))?;
 
             let total = waterfalls_result
                 .txs_seen
@@ -1477,6 +1488,12 @@ impl From<EsploraTx> for History {
 /// Confirmed transactions esplora returns per page of an address history.
 const ESPLORA_CHAIN_PAGE: usize = 25;
 
+fn history_too_long(what: &str) -> Error {
+    Error::Generic(format!(
+        "the history of {what} runs past the pages a server may answer in; it was not read"
+    ))
+}
+
 #[derive(Deserialize)]
 struct EsploraTx {
     txid: elements::Txid,
@@ -1574,11 +1591,7 @@ where
     let mut pages = vec![entries];
     let mut page: u16 = 0;
     while more {
-        page = page.checked_add(1).ok_or_else(|| {
-            Error::Generic(format!(
-                "the history of {what} has more pages than can be asked for"
-            ))
-        })?;
+        page = page.checked_add(1).ok_or_else(|| history_too_long(what))?;
         let (entries, has_more) = fetch(page).await?;
         pages.push(entries);
         more = has_more;

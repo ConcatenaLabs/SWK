@@ -1654,6 +1654,105 @@ fn block_rewards_and_payments() {
     assert_eq!(kit.balance_of(seq), with_coin);
     println!("a send dropped with the tip unchanged at {tip} left the wallet; its coin is back");
 
+    // --- The wallet's own send, applied when sent, confirms with its block ---
+    // Applied as the apps apply their own broadcast (height not known), seen
+    // waiting by one scan, then mined: the first scan after its block gives it
+    // and its change the block's height. Natively, then through the bindings.
+    let own = kit.signed(
+        TxBuilder::new(kit.network)
+            .add_explicit_recipient(&node_addr, COIN / 10, seq)
+            .unwrap(),
+    );
+    let own_id = kit.broadcast(&node, &own);
+    kit.wollet.apply_transaction(own.clone()).unwrap();
+    let own_height = |kit: &Kit| {
+        kit.wollet
+            .transactions()
+            .unwrap()
+            .into_iter()
+            .find(|t| t.txid == own_id)
+            .expect("the wallet holds its own send")
+            .height
+    };
+    assert_eq!(own_height(&kit), None);
+    kit.scan(&node);
+    assert_eq!(own_height(&kit), None, "waiting");
+    assert!(node.produce(&producer).contains(&own_id));
+    kit.scan(&node);
+    assert_eq!(own_height(&kit), Some(node.tip()), "confirmed at its block");
+    let change: Vec<_> = kit
+        .wollet
+        .spendable_utxos()
+        .unwrap()
+        .into_iter()
+        .filter(|u| u.outpoint.txid == own_id)
+        .collect();
+    assert!(!change.is_empty(), "the send made a coin of the wallet's");
+    assert!(
+        change.iter().all(|u| u.height == Some(node.tip())),
+        "its coins are confirmed"
+    );
+    println!(
+        "the wallet's own send {own_id}, applied when sent, read confirmed at {}",
+        node.tip()
+    );
+    // The bindings: the JS half sends and applies, scans while it waits, then
+    // signals; the block is made here; the JS half scans and checks.
+    let signal = Path::new(env!("CARGO_TARGET_TMPDIR")).join("staking_key_own_send");
+    let sent = signal.with_extension("sent");
+    let mined = signal.with_extension("mined");
+    let _ = std::fs::remove_file(&sent);
+    let _ = std::fs::remove_file(&mined);
+    let own_fx = json!({
+        "phase": "own-send",
+        "policy_asset": seq.to_string(),
+        "genesis_hash": kit.network.genesis_hash().to_string(),
+        "mnemonic": MNEMONIC,
+        "staker": kit.staker.to_hex(),
+        "esplora_url": node.esplora_url,
+        "pay_to": node_addr.to_string(),
+        "sent_path": sent.display().to_string(),
+        "mined_path": mined.display().to_string(),
+    });
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../lwk_wasm/tests/node");
+    let fx_path = Path::new(env!("CARGO_TARGET_TMPDIR")).join("staking_key_own_send.json");
+    std::fs::write(&fx_path, own_fx.to_string()).unwrap();
+    let mut js = Command::new("node")
+        .arg(dir.join("staking_key.js"))
+        .arg(&fx_path)
+        .current_dir(&dir)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("node runs");
+    let t0 = Instant::now();
+    while !sent.exists() {
+        if let Ok(Some(status)) = js.try_wait() {
+            let out = js.wait_with_output().unwrap();
+            panic!(
+                "staking_key.js ended ({status}) before sending: {}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        assert!(
+            t0.elapsed() < Duration::from_secs(120),
+            "the JS half did not send"
+        );
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    let js_send = Txid::from_str(std::fs::read_to_string(&sent).unwrap().trim()).unwrap();
+    assert!(node.produce(&producer).contains(&js_send));
+    std::fs::write(&mined, node.tip().to_string()).unwrap();
+    let out = js.wait_with_output().unwrap();
+    println!("{}", String::from_utf8_lossy(&out.stdout));
+    eprintln!("{}", String::from_utf8_lossy(&out.stderr));
+    assert!(out.status.success(), "staking_key.js own-send failed");
+    let _ = std::fs::remove_file(&fx_path);
+    let _ = std::fs::remove_file(&sent);
+    let _ = std::fs::remove_file(&mined);
+    kit.scan(&node);
+
     // --- The reward, one block before it may be spent -----------------------
     while kit
         .wollet

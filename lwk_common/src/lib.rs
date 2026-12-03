@@ -379,7 +379,7 @@ pub fn pset_balance_with_scripts(
     params: &'static elements::AddressParams,
     own_script: &dyn Fn(&Script) -> bool,
 ) -> Result<PsetBalance, Error> {
-    pset_balance_with(pset, descriptor, params, own_script, &|_| None, false)
+    pset_balance_with(pset, descriptor, params, own_script, &|_| None, false, false)
 }
 
 /// [`pset_balance`] for a wallet that knows more than its descriptor's derivations.
@@ -394,6 +394,11 @@ pub fn pset_balance_with_scripts(
 /// - `explicit_ok`: an explicit (unblinded) input or output of the wallet's is counted at its
 ///   explicit asset and amount, as on Sequentia, where explicit is the default; otherwise it is
 ///   an error, as on Liquid.
+/// - `records_only`: an input of the wallet's whose coin `held_coin` does not know is refused
+///   ([`Error::InputNotInRecords`]) instead of being read at what the PSET states. A signature
+///   over a segwit v0 input commits to the coin's amount but not to its asset, so the PSET's word
+///   for a coin the wallet has not scanned yet is not evidence of what it spends.
+#[allow(clippy::too_many_arguments)]
 pub fn pset_balance_with(
     pset: &PartiallySignedTransaction,
     descriptor: &ConfidentialDescriptor<DescriptorPublicKey>,
@@ -401,6 +406,7 @@ pub fn pset_balance_with(
     held_script: &dyn Fn(&Script) -> bool,
     held_coin: &dyn Fn(&elements::OutPoint) -> Option<elements::TxOutSecrets>,
     explicit_ok: bool,
+    records_only: bool,
 ) -> Result<PsetBalance, Error> {
     let secp = Secp256k1::new();
     let mut balances: BTreeMap<AssetId, i64> = BTreeMap::new();
@@ -447,6 +453,12 @@ pub fn pset_balance_with(
                 if let Some(secrets) = held_coin(&input.previous_outpoint()) {
                     *balances.entry(secrets.asset).or_default() -= secrets.value as i64;
                     continue;
+                }
+                if records_only {
+                    return Err(Error::InputNotInRecords {
+                        idx,
+                        outpoint: input.previous_outpoint(),
+                    });
                 }
 
                 // We expect the input to be blinded

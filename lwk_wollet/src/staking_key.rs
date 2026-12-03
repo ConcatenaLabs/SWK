@@ -78,7 +78,8 @@ pub const SEQUENTIA_MAINNET_COINBASE_MATURITY: u32 = 1000;
 /// The coinbase maturity a spend in the block at `spend_height` must meet on
 /// `network`, as the node reads it (`CoinbaseMaturityAt`):
 ///
-/// * the Sequentia testnet: 1,000 blocks from block 93,800, 100 below it;
+/// * the Sequentia testnet, recognised by its genesis hash, however the
+///   network value was built: 1,000 blocks from block 93,800, 100 below it;
 /// * the Sequentia mainnet, recognised by its addresses (`bc` and `sqb`):
 ///   1,000 from block 1;
 /// * any other network: 100, the figure every chain inherits.
@@ -86,7 +87,7 @@ pub const SEQUENTIA_MAINNET_COINBASE_MATURITY: u32 = 1000;
 /// A custom chain started with `-con_coinbase_maturity` has another figure,
 /// which the app must give to [`crate::WolletBuilder::with_coinbase_maturity`].
 pub fn coinbase_maturity(network: &Network, spend_height: u32) -> u32 {
-    if *network == Network::sequentia_testnet() {
+    if network.genesis_hash() == Network::sequentia_testnet().genesis_hash() {
         if spend_height >= SEQUENTIA_TESTNET_COINBASE_MATURITY_HEIGHT {
             SEQUENTIA_TESTNET_COINBASE_MATURITY
         } else {
@@ -289,6 +290,22 @@ mod tests {
         assert_eq!(coinbase_maturity(&testnet, 93_799), 100);
         assert_eq!(coinbase_maturity(&testnet, 93_800), 1_000);
         assert_eq!(coinbase_maturity(&Network::default_regtest(), 93_800), 100);
+    }
+
+    #[test]
+    fn the_testnet_is_known_by_its_genesis_however_built() {
+        let testnet = Network::sequentia_testnet();
+        let built_otherwise = Network::CustomElements(
+            lwk_common::ElementsParamsBuilder::new()
+                .with_genesis_hash(testnet.genesis_hash())
+                .with_policy_asset(*testnet.policy_asset())
+                .with_name("my-testnet")
+                .build()
+                .unwrap(),
+        );
+        assert_ne!(built_otherwise, testnet);
+        assert_eq!(coinbase_maturity(&built_otherwise, 93_800), 1_000);
+        assert_eq!(coinbase_maturity(&built_otherwise, 93_799), 100);
     }
 
     #[test]

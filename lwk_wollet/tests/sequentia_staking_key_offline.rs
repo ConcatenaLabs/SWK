@@ -401,6 +401,54 @@ fn a_site_pset_spending_a_key_coin_shows_the_debit() {
     assert_eq!(signer.sign(&mut pset).unwrap(), 1);
 }
 
+/// A coin on the wallet's own script that the wallet has not scanned yet: a
+/// PSET spending it under another asset is refused, never read at the PSET's
+/// word, and read at the wallet's record once it has scanned. At a descriptor
+/// address and at the staking address.
+#[test]
+fn a_coin_not_yet_scanned_is_refused_not_read() {
+    let (_, desc, key) = parts();
+    let mut wollet = keyed(&desc, &key);
+    let mut chain = Mock::at(1);
+    // A first scan: the wallet learns its scripts, and holds nothing.
+    wollet
+        .apply_update(chain.full_scan(&wollet).unwrap().unwrap())
+        .unwrap();
+    let junk = elements::AssetId::from_slice(&[7u8; 32]).unwrap();
+    let address = wollet.address(Some(0)).unwrap().address().script_pubkey();
+    for (marker, script) in [(6u8, address), (7u8, key_script(&key))] {
+        let payment = tx(vec![foreign(marker)], vec![explicit(100_000_000, script)]);
+        chain.confirm(&payment, 1 + marker as u32);
+        let coin = OutPoint::new(payment.txid(), 0);
+        // The PSET's word for the coin: the right amount, a junk asset.
+        let mut stated = payment.output[0].clone();
+        stated.asset = elements::confidential::Asset::Explicit(junk);
+        let mut pset = PartiallySignedTransaction::new_v2();
+        let mut input = Input::from_prevout(coin);
+        input.witness_utxo = Some(stated);
+        pset.add_input(input);
+        pset.add_output(Output::new_explicit(
+            Script::from(vec![0x51]),
+            99_999_000,
+            asset(),
+            None,
+        ));
+        pset.add_output(Output::new_explicit(Script::new(), 1_000, asset(), None));
+
+        let err = wollet.get_details(&pset).unwrap_err().to_string();
+        assert!(
+            err.contains("is not in this wallet's records yet"),
+            "refused, not read at the PSET's word: {err}"
+        );
+        wollet
+            .apply_update(chain.full_scan(&wollet).unwrap().unwrap())
+            .unwrap();
+        let read = wollet.get_details(&pset).unwrap();
+        assert_eq!(read.balance.balances.get(&asset()), Some(&-100_000_000));
+        assert_eq!(read.balance.balances.get(&junk), None);
+    }
+}
+
 /// The key given is checked against the signer's own m/2/0.
 #[test]
 fn the_staking_key_is_checked_against_the_signer() {
@@ -440,6 +488,7 @@ fn reply(stream: &mut TcpStream, body: Vec<u8>) {
 fn waterfalls_server(
     address: String,
     tip: BlockHeader,
+    earlier: Transaction,
     payment: Transaction,
 ) -> (
     String,
@@ -456,6 +505,7 @@ fn waterfalls_server(
     let seen = Arc::new(Mutex::new(Vec::<String>::new()));
     let (stop2, seen2) = (stop.clone(), seen.clone());
     let txid = payment.txid().to_string();
+    let earlier_txid = earlier.txid().to_string();
     let server = std::thread::spawn(move || {
         while !stop2.load(Ordering::Relaxed) {
             match listener.accept() {
@@ -482,7 +532,11 @@ fn waterfalls_server(
                     } else if path == format!("/v2/waterfalls?addresses={address}&page=0")
                         || path == format!("/v2/waterfalls?addresses={address}")
                     {
-                        reply(&mut s, page(0, serde_json::json!([]), true));
+                        let tx = serde_json::json!([{
+                            "txid": earlier_txid, "height": 1, "block_hash": tip_hash.to_string(),
+                            "block_timestamp": 1, "v": 0
+                        }]);
+                        reply(&mut s, page(0, tx, true));
                     } else if path == format!("/v2/waterfalls?addresses={address}&page=1") {
                         let tx = serde_json::json!([{
                             "txid": txid, "height": 1, "block_hash": tip_hash.to_string(),
@@ -495,6 +549,8 @@ fn waterfalls_server(
                         reply(&mut s, tip_hex.clone().into_bytes());
                     } else if path == format!("/tx/{txid}/raw") {
                         reply(&mut s, serialize(&payment));
+                    } else if path == format!("/tx/{earlier_txid}/raw") {
+                        reply(&mut s, serialize(&earlier));
                     } else {
                         let head = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
                         s.write_all(head.as_bytes()).unwrap();
@@ -510,15 +566,16 @@ fn waterfalls_server(
     (format!("http://127.0.0.1:{port}"), stop, seen, server)
 }
 
-fn waterfalls_case() -> (Wollet, String, Transaction) {
+fn waterfalls_case() -> (Wollet, String, Transaction, Transaction) {
     let (_, desc, key) = parts();
     let wollet = keyed(&desc, &key);
     let script = wollet.staking_key_script().unwrap();
     let address = Address::from_script(&script, None, Network::default_regtest().address_params())
         .unwrap()
         .to_string();
+    let earlier = tx(vec![foreign(8)], vec![explicit(20_000, script.clone())]);
     let payment = tx(vec![foreign(5)], vec![explicit(50_000, script)]);
-    (wollet, address, payment)
+    (wollet, address, earlier, payment)
 }
 
 fn stop_server(port_url: &str, stop: Arc<AtomicBool>, server: std::thread::JoinHandle<()>) {
@@ -531,8 +588,8 @@ fn stop_server(port_url: &str, stop: Arc<AtomicBool>, server: std::thread::JoinH
 /// key's history in two pages, the payment on the second; a scan reads both.
 #[tokio::test]
 async fn a_waterfalls_scan_reads_the_keys_second_page() {
-    let (mut wollet, address, payment) = waterfalls_case();
-    let (url, stop, seen, server) = waterfalls_server(address.clone(), header(1), payment);
+    let (mut wollet, address, earlier, payment) = waterfalls_case();
+    let (url, stop, seen, server) = waterfalls_server(address.clone(), header(1), earlier, payment);
     let mut client = EsploraClientBuilder::new(&url, Network::default_regtest())
         .waterfalls(true)
         .build()
@@ -550,17 +607,17 @@ async fn a_waterfalls_scan_reads_the_keys_second_page() {
     );
     assert_eq!(
         balance(&wollet),
-        50_000,
+        70_000,
         "the payment on the second page is counted"
     );
-    assert_eq!(wollet.staking_key_coins().unwrap().len(), 1);
+    assert_eq!(wollet.staking_key_coins().unwrap().len(), 2);
 }
 
 /// The blocking client (Ambra's), on the same server.
 #[test]
 fn a_blocking_waterfalls_scan_reads_the_keys_second_page() {
-    let (mut wollet, address, payment) = waterfalls_case();
-    let (url, stop, seen, server) = waterfalls_server(address.clone(), header(1), payment);
+    let (mut wollet, address, earlier, payment) = waterfalls_case();
+    let (url, stop, seen, server) = waterfalls_server(address.clone(), header(1), earlier, payment);
     let mut client = EsploraClientBuilder::new(&url, Network::default_regtest())
         .waterfalls(true)
         .build_blocking()
@@ -578,7 +635,88 @@ fn a_blocking_waterfalls_scan_reads_the_keys_second_page() {
     );
     assert_eq!(
         balance(&wollet),
-        50_000,
+        70_000,
         "the payment on the second page is counted"
+    );
+}
+
+/// A waterfalls server that answers the descriptor's scan with another page
+/// than the one asked for is not read: the child indexes are counted from the
+/// page number.
+#[tokio::test]
+async fn a_waterfalls_server_answering_another_page_is_refused() {
+    let (wollet, _, _, _) = waterfalls_case();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop2 = stop.clone();
+    let server = std::thread::spawn(move || {
+        while !stop2.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut s, _)) => {
+                    s.set_nonblocking(false).unwrap();
+                    let mut buf = [0u8; 16384];
+                    let _ = s.read(&mut buf).unwrap_or(0);
+                    reply(
+                        &mut s,
+                        br#"{"txs_seen":{},"page":3,"tip":null,"has_more":null}"#.to_vec(),
+                    );
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(e) => panic!("accept: {e}"),
+            }
+        }
+    });
+    let url = format!("http://127.0.0.1:{port}");
+    let mut client = EsploraClientBuilder::new(&url, Network::default_regtest())
+        .waterfalls(true)
+        .build()
+        .unwrap();
+    client.avoid_encryption();
+    let err = client.full_scan(&wollet).await.unwrap_err().to_string();
+    stop_server(&url, stop, server);
+    assert!(
+        err.contains("answered page 3 when page 0 was asked for"),
+        "{err}"
+    );
+}
+
+/// An output to the wallet's own script blinded to someone else's key (the
+/// wallet cannot open it): this reading refuses the transaction rather than
+/// count the output as received.
+#[test]
+fn an_output_to_the_wallet_blinded_by_someone_else_is_refused() {
+    let (_, desc, key) = parts();
+    let mut wollet = keyed(&desc, &key);
+    let mut chain = Mock::at(1);
+    let a0 = wollet.address(Some(0)).unwrap().address().script_pubkey();
+    let funding = tx(vec![foreign(9)], vec![explicit(1_000_000, a0)]);
+    chain.confirm(&funding, 2);
+    wollet
+        .apply_update(chain.full_scan(&wollet).unwrap().unwrap())
+        .unwrap();
+    // The wallet's own address 1, blinded to a key that is not the wallet's.
+    let own = wollet.address(Some(1)).unwrap().address().script_pubkey();
+    let other = elements::secp256k1_zkp::SecretKey::from_slice(&[9u8; 32])
+        .unwrap()
+        .public_key(&elements::secp256k1_zkp::Secp256k1::new());
+    let foreign_blinded = Address::from_script(
+        &own,
+        Some(other),
+        Network::default_regtest().address_params(),
+    )
+    .unwrap();
+    let pset = lwk_wollet::TxBuilder::new(Network::default_regtest())
+        .add_recipient(&foreign_blinded, 100_000, asset())
+        .unwrap()
+        .finish(&wollet)
+        .unwrap();
+    let err = wollet.get_details(&pset).unwrap_err().to_string();
+    assert!(
+        err.contains("cannot be unblinded"),
+        "refused, not counted: {err}"
     );
 }

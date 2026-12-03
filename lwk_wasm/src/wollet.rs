@@ -321,7 +321,15 @@ impl Wollet {
         Ok(pset.into())
     }
 
-    /// Get the PSET details with respect to the wallet
+    /// Get the PSET details with respect to the wallet.
+    ///
+    /// For a transaction this wallet built (`TxBuilder.finish(wollet)`) only.
+    /// A transaction built by anyone else (a site, a counterparty) is read by
+    /// the signing-approval reading, never by this one: this one counts a
+    /// blinded output to the wallet's script once its value proof checks.
+    /// An input on the wallet's address whose coin the wallet has not scanned
+    /// yet makes it throw ("a coin at your address ... is not in this
+    /// wallet's records yet: update and try again"): scan, then read again.
     #[wasm_bindgen(js_name = psetDetails)]
     pub fn pset_details(&self, pset: &Pset) -> Result<PsetDetails, Error> {
         let pset: PartiallySignedTransaction = pset.clone().into();

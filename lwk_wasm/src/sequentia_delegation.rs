@@ -7,9 +7,10 @@
 //! stakerPublicKey)`) lists those coins (`Wollet.stakingKeyCoins()`), so a join
 //! is:
 //!
-//! 1. a spendable, explicit Sequence token coin at the key that holds the
-//!    record and its fee: the record spends it (the record builder takes the
-//!    coin and nothing else, and pays any `change` the recipe asks for);
+//! 1. a confirmed, spendable, explicit Sequence token coin at the key that
+//!    holds at least a full join and its fee, and at most twice that: the
+//!    record spends it whole (one input, the record, its statement, the fee;
+//!    no change);
 //! 2. or, when no coin there is used, `TxBuilder.addRecordAuthorization(
 //!    stakerPublicKey, recordAtoms + feeAtoms)`, an ordinary wallet payment
 //!    to the staking key's `P2WPKH`, then the record, funded by that payment's
