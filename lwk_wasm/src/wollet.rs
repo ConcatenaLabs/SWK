@@ -61,10 +61,12 @@ impl Wollet {
     /// names the master fingerprint the key is under.
     ///
     /// `coinbaseMaturity`, when given, is the chain's coinbase maturity in
-    /// blocks. The kit knows the Sequentia testnet's (1,000) and mainnet's
-    /// (1,000), and gives any other network 100. On a custom chain started
-    /// with `-con_coinbase_maturity`, pass that figure, or block rewards count
-    /// before the chain lets them be spent.
+    /// blocks. The kit knows the Sequentia testnet's (1,000, by its genesis)
+    /// and mainnet's (1,000, by its `bc`/`sqb` addresses), and gives any other
+    /// network 100. Pass the figure on a custom chain started with
+    /// `-con_coinbase_maturity`, and on a custom chain that uses the mainnet's
+    /// address prefixes, or block rewards count before the chain lets them be
+    /// spent, or after.
     ///
     /// Take `stakingPublicKey` from the wallet's own signer and nowhere else
     /// (`Signer.stakerPublicKey()`), and check it with `checkStakingKey(signer)`.
@@ -325,11 +327,16 @@ impl Wollet {
     ///
     /// For a transaction this wallet built (`TxBuilder.finish(wollet)`) only.
     /// A transaction built by anyone else (a site, a counterparty) is read by
-    /// the signing-approval reading, never by this one: this one counts a
-    /// blinded output to the wallet's script once its value proof checks.
-    /// An input on the wallet's address whose coin the wallet has not scanned
-    /// yet makes it throw ("a coin at your address ... is not in this
-    /// wallet's records yet: update and try again"): scan, then read again.
+    /// the signing-approval reading, never by this one.
+    ///
+    /// Every input is looked up by its outpoint in the wallet's records
+    /// first; a coin the wallet holds is read at the record. It throws when an
+    /// input presents a held coin differently from the record ("describes
+    /// this wallet's coin ... differently from the wallet's records"), when
+    /// an input on the wallet's address spends a coin not yet scanned ("a
+    /// coin at your address ... is not in this wallet's records yet: update
+    /// and try again": scan, then read again), and when an output to the
+    /// wallet's script is blinded to a key it cannot open.
     #[wasm_bindgen(js_name = psetDetails)]
     pub fn pset_details(&self, pset: &Pset) -> Result<PsetDetails, Error> {
         let pset: PartiallySignedTransaction = pset.clone().into();

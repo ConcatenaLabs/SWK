@@ -144,11 +144,11 @@ const SEQUENCE_LOCKTIME_MASK: u32 = 0x0000_ffff;
 /// second-generation way: 163,000 on the Sequentia testnet, 1 on every other
 /// chain.
 ///
-/// The testnet is recognised by its whole definition, genesis hash included,
-/// so a chain started afresh under the same name falls to the rule every new
-/// chain has from its first block.
+/// The testnet is recognised by its genesis hash, however the network value
+/// was built, so a chain started afresh, which has another genesis, falls to
+/// the rule every new chain has from its first block.
 pub fn pos_records_v2_height(network: &lwk_common::Network) -> u32 {
-    if *network == lwk_common::Network::sequentia_testnet() {
+    if network.genesis_hash() == lwk_common::Network::sequentia_testnet().genesis_hash() {
         SEQUENTIA_TESTNET_POS_RECORDS_V2_HEIGHT
     } else {
         1
@@ -1091,6 +1091,25 @@ pub(crate) mod tests {
         assert_eq!(
             StakeRecordSigning::for_network(&regtest, 0),
             StakeRecordSigning::SegwitV0
+        );
+    }
+
+    #[test]
+    fn the_testnet_is_known_by_its_genesis_however_built() {
+        let testnet = lwk_common::Network::sequentia_testnet();
+        let built_otherwise = lwk_common::Network::CustomElements(
+            lwk_common::ElementsParamsBuilder::new()
+                .with_genesis_hash(testnet.genesis_hash())
+                .with_policy_asset(*testnet.policy_asset())
+                .with_name("custom-testnet")
+                .build()
+                .unwrap(),
+        );
+        assert_ne!(built_otherwise, testnet);
+        assert_eq!(pos_records_v2_height(&built_otherwise), 163_000);
+        assert_eq!(
+            StakeRecordSigning::for_network(&built_otherwise, 162_998),
+            StakeRecordSigning::Legacy
         );
     }
 

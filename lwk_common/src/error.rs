@@ -27,6 +27,9 @@ pub enum Error {
     #[error("a coin at your address ({outpoint}, input #{idx}) is not in this wallet's records yet: update and try again")]
     InputNotInRecords { idx: usize, outpoint: OutPoint },
 
+    #[error("input #{idx} describes this wallet's coin {outpoint} differently from the wallet's records")]
+    InputNotAsRecorded { idx: usize, outpoint: OutPoint },
+
     #[error("Input #{idx} belongs to the wallet but cannot be unblinded")]
     InputMineNotUnblindable { idx: usize },
 

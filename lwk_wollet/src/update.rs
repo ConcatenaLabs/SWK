@@ -645,8 +645,6 @@ impl Wollet {
                 }
             }
         }
-        cache.extend_unblinded(new_txs.unblinds);
-        cache.extend_key_unblinded(key_unblinds);
         cache.scripts.extend(
             scripts_with_blinding_pubkey
                 .clone()
@@ -659,6 +657,27 @@ impl Wollet {
                 .into_iter()
                 .map(|(a, b, c, _d)| (c, (a, b))),
         );
+        // Only the secrets of outputs on the descriptor's own scripts enter the
+        // state hash. Every other secret (the staking key's, whichever wallet
+        // read it) is kept apart, so that a wallet built with the key and one
+        // built without it reach the same state from the same updates, in any
+        // order, and a store written partly by each replays in either.
+        let (descriptor_unblinds, other_unblinds): (Vec<_>, Vec<_>) =
+            new_txs.unblinds.into_iter().partition(|(outpoint, _)| {
+                cache
+                    .tx_as_fallback(&outpoint.txid, &new_txs.txs)
+                    .and_then(|tx| tx.output.get(outpoint.vout as usize).cloned())
+                    .map(|o| {
+                        matches!(
+                            cache.paths.get(&o.script_pubkey),
+                            Some((_, ChildNumber::Normal { .. }))
+                        )
+                    })
+                    .unwrap_or(true)
+            });
+        cache.extend_unblinded(descriptor_unblinds);
+        cache.extend_key_unblinded(other_unblinds);
+        cache.extend_key_unblinded(key_unblinds);
         // TODO: migrate all cache mutation to this function
         cache.update(
             &txid_height_new,

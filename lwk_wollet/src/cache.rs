@@ -45,10 +45,11 @@ pub struct Cache {
     /// unblinded values
     unblinded: HashMap<OutPoint, TxOutSecrets>,
 
-    /// Secrets of the staking key's outputs that the wallet read itself, from
-    /// an update made without the key (`crate::staking_key`). Kept apart from
-    /// `unblinded` and out of the state hash, so that the updates saved after
-    /// that one, made at the same key-less state, still apply.
+    /// Secrets of outputs that are not on a script the descriptor derives: the
+    /// staking key's (`crate::staking_key`), whether an update carried them or
+    /// the wallet read them itself. Kept apart from `unblinded` and out of the
+    /// state hash, so that a wallet built with the key and one built without
+    /// it reach the same state from the same updates, in any order.
     key_unblinded: HashMap<OutPoint, TxOutSecrets>,
 
     /// height and hash of tip of the blockchain
@@ -446,7 +447,7 @@ impl Cache {
         all
     }
 
-    /// Add secrets of the staking key's outputs read by the wallet itself
+    /// Add secrets of outputs not on a script the descriptor derives
     /// (`key_unblinded`).
     pub(crate) fn extend_key_unblinded(
         &mut self,

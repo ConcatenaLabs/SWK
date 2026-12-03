@@ -459,6 +459,9 @@ impl EsploraClient {
     /// readings costs one, and replacements at every request end in that error. Every page
     /// request asks not to be answered from a cache (`Self::get_fresh_with_retry`).
     ///
+    /// A page that brings nothing new while the server says more follow is an error too, and so
+    /// is a history longer than the page counter: the scan fails and is tried again.
+    ///
     /// What the tests measure, on small histories served two a page, with changes between
     /// requests:
     ///
@@ -1488,6 +1491,12 @@ impl From<EsploraTx> for History {
 /// Confirmed transactions esplora returns per page of an address history.
 const ESPLORA_CHAIN_PAGE: usize = 25;
 
+fn history_repeated(what: &str) -> Error {
+    Error::Generic(format!(
+        "the server says {what} has more history but its next page brings nothing new; scan again"
+    ))
+}
+
 fn history_too_long(what: &str) -> Error {
     Error::Generic(format!(
         "the history of {what} runs past the pages a server may answer in; it was not read"
@@ -1588,11 +1597,21 @@ where
         Some(entries) => (entries, true),
         None => fetch(0).await?,
     };
+    let mut seen: HashSet<(Txid, i32)> = entries.iter().map(|h| (h.txid, h.height)).collect();
     let mut pages = vec![entries];
     let mut page: u16 = 0;
     while more {
         page = page.checked_add(1).ok_or_else(|| history_too_long(what))?;
         let (entries, has_more) = fetch(page).await?;
+        // A page that brings nothing new while more is said to follow is an error, not the end
+        // of a shorter history.
+        let new = entries
+            .iter()
+            .filter(|h| seen.insert((h.txid, h.height)))
+            .count();
+        if has_more && new == 0 {
+            return Err(history_repeated(what));
+        }
         pages.push(entries);
         more = has_more;
     }
@@ -2364,6 +2383,106 @@ mod tests {
         let histories = client.get_scripts_history(&[&script]).await.unwrap();
         assert_eq!(histories.len(), 1);
         assert_eq!(histories[0].len(), 28);
+    }
+
+    /// A server that answers the same full page again does not keep the reader going round, and
+    /// does not end it quietly either: a page that brings nothing new while there is more is an
+    /// error rather than a shorter history.
+    #[tokio::test]
+    async fn esplora_paging_ends_on_a_repeated_page() {
+        let script =
+            elements::Script::from_str("001414fe45f2c2a2b7c00d0940d694a3b6af6c9bf165").unwrap();
+        let address =
+            elements::Address::from_script(&script, None, Network::Liquid.address_params())
+                .unwrap();
+        let mut pages = std::collections::HashMap::new();
+        pages.insert(format!("/address/{address}/txs"), esplora_txs(0..25));
+        // The "next" page is the first one again.
+        pages.insert(
+            format!("/address/{address}/txs/chain/{:064x}", 24),
+            esplora_txs(0..25),
+        );
+        let base = serve_paths(pages).await;
+        let client = EsploraClient::new(Network::Liquid, &base);
+        let err = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            client.get_scripts_history(&[&script]),
+        )
+        .await
+        .expect("the reading ends")
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("brings nothing new"), "{err}");
+    }
+
+    /// The same for the waterfalls address pager: a server that answers page 1 with page 0's
+    /// transactions, still saying it has more, is an error.
+    #[tokio::test]
+    async fn waterfalls_paging_ends_on_a_repeated_page() {
+        let script =
+            elements::Script::from_str("001414fe45f2c2a2b7c00d0940d694a3b6af6c9bf165").unwrap();
+        let address =
+            elements::Address::from_script(&script, None, Network::Liquid.address_params())
+                .unwrap()
+                .to_string();
+        let page = |n: u16| {
+            format!(
+                r#"{{"txs_seen":{{"addresses":[[{{"txid":"{:064x}","height":7,"block_hash":null,"block_timestamp":null,"v":0}}]]}},"page":{n},"tip":null,"has_more":["{address}"]}}"#,
+                1
+            )
+        };
+        let mut pages = std::collections::HashMap::new();
+        pages.insert(format!("/v2/waterfalls?addresses={address}&page=0"), page(0));
+        // Page 1 repeats page 0, and claims to be page 0.
+        pages.insert(format!("/v2/waterfalls?addresses={address}&page=1"), page(0));
+        let base = serve_paths(pages).await;
+        let client = crate::asyncr::EsploraClientBuilder::new(&base, Network::Liquid)
+            .waterfalls(true)
+            .build()
+            .unwrap();
+        let err = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            client.get_address_history_waterfalls(&address),
+        )
+        .await
+        .expect("the reading ends")
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("brings nothing new"), "{err}");
+    }
+
+    /// A server whose page 1 gives page 0's entry again while saying more follow, its history
+    /// not moving: the reading is an error rather than a complete history of one entry. A
+    /// history that does move between pages is read again whole
+    /// (`waterfalls_history_read_again_when_an_entry_is_removed_between_pages`).
+    #[tokio::test]
+    async fn a_waterfalls_history_shifted_between_pages_is_an_error() {
+        let script =
+            elements::Script::from_str("001414fe45f2c2a2b7c00d0940d694a3b6af6c9bf165").unwrap();
+        let address =
+            elements::Address::from_script(&script, None, Network::Liquid.address_params())
+                .unwrap()
+                .to_string();
+        let page = |n: u16| {
+            format!(
+                r#"{{"txs_seen":{{"addresses":[[{{"txid":"{:064x}","height":7,"block_hash":null,"block_timestamp":null,"v":0}}]]}},"page":{n},"tip":null,"has_more":["{address}"]}}"#,
+                7
+            )
+        };
+        let mut pages = std::collections::HashMap::new();
+        pages.insert(format!("/v2/waterfalls?addresses={address}&page=0"), page(0));
+        pages.insert(format!("/v2/waterfalls?addresses={address}&page=1"), page(1));
+        let base = serve_paths(pages).await;
+        let client = crate::asyncr::EsploraClientBuilder::new(&base, Network::Liquid)
+            .waterfalls(true)
+            .build()
+            .unwrap();
+        let err = client
+            .get_address_history_waterfalls(&address)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("brings nothing new"), "{err}");
     }
 
     /// An esplora server answering each path from a list, one answer a request, the last answer

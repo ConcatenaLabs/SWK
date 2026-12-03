@@ -443,9 +443,199 @@ fn a_coin_not_yet_scanned_is_refused_not_read() {
         wollet
             .apply_update(chain.full_scan(&wollet).unwrap().unwrap())
             .unwrap();
+        // Now held: the junk asset differs from the record, and is refused.
+        let err = wollet.get_details(&pset).unwrap_err().to_string();
+        assert!(
+            err.contains("differently from the wallet's records"),
+            "{err}"
+        );
+        // Presented as stored, it is read at the record.
+        pset.inputs_mut()[0].witness_utxo = Some(payment.output[0].clone());
         let read = wollet.get_details(&pset).unwrap();
         assert_eq!(read.balance.balances.get(&asset()), Some(&-100_000_000));
         assert_eq!(read.balance.balances.get(&junk), None);
+    }
+}
+
+/// One way of presenting a coin otherwise than the wallet stored it.
+type Change = Box<dyn Fn(&mut TxOut)>;
+
+/// The wallet's records decide, not the transaction: a coin the wallet holds,
+/// presented with another script (after the key origins were added), another
+/// asset or another amount, is refused. At a descriptor address and at the
+/// staking address.
+#[test]
+fn a_held_coin_presented_otherwise_is_refused() {
+    let (_, desc, key) = parts();
+    let mut wollet = keyed(&desc, &key);
+    let mut chain = Mock::at(1);
+    let address = wollet.address(Some(0)).unwrap().address().script_pubkey();
+    let mut coins = vec![];
+    for (marker, script) in [(11u8, address), (12u8, key_script(&key))] {
+        let payment = tx(vec![foreign(marker)], vec![explicit(30_000, script)]);
+        chain.confirm(&payment, 1 + marker as u32);
+        coins.push(payment);
+    }
+    wollet
+        .apply_update(chain.full_scan(&wollet).unwrap().unwrap())
+        .unwrap();
+    let junk = elements::AssetId::from_slice(&[7u8; 32]).unwrap();
+    for payment in coins {
+        let mut pset = PartiallySignedTransaction::new_v2();
+        let mut input = Input::from_prevout(OutPoint::new(payment.txid(), 0));
+        input.witness_utxo = Some(payment.output[0].clone());
+        pset.add_input(input);
+        pset.add_output(Output::new_explicit(
+            Script::from(vec![0x52]),
+            29_900,
+            asset(),
+            None,
+        ));
+        pset.add_output(Output::new_explicit(Script::new(), 100, asset(), None));
+        wollet.add_details(&mut pset).unwrap();
+        // As stored: the debit is shown.
+        let read = wollet.get_details(&pset).unwrap();
+        assert_eq!(read.balance.balances.get(&asset()), Some(&-30_000));
+        let changes: [Change; 3] = [
+            Box::new(|o: &mut TxOut| o.script_pubkey = Script::from(vec![0x51])),
+            Box::new(move |o: &mut TxOut| o.asset = elements::confidential::Asset::Explicit(junk)),
+            Box::new(|o: &mut TxOut| o.value = elements::confidential::Value::Explicit(1)),
+        ];
+        for change in changes.iter() {
+            let mut other = pset.clone();
+            change(other.inputs_mut()[0].witness_utxo.as_mut().unwrap());
+            let err = wollet.get_details(&other).unwrap_err().to_string();
+            assert!(
+                err.contains("differently from the wallet's records"),
+                "{err}"
+            );
+        }
+    }
+}
+
+/// A store written partly by a wallet built with the staking key and partly
+/// by one built without it replays in either, whatever the order: the key's
+/// secrets stay out of the state hash in every update, whichever wallet
+/// applies it.
+#[test]
+fn a_store_written_with_and_without_the_key_replays_in_either() {
+    let (_, desc, key) = parts();
+    let store = Arc::new(MemoryStore::default());
+    let open = |with_key: bool| {
+        let builder = WolletBuilder::new(Network::default_regtest(), desc.clone())
+            .with_updates_store(store.clone());
+        let builder = if with_key {
+            builder.with_staking_key(&key)
+        } else {
+            builder
+        };
+        builder.build().expect("the store replays")
+    };
+    let mut chain = Mock::at(1);
+    let probe = keyed(&desc, &key);
+    let a0 = probe.address(Some(0)).unwrap().address().script_pubkey();
+    let c0 = probe.change(Some(0)).unwrap().address().script_pubkey();
+    let a1 = probe.address(Some(1)).unwrap().address().script_pubkey();
+
+    // Launch 1, without the key: a payment in.
+    let mut w = open(false);
+    let pay_in = tx(vec![foreign(21)], vec![explicit(100_000, a0)]);
+    chain.confirm(&pay_in, 2);
+    w.apply_update(chain.full_scan(&w).unwrap().unwrap())
+        .unwrap();
+    // Launch 2, with the key: the wallet pays its staking address; this
+    // update carries the key's secret.
+    let mut w = open(true);
+    let to_key = tx(
+        vec![OutPoint::new(pay_in.txid(), 0)],
+        vec![explicit(30_000, key_script(&key)), explicit(69_000, c0)],
+    );
+    chain.confirm(&to_key, 3);
+    w.apply_update(chain.full_scan(&w).unwrap().unwrap())
+        .unwrap();
+    assert_eq!(balance(&w), 99_000);
+    // Launch 3, without the key: a payment in.
+    let mut w = open(false);
+    assert_eq!(
+        balance(&w),
+        69_000,
+        "without the key, its coin is not counted"
+    );
+    let pay_in_2 = tx(vec![foreign(22)], vec![explicit(50_000, a1)]);
+    chain.confirm(&pay_in_2, 4);
+    w.apply_update(chain.full_scan(&w).unwrap().unwrap())
+        .unwrap();
+    // Launch 4 with the key, launch 5 without: every update replays in both.
+    let keyed_again = open(true);
+    let plain_again = open(false);
+    assert_eq!(balance(&keyed_again), 149_000);
+    assert_eq!(balance(&plain_again), 119_000);
+    assert_eq!(keyed_again.status(), plain_again.status());
+}
+
+/// The reviewer's interleaving: one update with the key's secret, one
+/// without, applied to a wallet with the key and to one without, then a
+/// further update made at either: every wallet takes it.
+#[test]
+fn updates_with_and_without_the_keys_secret_compose() {
+    let (_, desc, key) = parts();
+    let funding = tx(vec![foreign(23)], vec![explicit(30_000, key_script(&key))]);
+    let made = |with_secret: bool| Update {
+        version: 4,
+        wollet_status: 0,
+        new_txs: DownloadTxResult {
+            txs: vec![(funding.txid(), funding.clone())],
+            unblinds: if with_secret {
+                vec![(
+                    OutPoint::new(funding.txid(), 0),
+                    elements::TxOutSecrets::new(
+                        asset(),
+                        elements::confidential::AssetBlindingFactor::zero(),
+                        30_000,
+                        elements::confidential::ValueBlindingFactor::zero(),
+                    ),
+                )]
+            } else {
+                vec![]
+            },
+        },
+        txid_height_new: vec![(funding.txid(), None)],
+        txid_height_delete: vec![],
+        timestamps: vec![],
+        scripts_with_blinding_pubkey: vec![],
+        tip: header(0),
+        unspent: vec![],
+        last_unused: LastUnused::default(),
+    };
+    let plain = || {
+        WolletBuilder::new(Network::default_regtest(), desc.clone())
+            .build()
+            .unwrap()
+    };
+    let mut wallets = vec![];
+    for (with_key, with_secret) in [(true, false), (true, true), (false, true), (false, false)] {
+        let mut w = if with_key {
+            keyed(&desc, &key)
+        } else {
+            plain()
+        };
+        w.apply_update(made(with_secret)).unwrap();
+        assert_eq!(balance(&w), if with_key { 30_000 } else { 0 });
+        wallets.push(w);
+    }
+    let status = wallets[0].status();
+    assert!(
+        wallets.iter().all(|w| w.status() == status),
+        "one state for all four"
+    );
+    let next = Update {
+        wollet_status: status,
+        new_txs: DownloadTxResult::default(),
+        txid_height_new: vec![],
+        ..made(false)
+    };
+    for w in wallets.iter_mut() {
+        w.apply_update(next.clone()).unwrap();
     }
 }
 

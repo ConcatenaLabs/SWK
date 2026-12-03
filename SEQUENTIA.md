@@ -235,9 +235,11 @@ Changes by file:
   (wasm `checkStakingKey`) checks it. Every scan reads the key's whole
   history, following the server's pages on the esplora and the waterfalls
   protocols (`get_script_history_complete`; Electrum answers whole histories).
-  Every pager ends: a waterfalls answer for another page than the one asked
-  for, or a history past the pages a server may answer in, is an error, never
-  a shorter history.
+  Every pager ends, and never with a shorter history returned as if whole: a
+  page that brings nothing new while the server says there is more, a
+  waterfalls answer for another page than the one asked for, or a history past
+  the pages a server may answer in (100,000 esplora pages, 65,536 waterfalls
+  pages), is an error; the scan fails and is tried again whole.
   Its coins (a split pool's payouts in any asset, a solo staker's block
   rewards, the coin of a join whose record never went out, anything paid to
   it, confidential ones sent to the key's own `blech32` address) count in
@@ -245,18 +247,18 @@ Changes by file:
   carrying the key's origin `[fingerprint/2/0]` so the software signer signs it
   like any other. `get_details` (wasm `psetDetails`) is the reading for a
   transaction this wallet built: a transaction anyone else built is read by the
-  signing-approval reading only. It counts an input or output on any script the
-  wallet holds, the key's included, as the wallet's own, whether or not the
-  PSET carries key origins, at the wallet's own record of a coin it holds, and
-  reads explicit amounts as they are (`lwk_common::pset_balance_with`). An input
-  on the wallet's script whose coin is not in its records yet is refused
-  (`InputNotInRecords`: update and try again), never read at the asset the PSET
-  states, and an output to the wallet's script that it cannot open is refused
-  too. A store of updates saved by a wallet
-  without the key replays, update by update, into a wallet with it: the key's
-  outputs in those updates are read as they are applied and kept out of the
-  wallet's state hash, like the key's slot itself, so each later update still
-  applies. An update that sets a hardened slot or the key's script is refused,
+  signing-approval reading only. Every input is first looked up by its outpoint
+  in the wallet's records: a coin the wallet holds is its own whatever the PSET
+  says about it, read at the record, and a PSET that presents it differently
+  (script, asset, amount, nonce) is refused (`InputNotAsRecorded`). An input on
+  any script the wallet holds, the key's included, whose coin is not in its
+  records yet is refused (`InputNotInRecords`: update and try again); an output
+  to the wallet's script that it cannot open is refused too; explicit amounts
+  are read as they are (`lwk_common::pset_balance_with`). A store of updates saved by a wallet
+  without the key replays, update by update, into a wallet with it, and a store
+  written partly with the key and partly without replays in either, in any
+  order: only the secrets of outputs on the descriptor's own scripts enter the
+  wallet's state hash, whichever wallet applies an update. An update that sets a hardened slot or the key's script is refused,
   and so is a staking key that the descriptor itself derives. `utxos()` and
   `txos()` keep listing the descriptor's coins only, because a caller that
   signs a listed coin itself from its `(ext_int, wildcard_index)` would derive
@@ -376,8 +378,8 @@ Changes by file:
   and from it the segwit-v0 hash over the record script, committing to the
   amount, in a scriptSig of one minimal low-S push. `pos_records_v2_height()`
   is `SEQUENTIA_TESTNET_POS_RECORDS_V2_HEIGHT` for
-  `Network::sequentia_testnet()` (matched on its whole definition, genesis
-  hash included) and 1 on every other chain; no node RPC reports it.
+  the Sequentia testnet (recognised by its genesis hash, however the network
+  value was built) and 1 on every other chain; no node RPC reports it.
   `sign_stake_record_input()` signs any record spend that way.
   `build_unbond_tx()` moves staking outputs into an unbonding output of the
   same key (`sequentia_unbond_script()`, `"SEQUNBOND" OP_DROP <key>

@@ -388,9 +388,11 @@ pub fn pset_balance_with_scripts(
 ///   PSET's key origins (on Sequentia, its scanned scripts and its staking key's); an input or
 ///   output on one is the wallet's, whatever key origins the PSET carries or omits, and a key
 ///   whose single-key script is one of them is the wallet's key.
-/// - `held_coin`: the wallet's own record of a coin it holds, by outpoint; an input of the
-///   wallet's that spends one is counted at the recorded asset and amount, never at the PSET's
-///   word for them.
+/// - `held_coin`: the wallet's own record of a coin it holds (the stored output and its
+///   secrets), by outpoint. It is consulted first, for every input, whatever script the PSET
+///   presents: an input spending a coin the wallet holds is the wallet's, counted at the recorded
+///   asset and amount, and a PSET that presents that coin differently from the stored output
+///   (its script, asset, amount or nonce) is refused ([`Error::InputNotAsRecorded`]).
 /// - `explicit_ok`: an explicit (unblinded) input or output of the wallet's is counted at its
 ///   explicit asset and amount, as on Sequentia, where explicit is the default; otherwise it is
 ///   an error, as on Liquid.
@@ -404,7 +406,7 @@ pub fn pset_balance_with(
     descriptor: &ConfidentialDescriptor<DescriptorPublicKey>,
     params: &'static elements::AddressParams,
     held_script: &dyn Fn(&Script) -> bool,
-    held_coin: &dyn Fn(&elements::OutPoint) -> Option<elements::TxOutSecrets>,
+    held_coin: &dyn Fn(&elements::OutPoint) -> Option<(elements::TxOut, elements::TxOutSecrets)>,
     explicit_ok: bool,
     records_only: bool,
 ) -> Result<PsetBalance, Error> {
@@ -421,6 +423,23 @@ pub fn pset_balance_with(
                 });
             }
             Some(txout) => {
+                // The wallet's records first: a coin it holds is its own, whatever the PSET
+                // says about it, and must be presented exactly as stored.
+                let outpoint = input.previous_outpoint();
+                if let Some((stored, secrets)) = held_coin(&outpoint) {
+                    if stored.script_pubkey != txout.script_pubkey
+                        || stored.asset != txout.asset
+                        || stored.value != txout.value
+                        || stored.nonce != txout.nonce
+                    {
+                        return Err(Error::InputNotAsRecorded { idx, outpoint });
+                    }
+                    if input.is_pegin() {
+                        return Err(Error::InputPeginUnsupported { idx });
+                    }
+                    *balances.entry(secrets.asset).or_default() -= secrets.value as i64;
+                    continue;
+                }
                 let own_key = carries_own_key(input, descriptor, held_script);
                 if !held_script(&txout.script_pubkey)
                     && !is_mine(
@@ -450,10 +469,6 @@ pub fn pset_balance_with(
                     }
                 }
 
-                if let Some(secrets) = held_coin(&input.previous_outpoint()) {
-                    *balances.entry(secrets.asset).or_default() -= secrets.value as i64;
-                    continue;
-                }
                 if records_only {
                     return Err(Error::InputNotInRecords {
                         idx,

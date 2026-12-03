@@ -118,10 +118,12 @@ impl WolletBuilder {
 
     /// The chain's coinbase maturity, in blocks, when it is not the network's
     /// ([`crate::staking_key::coinbase_maturity`]). The kit knows the Sequentia
-    /// testnet's and mainnet's, and gives any other network 100; an app on a
-    /// custom chain started with `-con_coinbase_maturity` must pass that figure
-    /// here, or its wallet counts a block reward before the chain lets it be
-    /// spent.
+    /// testnet's (by its genesis) and mainnet's (by its `bc`/`sqb` addresses),
+    /// and gives any other network 100. Pass the figure here on a custom chain
+    /// started with `-con_coinbase_maturity`, and on a custom chain that uses
+    /// the mainnet's address prefixes, which the kit would otherwise take for
+    /// the mainnet (1,000): a wrong figure counts a block reward before the
+    /// chain lets it be spent, or after.
     pub fn with_coinbase_maturity(mut self, blocks: u32) -> Self {
         self.coinbase_maturity = Some(blocks);
         self
@@ -1447,19 +1449,19 @@ impl Wollet {
     /// balance, the fee, the recipients, the signatures and issuances.
     ///
     /// This reading is for a transaction **this wallet built**
-    /// ([`crate::TxBuilder::finish`]), where the wallet chose the inputs and
-    /// did any blinding itself. A transaction built by anyone else is read by
-    /// the signing-approval reading only, never by this one, and an app shows
-    /// this reading for no such transaction: it counts a blinded output to the
-    /// wallet's script once its value proof checks, which proves nothing about
-    /// whether the wallet can open it.
+    /// ([`crate::TxBuilder::finish`]). A transaction built by anyone else is
+    /// read by the signing-approval reading only, never by this one.
     ///
-    /// Sequentia: an input on any script the wallet holds, its staking key's
-    /// included, is the wallet's, with or without key origins in the PSET, and
-    /// is read at the wallet's own record of the coin. An input of the wallet's
-    /// whose coin is not in its records (a payment it has not scanned yet) is
-    /// refused ([`lwk_common::Error::InputNotInRecords`]: update and try
-    /// again), never read at the asset and amount the PSET states.
+    /// Sequentia: every input is first looked up by its outpoint in the
+    /// wallet's records. A coin the wallet holds is its own, whatever the PSET
+    /// says about it, and is read at the record; a PSET that presents it
+    /// differently from the stored output (script, asset, amount or nonce) is
+    /// refused ([`lwk_common::Error::InputNotAsRecorded`]). An input on any
+    /// script the wallet holds, its staking key's included, whose coin is not
+    /// in its records (a payment it has not scanned yet) is refused
+    /// ([`lwk_common::Error::InputNotInRecords`]: update and try again). An
+    /// output to the wallet's script that it cannot open (blinded to another
+    /// key) is refused too. Explicit amounts are read as they are.
     pub fn get_details(&self, pset: &PartiallySignedTransaction) -> Result<PsetDetails, Error> {
         // Sequentia: what the wallet holds counts as its own, its staking key's
         // scripts and coins included ([`crate::staking_key`]), whether or not
@@ -1473,7 +1475,11 @@ impl Wollet {
             self.descriptor()?,
             self.network.address_params(),
             &|s| self.cache.paths.contains_key(s),
-            &|o| self.cache.get_unblinded(o).copied(),
+            &|o| {
+                let secrets = *self.cache.get_unblinded(o)?;
+                let stored = self.cache.tx(&o.txid)?.output.get(o.vout as usize)?.clone();
+                Some((stored, secrets))
+            },
             true,
             true,
         )?;
