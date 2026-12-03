@@ -234,13 +234,36 @@ impl EsploraClient {
     /// `/address/:address/txs/chain/:last_seen_txid`, a page at a time. Reading only the first
     /// page left an address with a longer history short of its older transactions, and the wallet
     /// short of the coins they paid.
+    ///
+    /// Those pages are keyed by a transaction rather than by an offset, so an entry coming or
+    /// going between two requests shifts no later page. The key itself can go: a block
+    /// reorganised away takes its transactions out of the confirmed history, and the server then
+    /// answers the page after one of them as empty, which reads as the end. So a reading that
+    /// followed a key ends by asking whether the last key is still confirmed; when it is not, the
+    /// history is read again from the start, at most [`MAX_HISTORY_RESTARTS`] times, then the
+    /// read fails. That costs one more request, and only for a history longer than one page.
     async fn get_address_history_esplora(&self, address: &Address) -> Result<Vec<History>, Error> {
+        for _ in 0..MAX_HISTORY_RESTARTS {
+            if let Some(history) = self.read_address_history_esplora(address).await? {
+                return Ok(history);
+            }
+        }
+        Err(history_moved(&address.to_string()))
+    }
+
+    /// One reading of `address`'s esplora history ([`Self::get_address_history_esplora`]), or
+    /// `None` when the last transaction it paged by is no longer confirmed.
+    async fn read_address_history_esplora(
+        &self,
+        address: &Address,
+    ) -> Result<Option<Vec<History>>, Error> {
         let url = format!("{}/address/{}/txs", self.base_url, address);
         let mut txs = self.get_esplora_txs(&url).await?;
         let mut page_confirmed = txs
             .iter()
             .filter(|t| t.status.block_height.is_some())
             .count();
+        let mut marker = None;
         while page_confirmed >= ESPLORA_CHAIN_PAGE {
             let Some(last_seen) = txs.iter().rev().find(|t| t.status.block_height.is_some()) else {
                 break;
@@ -249,11 +272,37 @@ impl EsploraClient {
                 "{}/address/{}/txs/chain/{}",
                 self.base_url, address, last_seen.txid
             );
+            marker = Some(last_seen.txid);
             let page = self.get_esplora_txs(&url).await?;
             page_confirmed = page.len();
             txs.extend(page);
         }
-        Ok(txs.into_iter().map(Into::into).collect())
+        if let Some(txid) = marker {
+            if !self.esplora_tx_confirmed(&txid).await? {
+                return Ok(None);
+            }
+        }
+        Ok(Some(txs.into_iter().map(Into::into).collect()))
+    }
+
+    /// Whether esplora says `txid` is confirmed (`/tx/:txid/status`); a transaction it does not
+    /// know is not.
+    async fn esplora_tx_confirmed(&self, txid: &Txid) -> Result<bool, Error> {
+        #[derive(Deserialize)]
+        struct TxStatus {
+            confirmed: bool,
+        }
+        let url = format!("{}/tx/{}/status", self.base_url, txid);
+        let response = match self.get_with_retry(&url).await {
+            Ok(response) => response,
+            Err(Error::EsploraHttpError { status: 404, .. }) => return Ok(false),
+            Err(e) => return Err(e),
+        };
+        if response.status() != StatusCode::OK {
+            return Err(Error::Generic(response.text().await?));
+        }
+        let status: TxStatus = serde_json::from_str(&response.text().await?)?;
+        Ok(status.confirmed)
     }
 
     async fn get_esplora_txs(&self, url: &str) -> Result<Vec<EsploraTx>, Error> {
@@ -301,55 +350,94 @@ impl EsploraClient {
         Ok(result)
     }
 
-    /// Fetch all Waterfalls history pages for one address.
+    /// Fetch all Waterfalls history pages for one address, as one consistent list.
+    ///
+    /// Waterfalls pages are offsets into the address's history as it stands at each request, and
+    /// the server gives no cursor that stays valid while entries come and go: an entry removed or
+    /// added between two requests shifts every later page, which would skip an entry or repeat
+    /// one. So after page k is read, page k-1 is read again and must be what it was; any
+    /// difference means the history moved, and the whole history is read again from page 0, at
+    /// most [`MAX_HISTORY_RESTARTS`] times, then the read fails. The list returned is the
+    /// history as it stood at one moment, never a part of it returned as the whole.
+    ///
+    /// The cost is one more request a page, and only for a history longer than one page; a
+    /// history that does not move while it is read is read once.
     pub async fn get_address_history_waterfalls(
         &self,
         address: &str,
     ) -> Result<Vec<History>, Error> {
-        self.get_address_history_waterfalls_from_page(address, 0)
-            .await
+        for _ in 0..MAX_HISTORY_RESTARTS {
+            if let Some(history) = self.read_address_pages_waterfalls(address, None).await? {
+                return Ok(history);
+            }
+        }
+        Err(history_moved(address))
     }
 
-    async fn get_address_history_waterfalls_from_page(
+    /// One page of `address`'s Waterfalls history, and whether the server says more follow.
+    async fn get_address_page_waterfalls(
         &self,
         address: &str,
-        start_page: u16,
-    ) -> Result<Vec<History>, Error> {
-        let mut result = vec![];
-        let mut page = start_page;
+        page: u16,
+    ) -> Result<(Vec<History>, bool), Error> {
+        let url = format!(
+            "{}/v2/waterfalls?addresses={}&page={}",
+            self.base_url, address, page
+        );
+        let response = self.get_with_retry(&url).await?;
+        let status = response.status().as_u16();
+        let body = response.text().await?;
 
-        loop {
-            let url = format!(
-                "{}/v2/waterfalls?addresses={}&page={}",
-                self.base_url, address, page
-            );
-            let response = self.get_with_retry(&url).await?;
-            let status = response.status().as_u16();
-            let body = response.text().await?;
-
-            if status != 200 {
-                return Err(Error::Generic(body));
-            }
-
-            let waterfalls_result: WaterfallsResult = serde_json::from_str(&body)?;
-            let has_more = waterfalls_result
-                .has_more
-                .as_ref()
-                .is_some_and(|has_more| has_more.iter().any(|addr| addr == address));
-
-            if let Some(chain_history) = waterfalls_result.txs_seen.get("addresses") {
-                if let Some(history) = chain_history.first() {
-                    result.extend(history.iter().cloned());
-                }
-            }
-
-            if !has_more {
-                break;
-            }
-            page = waterfalls_result.page + 1;
+        if status != 200 {
+            return Err(Error::Generic(body));
         }
 
-        Ok(result)
+        let waterfalls_result: WaterfallsResult = serde_json::from_str(&body)?;
+        let has_more = waterfalls_result
+            .has_more
+            .as_ref()
+            .is_some_and(|has_more| has_more.iter().any(|addr| addr == address));
+        let entries = waterfalls_result
+            .txs_seen
+            .get("addresses")
+            .and_then(|chain_history| chain_history.first())
+            .cloned()
+            .unwrap_or_default();
+        Ok((entries, has_more))
+    }
+
+    /// One reading of `address`'s whole history, each page after the first confirmed by reading
+    /// the page before it again ([`Self::get_address_history_waterfalls`]). `first` is page 0 when
+    /// it was read already (in a descriptor's answer, which said more follow). `None` when the
+    /// history moved while it was read.
+    async fn read_address_pages_waterfalls(
+        &self,
+        address: &str,
+        first: Option<Vec<History>>,
+    ) -> Result<Option<Vec<History>>, Error> {
+        let (mut previous, mut more) = match first {
+            Some(entries) => (entries, true),
+            None => self.get_address_page_waterfalls(address, 0).await?,
+        };
+        let mut result = previous.clone();
+        let mut page: u16 = 0;
+        while more {
+            let next = page.checked_add(1).ok_or_else(|| {
+                Error::Generic(format!(
+                    "the history of {address} has more pages than can be asked for"
+                ))
+            })?;
+            let (entries, has_more) = self.get_address_page_waterfalls(address, next).await?;
+            let (again, _) = self.get_address_page_waterfalls(address, page).await?;
+            if !same_page(&again, &previous) {
+                return Ok(None);
+            }
+            result.extend(entries.iter().cloned());
+            previous = entries;
+            more = has_more;
+            page = next;
+        }
+        Ok(Some(result))
     }
 
     /// Scan the blockchain for the scripts generated by a watch-only wallet
@@ -631,12 +719,34 @@ impl EsploraClient {
         self.get_or_encrypt_descriptor(&base_desc).await
     }
 
+    /// The descriptor's history, read again whole when an address's paged history moved while it
+    /// was read ([`Self::get_address_history_waterfalls`]), at most [`MAX_HISTORY_RESTARTS`]
+    /// times.
     pub(crate) async fn get_history_waterfalls<S: WolletState>(
         &mut self,
         descriptor: &WolletDescriptor,
         cache: &S,
         to_index: u32,
     ) -> Result<Data, Error> {
+        for _ in 0..MAX_HISTORY_RESTARTS {
+            if let Some(data) = self
+                .get_history_waterfalls_once(descriptor, cache, to_index)
+                .await?
+            {
+                return Ok(data);
+            }
+        }
+        Err(Error::Generic(
+            "the descriptor's history kept changing while it was read: scan again".to_string(),
+        ))
+    }
+
+    async fn get_history_waterfalls_once<S: WolletState>(
+        &mut self,
+        descriptor: &WolletDescriptor,
+        cache: &S,
+        to_index: u32,
+    ) -> Result<Option<Data>, Error> {
         let descriptor_url = format!("{}/v2/waterfalls", self.base_url);
         if descriptor.is_elip151() {
             return Err(Error::UsingWaterfallsWithElip151);
@@ -646,6 +756,7 @@ impl EsploraClient {
         let mut page = 0;
         let mut data = Data::default();
         let mut scripts_by_address = HashMap::new();
+        let mut first_pages: HashMap<String, Vec<History>> = HashMap::new();
         let mut has_more = HashSet::new();
         let mut retry_count = 0;
         const MAX_RETRIES: usize = 1;
@@ -735,6 +846,7 @@ impl EsploraClient {
                     if let Some(address) =
                         Address::from_script(&script, None, self.network.address_params())
                     {
+                        first_pages.insert(address.to_string(), script_history.clone());
                         scripts_by_address.insert(
                             address.to_string(),
                             (script.clone(), chain, child, blinding_pubkey),
@@ -780,18 +892,23 @@ impl EsploraClient {
                 )));
             };
             data.scripts.insert(script, (chain, child, blinding_pubkey));
-            for tx_seen in self
-                .get_address_history_waterfalls_from_page(&address, 1)
+            let first = first_pages.remove(&address).unwrap_or_default();
+            let skip = first.len();
+            let Some(history) = self
+                .read_address_pages_waterfalls(&address, Some(first))
                 .await?
-            {
+            else {
+                return Ok(None);
+            };
+            for tx_seen in history.iter().skip(skip) {
                 if self.utxo_only {
-                    data.unspent.push(waterfalls_outpoint(&tx_seen)?);
+                    data.unspent.push(waterfalls_outpoint(tx_seen)?);
                 }
-                merge_waterfalls_history(&mut data, &tx_seen);
+                merge_waterfalls_history(&mut data, tx_seen);
             }
         }
 
-        Ok(data)
+        Ok(Some(data))
     }
 
     /// Query the last used derivation index for a descriptor from the waterfalls server.
@@ -1216,6 +1333,24 @@ pub struct LastUsedIndexResponse {
 }
 
 /// Merge one Waterfalls history entry into scan data, preserving confirmation metadata.
+/// How many times a history read page by page starts again because the history moved while it
+/// was read, before the read fails.
+const MAX_HISTORY_RESTARTS: usize = 5;
+
+fn history_moved(address: &str) -> Error {
+    Error::Generic(format!(
+        "the history of {address} kept changing while it was read page by page: scan again"
+    ))
+}
+
+/// Whether two readings of one Waterfalls page list the same entries.
+fn same_page(a: &[History], b: &[History]) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b).all(|(x, y)| {
+            (x.txid, x.height, x.block_hash, x.v) == (y.txid, y.height, y.block_hash, y.v)
+        })
+}
+
 fn merge_waterfalls_history(data: &mut Data, tx_seen: &History) {
     let height = if tx_seen.height > 0 {
         Some(tx_seen.height as u32)
@@ -1609,12 +1744,120 @@ mod tests {
             format!("/address/{address}/txs/chain/{:064x}", 24),
             esplora_txs(25..28),
         );
+        pages.insert(
+            format!("/tx/{:064x}/status", 24),
+            r#"{"confirmed":true}"#.to_string(),
+        );
         let base = serve_paths(pages).await;
         let client = EsploraClient::new(Network::Liquid, &base);
 
         let histories = client.get_scripts_history(&[&script]).await.unwrap();
         assert_eq!(histories.len(), 1);
         assert_eq!(histories[0].len(), 28);
+    }
+
+    /// An esplora server answering each path from a list, one answer a request, the last answer
+    /// repeated; a path it has no answers for, or an answer "not found", is not found.
+    async fn changing_esplora(
+        port: u16,
+        answers: std::collections::HashMap<String, Vec<String>>,
+    ) -> String {
+        use std::sync::{Arc, Mutex};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind(("127.0.0.1", port)).await.unwrap();
+        let answers = Arc::new(Mutex::new(answers));
+        tokio::spawn(async move {
+            loop {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 2048];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let path = req.split_whitespace().nth(1).unwrap_or("").to_string();
+                let answer = {
+                    let mut all = answers.lock().unwrap();
+                    all.get_mut(&path).map(|list| {
+                        if list.len() > 1 {
+                            list.remove(0)
+                        } else {
+                            list[0].clone()
+                        }
+                    })
+                };
+                let resp = match answer.filter(|body| body != "not found") {
+                    Some(body) => format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    ),
+                    None => {
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            .to_string()
+                    }
+                };
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+        format!("http://127.0.0.1:{port}")
+    }
+
+    /// The transaction esplora's next page is keyed by is reorganised away between two requests:
+    /// the page after it comes back empty, which would read as the end of a 25-transaction
+    /// history. The reading asks whether the key is still confirmed, finds it is not, and reads
+    /// again; by then the history has settled (the transaction confirmed again in another block)
+    /// and the whole 28 are read. A key that never comes back makes the read fail, never return
+    /// the 25.
+    #[tokio::test]
+    async fn esplora_history_read_again_when_its_page_key_is_reorganised_away() {
+        let script =
+            elements::Script::from_str("001414fe45f2c2a2b7c00d0940d694a3b6af6c9bf165").unwrap();
+        let address =
+            elements::Address::from_script(&script, None, Network::Liquid.address_params())
+                .unwrap();
+        let first = format!("/address/{address}/txs");
+        let next = format!("/address/{address}/txs/chain/{:064x}", 24);
+        let status = format!("/tx/{:064x}/status", 24);
+        let unconfirmed = r#"{"confirmed":false}"#.to_string();
+        let confirmed = r#"{"confirmed":true}"#.to_string();
+
+        let mut answers = std::collections::HashMap::new();
+        answers.insert(first.clone(), vec![esplora_txs(0..25)]);
+        answers.insert(next.clone(), vec!["[]".to_string(), esplora_txs(25..28)]);
+        answers.insert(status.clone(), vec![unconfirmed.clone(), confirmed]);
+        let base = changing_esplora(27267, answers).await;
+        let histories = EsploraClient::new(Network::Liquid, &base)
+            .get_scripts_history(&[&script])
+            .await
+            .unwrap();
+        assert_eq!(histories[0].len(), 28);
+
+        // The server does not know the key at all for a while (a transaction reorganised out of
+        // its index): not confirmed, read again.
+        let mut answers = std::collections::HashMap::new();
+        answers.insert(first.clone(), vec![esplora_txs(0..25)]);
+        answers.insert(next.clone(), vec!["[]".to_string(), esplora_txs(25..28)]);
+        answers.insert(
+            status.clone(),
+            vec!["not found".to_string(), r#"{"confirmed":true}"#.to_string()],
+        );
+        let base = changing_esplora(27269, answers).await;
+        let histories = EsploraClient::new(Network::Liquid, &base)
+            .get_scripts_history(&[&script])
+            .await
+            .unwrap();
+        assert_eq!(histories[0].len(), 28);
+
+        let mut answers = std::collections::HashMap::new();
+        answers.insert(first, vec![esplora_txs(0..25)]);
+        answers.insert(next, vec!["[]".to_string()]);
+        answers.insert(status, vec![unconfirmed]);
+        let base = changing_esplora(27268, answers).await;
+        let err = EsploraClient::new(Network::Liquid, &base)
+            .get_scripts_history(&[&script])
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("kept changing"), "{err}");
     }
 
     /// Histories are fetched several addresses at a time, and still come back in the order the
@@ -1813,5 +2056,271 @@ mod tests {
             assert!(tip.height > 100);
             sleep(Duration::from_secs(60)).await;
         }
+    }
+
+    /// A change to an address's history: an entry removed at a position, or one inserted.
+    #[derive(Clone, Copy, Debug)]
+    enum Moved {
+        Removed(usize),
+        Inserted(usize, u64),
+    }
+
+    /// A Waterfalls server holding one address's history (txids by number), two entries a page,
+    /// answering `?addresses=..&page=N` from the history as it stands at each request. `moves`
+    /// lists changes, each made just after the request numbered as given (from 1). Returns the
+    /// base url and the count of requests answered.
+    async fn moving_waterfalls(
+        port: u16,
+        address: &'static str,
+        history: Vec<u64>,
+        moves: Vec<(usize, Moved)>,
+    ) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        moving_waterfalls_for(port, address.to_string(), history, moves, None).await
+    }
+
+    /// [`moving_waterfalls`], also answering a descriptor's request when `descriptors` (its
+    /// external and internal single descriptors) is given: the address is the external one at
+    /// index 0, and the answer gives its first page, as a Waterfalls server does.
+    async fn moving_waterfalls_for(
+        port: u16,
+        address: String,
+        history: Vec<u64>,
+        moves: Vec<(usize, Moved)>,
+        descriptors: Option<[String; 2]>,
+    ) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind(("127.0.0.1", port)).await.unwrap();
+        let count = Arc::new(AtomicUsize::new(0));
+        let served = count.clone();
+        let history = Arc::new(Mutex::new(history));
+        tokio::spawn(async move {
+            loop {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 2048];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let page: usize = req
+                    .split("page=")
+                    .nth(1)
+                    .and_then(|r| r.split(|c: char| !c.is_ascii_digit()).next())
+                    .and_then(|d| d.parse().ok())
+                    .unwrap_or(0);
+                let body = {
+                    let mut h = history.lock().unwrap();
+                    let entries: Vec<String> = h
+                        .iter()
+                        .skip(page * 2)
+                        .take(2)
+                        .map(|id| {
+                            format!(
+                                r#"{{"txid":"{id:064x}","height":7,"block_hash":null,"block_timestamp":null,"v":0}}"#
+                            )
+                        })
+                        .collect();
+                    let more = h.len() > page * 2 + 2;
+                    let has_more = if more {
+                        format!(r#"["{address}"]"#)
+                    } else {
+                        "null".to_string()
+                    };
+                    let body = match (&descriptors, req.contains("descriptor=")) {
+                        (Some([external, internal]), true) => format!(
+                            r#"{{"txs_seen":{{"{external}":[[{}]],"{internal}":[[]]}},"page":0,"tip":null,"has_more":{has_more}}}"#,
+                            entries.join(",")
+                        ),
+                        _ => format!(
+                            r#"{{"txs_seen":{{"addresses":[[{}]]}},"page":{page},"tip":null,"has_more":{has_more}}}"#,
+                            entries.join(",")
+                        ),
+                    };
+                    let number = served.fetch_add(1, Ordering::SeqCst) + 1;
+                    for (after, m) in &moves {
+                        if *after == number {
+                            match *m {
+                                Moved::Removed(i) => {
+                                    h.remove(i);
+                                }
+                                Moved::Inserted(i, id) => h.insert(i, id),
+                            }
+                        }
+                    }
+                    body
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+        (format!("http://127.0.0.1:{port}"), count)
+    }
+
+    fn ids(history: &[crate::clients::History]) -> Vec<u64> {
+        history
+            .iter()
+            .map(|h| u64::from_str_radix(&h.txid.to_string()[48..], 16).unwrap())
+            .collect()
+    }
+
+    fn waterfalls_client(base: &str) -> EsploraClient {
+        crate::clients::asyncr::EsploraClientBuilder::new(base, Network::default_regtest())
+            .waterfalls(true)
+            .build()
+            .unwrap()
+    }
+
+    /// History [11,12,13,14]; 11 is removed after page 0 is read, so page 1 is [14] and 13 would
+    /// be skipped. Page 0 read again differs, the history is read again from the start, and the
+    /// list returned is the history after the removal, whole.
+    #[tokio::test]
+    async fn waterfalls_history_read_again_when_an_entry_is_removed_between_pages() {
+        let (base, _) = moving_waterfalls(
+            27161,
+            "addr",
+            vec![11, 12, 13, 14],
+            vec![(1, Moved::Removed(0))],
+        )
+        .await;
+        let history = waterfalls_client(&base)
+            .get_address_history_waterfalls("addr")
+            .await
+            .unwrap();
+        assert_eq!(ids(&history), vec![12, 13, 14]);
+    }
+
+    /// An entry removed or inserted at every position of a three-page history, after every
+    /// request a quiet read makes: the list returned is always the whole history before the
+    /// change or the whole history after it, never anything else.
+    #[tokio::test]
+    async fn waterfalls_history_is_one_moment_whatever_moves_between_pages() {
+        let before: Vec<u64> = vec![1, 2, 3, 4, 5];
+        // A quiet read of three pages: page 0, then page 1 and page 0 again, then page 2 and
+        // page 1 again.
+        let quiet_requests = 5;
+        let mut port = 27170;
+        let mut moves = vec![];
+        for i in 0..before.len() {
+            moves.push(Moved::Removed(i));
+        }
+        for i in 0..=before.len() {
+            moves.push(Moved::Inserted(i, 100));
+        }
+        for m in moves {
+            let mut after = before.clone();
+            match m {
+                Moved::Removed(i) => {
+                    after.remove(i);
+                }
+                Moved::Inserted(i, id) => after.insert(i, id),
+            }
+            for at in 1..=quiet_requests {
+                port += 1;
+                let (base, _) =
+                    moving_waterfalls(port, "addr", before.clone(), vec![(at, m)]).await;
+                let got = ids(&waterfalls_client(&base)
+                    .get_address_history_waterfalls("addr")
+                    .await
+                    .unwrap());
+                assert!(
+                    got == before || got == after,
+                    "{m:?} after request {at}: read {got:?}, neither {before:?} nor {after:?}"
+                );
+            }
+        }
+    }
+
+    /// A history that does not move is read once: one request for one page, and for each later
+    /// page one more to read the page before it again.
+    #[tokio::test]
+    async fn a_quiet_waterfalls_history_costs_no_restart() {
+        for (n, (port, len)) in [(27261u16, 1usize), (27262, 2), (27263, 3), (27264, 7)]
+            .into_iter()
+            .enumerate()
+        {
+            let history: Vec<u64> = (1..=len as u64).collect();
+            let (base, count) = moving_waterfalls(port, "addr", history.clone(), vec![]).await;
+            let got = waterfalls_client(&base)
+                .get_address_history_waterfalls("addr")
+                .await
+                .unwrap();
+            assert_eq!(ids(&got), history, "case {n}");
+            let pages = len.div_ceil(2);
+            assert_eq!(
+                count.load(std::sync::atomic::Ordering::SeqCst),
+                1 + 2 * (pages - 1),
+                "case {n}"
+            );
+        }
+    }
+
+    /// A descriptor's scan follows an address whose history goes on past the descriptor's answer.
+    /// History [1,2,3,4]; 1 is removed once the descriptor's answer gave [1,2]: the next page is
+    /// [4], and reading the address's page 0 again gives [2,3]. The whole scan starts again, and
+    /// its result is the history after the removal: no 1, no 3 lost.
+    #[tokio::test]
+    async fn a_descriptor_scan_starts_again_when_an_address_history_moves() {
+        let desc: crate::WolletDescriptor = "ct(slip77(ac53739ddde9fdf6bba3dbc51e989b09aa8c9cdce7b7d7eddd49cec86ddf71f7),elwpkh([93970d14/84'/1'/0']tpubDC3BrFCCjXq4jAceV8k6UACxDDJCFb1eb7R7BiKYUGZdNagEhNfJoYtUrRdci9JFs1meiGGModvmNm8PrqkrEjJ6mpt6gA1DRNU8vu7GqXH/<0;1>/*))#u0y4axgs".parse().unwrap();
+        let wollet = crate::WolletBuilder::new(Network::default_regtest(), desc.clone())
+            .build()
+            .unwrap();
+        let address = wollet
+            .address(Some(0))
+            .unwrap()
+            .address()
+            .to_unconfidential()
+            .to_string();
+        let singles: Vec<String> = desc
+            .bitcoin_descriptor_without_key_origin()
+            .unwrap()
+            .parse::<elements_miniscript::Descriptor<elements_miniscript::DescriptorPublicKey>>()
+            .unwrap()
+            .into_single_descriptors()
+            .unwrap()
+            .iter()
+            .map(|d| d.to_string())
+            .collect();
+        let (base, _) = moving_waterfalls_for(
+            27266,
+            address,
+            vec![1, 2, 3, 4],
+            vec![(1, Moved::Removed(0))],
+            Some([singles[0].clone(), singles[1].clone()]),
+        )
+        .await;
+        let mut client = waterfalls_client(&base);
+        client.avoid_encryption();
+        let data = client
+            .get_history_waterfalls(&desc, &wollet, 0)
+            .await
+            .unwrap();
+        let mut got: Vec<u64> = data
+            .txid_height
+            .keys()
+            .map(|t| u64::from_str_radix(&t.to_string()[48..], 16).unwrap())
+            .collect();
+        got.sort();
+        assert_eq!(got, vec![2, 3, 4]);
+    }
+
+    /// A history that moves at every request is never returned in part: after a bounded number
+    /// of fresh starts the read fails.
+    #[tokio::test]
+    async fn a_waterfalls_history_that_never_settles_is_an_error() {
+        let moves = (1..=100)
+            .map(|n| (n, Moved::Inserted(0, 1000 + n as u64)))
+            .collect();
+        let (base, count) = moving_waterfalls(27265, "addr", vec![1, 2, 3, 4], moves).await;
+        let err = waterfalls_client(&base)
+            .get_address_history_waterfalls("addr")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("kept changing"), "{err}");
+        assert!(count.load(std::sync::atomic::Ordering::SeqCst) <= 3 * 5);
     }
 }
