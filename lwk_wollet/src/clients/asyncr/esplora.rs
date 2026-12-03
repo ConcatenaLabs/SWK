@@ -234,13 +234,36 @@ impl EsploraClient {
     /// `/address/:address/txs/chain/:last_seen_txid`, a page at a time. Reading only the first
     /// page left an address with a longer history short of its older transactions, and the wallet
     /// short of the coins they paid.
+    ///
+    /// Those pages are keyed by a transaction rather than by an offset, so an entry coming or
+    /// going between two requests shifts no later page. The key itself can go: a block
+    /// reorganised away takes its transactions out of the confirmed history, and the server then
+    /// answers the page after one of them as empty, which reads as the end. So a reading that
+    /// followed a key ends by asking whether the last key is still confirmed; when it is not, the
+    /// history is read again from the start, at most [`MAX_HISTORY_RESTARTS`] times, then the
+    /// read fails. That costs one more request, and only for a history longer than one page.
     async fn get_address_history_esplora(&self, address: &Address) -> Result<Vec<History>, Error> {
+        for _ in 0..MAX_HISTORY_RESTARTS {
+            if let Some(history) = self.read_address_history_esplora(address).await? {
+                return Ok(history);
+            }
+        }
+        Err(history_moved(&address.to_string()))
+    }
+
+    /// One reading of `address`'s esplora history ([`Self::get_address_history_esplora`]), or
+    /// `None` when the last transaction it paged by is no longer confirmed.
+    async fn read_address_history_esplora(
+        &self,
+        address: &Address,
+    ) -> Result<Option<Vec<History>>, Error> {
         let url = format!("{}/address/{}/txs", self.base_url, address);
         let mut txs = self.get_esplora_txs(&url).await?;
         let mut page_confirmed = txs
             .iter()
             .filter(|t| t.status.block_height.is_some())
             .count();
+        let mut marker = None;
         while page_confirmed >= ESPLORA_CHAIN_PAGE {
             let Some(last_seen) = txs.iter().rev().find(|t| t.status.block_height.is_some()) else {
                 break;
@@ -249,11 +272,36 @@ impl EsploraClient {
                 "{}/address/{}/txs/chain/{}",
                 self.base_url, address, last_seen.txid
             );
+            marker = Some(last_seen.txid);
             let page = self.get_esplora_txs(&url).await?;
             page_confirmed = page.len();
             txs.extend(page);
         }
-        Ok(txs.into_iter().map(Into::into).collect())
+        if let Some(txid) = marker {
+            if !self.esplora_tx_confirmed(&txid).await? {
+                return Ok(None);
+            }
+        }
+        Ok(Some(txs.into_iter().map(Into::into).collect()))
+    }
+
+    /// Whether esplora says `txid` is confirmed (`/tx/:txid/status`); a transaction it does not
+    /// know is not.
+    async fn esplora_tx_confirmed(&self, txid: &Txid) -> Result<bool, Error> {
+        #[derive(Deserialize)]
+        struct TxStatus {
+            confirmed: bool,
+        }
+        let url = format!("{}/tx/{}/status", self.base_url, txid);
+        let response = self.get_with_retry(&url).await?;
+        if response.status() == StatusCode::NOT_FOUND {
+            return Ok(false);
+        }
+        if response.status() != StatusCode::OK {
+            return Err(Error::Generic(response.text().await?));
+        }
+        let status: TxStatus = serde_json::from_str(&response.text().await?)?;
+        Ok(status.confirmed)
     }
 
     async fn get_esplora_txs(&self, url: &str) -> Result<Vec<EsploraTx>, Error> {
@@ -308,7 +356,7 @@ impl EsploraClient {
     /// added between two requests shifts every later page, which would skip an entry or repeat
     /// one. So after page k is read, page k-1 is read again and must be what it was; any
     /// difference means the history moved, and the whole history is read again from page 0, at
-    /// most [`WATERFALLS_MAX_RESTARTS`] times, then the read fails. The list returned is the
+    /// most [`MAX_HISTORY_RESTARTS`] times, then the read fails. The list returned is the
     /// history as it stood at one moment, never a part of it returned as the whole.
     ///
     /// The cost is one more request a page, and only for a history longer than one page; a
@@ -317,7 +365,7 @@ impl EsploraClient {
         &self,
         address: &str,
     ) -> Result<Vec<History>, Error> {
-        for _ in 0..WATERFALLS_MAX_RESTARTS {
+        for _ in 0..MAX_HISTORY_RESTARTS {
             if let Some(history) = self.read_address_pages_waterfalls(address, None).await? {
                 return Ok(history);
             }
@@ -671,7 +719,7 @@ impl EsploraClient {
     }
 
     /// The descriptor's history, read again whole when an address's paged history moved while it
-    /// was read ([`Self::get_address_history_waterfalls`]), at most [`WATERFALLS_MAX_RESTARTS`]
+    /// was read ([`Self::get_address_history_waterfalls`]), at most [`MAX_HISTORY_RESTARTS`]
     /// times.
     pub(crate) async fn get_history_waterfalls<S: WolletState>(
         &mut self,
@@ -679,7 +727,7 @@ impl EsploraClient {
         cache: &S,
         to_index: u32,
     ) -> Result<Data, Error> {
-        for _ in 0..WATERFALLS_MAX_RESTARTS {
+        for _ in 0..MAX_HISTORY_RESTARTS {
             if let Some(data) = self
                 .get_history_waterfalls_once(descriptor, cache, to_index)
                 .await?
@@ -1284,9 +1332,9 @@ pub struct LastUsedIndexResponse {
 }
 
 /// Merge one Waterfalls history entry into scan data, preserving confirmation metadata.
-/// How many times a Waterfalls history read page by page starts again because the history moved
-/// while it was read, before the read fails.
-const WATERFALLS_MAX_RESTARTS: usize = 5;
+/// How many times a history read page by page starts again because the history moved while it
+/// was read, before the read fails.
+const MAX_HISTORY_RESTARTS: usize = 5;
 
 fn history_moved(address: &str) -> Error {
     Error::Generic(format!(
@@ -1695,12 +1743,104 @@ mod tests {
             format!("/address/{address}/txs/chain/{:064x}", 24),
             esplora_txs(25..28),
         );
+        pages.insert(
+            format!("/tx/{:064x}/status", 24),
+            r#"{"confirmed":true}"#.to_string(),
+        );
         let base = serve_paths(pages).await;
         let client = EsploraClient::new(Network::Liquid, &base);
 
         let histories = client.get_scripts_history(&[&script]).await.unwrap();
         assert_eq!(histories.len(), 1);
         assert_eq!(histories[0].len(), 28);
+    }
+
+    /// An esplora server answering each path from a list, one answer a request, the last answer
+    /// repeated; a path it has no answers for is not found.
+    async fn changing_esplora(
+        port: u16,
+        answers: std::collections::HashMap<String, Vec<String>>,
+    ) -> String {
+        use std::sync::{Arc, Mutex};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind(("127.0.0.1", port)).await.unwrap();
+        let answers = Arc::new(Mutex::new(answers));
+        tokio::spawn(async move {
+            loop {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 2048];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let path = req.split_whitespace().nth(1).unwrap_or("").to_string();
+                let answer = {
+                    let mut all = answers.lock().unwrap();
+                    all.get_mut(&path).map(|list| {
+                        if list.len() > 1 {
+                            list.remove(0)
+                        } else {
+                            list[0].clone()
+                        }
+                    })
+                };
+                let resp = match answer {
+                    Some(body) => format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    ),
+                    None => {
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            .to_string()
+                    }
+                };
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+        format!("http://127.0.0.1:{port}")
+    }
+
+    /// The transaction esplora's next page is keyed by is reorganised away between two requests:
+    /// the page after it comes back empty, which would read as the end of a 25-transaction
+    /// history. The reading asks whether the key is still confirmed, finds it is not, and reads
+    /// again; by then the history has settled (the transaction confirmed again in another block)
+    /// and the whole 28 are read. A key that never comes back makes the read fail, never return
+    /// the 25.
+    #[tokio::test]
+    async fn esplora_history_read_again_when_its_page_key_is_reorganised_away() {
+        let script =
+            elements::Script::from_str("001414fe45f2c2a2b7c00d0940d694a3b6af6c9bf165").unwrap();
+        let address =
+            elements::Address::from_script(&script, None, Network::Liquid.address_params())
+                .unwrap();
+        let first = format!("/address/{address}/txs");
+        let next = format!("/address/{address}/txs/chain/{:064x}", 24);
+        let status = format!("/tx/{:064x}/status", 24);
+        let unconfirmed = r#"{"confirmed":false}"#.to_string();
+        let confirmed = r#"{"confirmed":true}"#.to_string();
+
+        let mut answers = std::collections::HashMap::new();
+        answers.insert(first.clone(), vec![esplora_txs(0..25)]);
+        answers.insert(next.clone(), vec!["[]".to_string(), esplora_txs(25..28)]);
+        answers.insert(status.clone(), vec![unconfirmed.clone(), confirmed]);
+        let base = changing_esplora(27267, answers).await;
+        let histories = EsploraClient::new(Network::Liquid, &base)
+            .get_scripts_history(&[&script])
+            .await
+            .unwrap();
+        assert_eq!(histories[0].len(), 28);
+
+        let mut answers = std::collections::HashMap::new();
+        answers.insert(first, vec![esplora_txs(0..25)]);
+        answers.insert(next, vec!["[]".to_string()]);
+        answers.insert(status, vec![unconfirmed]);
+        let base = changing_esplora(27268, answers).await;
+        let err = EsploraClient::new(Network::Liquid, &base)
+            .get_scripts_history(&[&script])
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("kept changing"), "{err}");
     }
 
     /// Histories are fetched several addresses at a time, and still come back in the order the
