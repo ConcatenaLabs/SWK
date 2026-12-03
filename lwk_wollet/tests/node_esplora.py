@@ -7,6 +7,7 @@ broadcast, from a `sequentiad` started with `-txindex=1`:
   GET  /blocks/tip/hash            GET  /blocks/tip/height
   GET  /block-height/:height       GET  /block/:hash/header
   GET  /tx/:txid/raw               GET  /tx/:txid/hex
+  GET  /tx/:txid/status
   GET  /address/:address/txs       GET  /address/:address/txs/chain/:last_seen
   POST /tx
 
@@ -162,6 +163,18 @@ def main():
                     return self.reply(200, rpc("getblockhash", int(p[1])))
                 if len(p) == 3 and p[0] == "block" and p[2] == "header":
                     return self.reply(200, anchored(rpc("getblockheader", p[1], False)))
+                if len(p) == 3 and p[0] == "tx" and p[2] == "status":
+                    try:
+                        tx = rpc("getrawtransaction", p[1], True)
+                    except Exception:
+                        return self.reply(404, "not found")
+                    if tx.get("confirmations", 0) > 0:
+                        height = rpc("getblockheader", tx["blockhash"])["height"]
+                        status = {"confirmed": True, "block_height": height,
+                                  "block_hash": tx["blockhash"]}
+                    else:
+                        status = {"confirmed": False}
+                    return self.reply(200, json.dumps(status), "application/json")
                 if len(p) == 3 and p[0] == "tx" and p[2] in ("raw", "hex"):
                     raw = rpc("getrawtransaction", p[1])
                     if p[2] == "hex":
