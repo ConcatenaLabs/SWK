@@ -1186,3 +1186,94 @@ fn a_site_pset_spending_a_staking_key_coin_is_in_scope() {
         lwk_wollet::ScopeRefusal::NoOwnInput
     );
 }
+
+/// What the reading shows as the wallet's is what the kit's signers sign, at
+/// the staking key (`m/2/0`): the software signer, the raw-secret signer with
+/// the key's secret, and the software signer limited to what `own_inputs`
+/// and `signing_scope` name. The key is recognised by its fingerprint and by
+/// itself (its script is the wallet's), so the key under a foreign
+/// fingerprint in a script anyone can spend is refused, not shown as
+/// nobody's; and nothing the reading shows as nobody's is signed.
+#[test]
+fn every_signer_signs_only_what_the_reading_covers_at_the_staking_key() {
+    use elements::bitcoin::bip32::Fingerprint;
+    use lwk_signer::sign_with_seckey;
+
+    let (signer, desc, key) = parts();
+    let mut wollet = keyed(&desc, &key);
+    let held = tx(vec![foreign(55)], vec![explicit(30_000, key_script(&key))]);
+    wollet.apply_transaction(held.clone()).unwrap();
+    let at = DerivationPath::from_str("m/2/0").unwrap();
+    let pk = elements::bitcoin::PublicKey::new(signer.derive_xpub(&at).unwrap().public_key);
+    let secret = signer.derive_xprv(&at).unwrap().private_key;
+    let fp = signer.fingerprint();
+    let foreign_fp = Fingerprint::from_hex("42424242").unwrap();
+    let anyone = Script::from(vec![0x51]);
+    let checksig = elements::script::Builder::new()
+        .push_key(&pk)
+        .push_opcode(elements::opcodes::all::OP_CHECKSIG)
+        .into_script();
+    let params = &elements::AddressParams::ELEMENTS;
+    let wsh = Address::p2wsh(&checksig, None, params).script_pubkey();
+
+    let one = |outpoint: OutPoint, coin: TxOut, origin: Fingerprint, ws: Option<Script>| {
+        let mut pset = PartiallySignedTransaction::new_v2();
+        let mut input = Input::from_prevout(outpoint);
+        input.witness_utxo = Some(coin);
+        input.witness_script = ws;
+        input.bip32_derivation.insert(pk, (origin, at.clone()));
+        pset.add_input(input);
+        pset.add_output(Output::new_explicit(
+            Script::from(vec![0x52]),
+            29_000,
+            asset(),
+            None,
+        ));
+        pset.add_output(Output::new_explicit(Script::new(), 1_000, asset(), None));
+        pset
+    };
+    let unheld = OutPoint::new(Txid::from_byte_array([56; 32]), 0);
+    #[rustfmt::skip]
+    let cases = [
+        ("the held key coin, as the wallet describes it", one(OutPoint::new(held.txid(), 0), held.output[0].clone(), fp, None), "mine", 1, 1),
+        ("the key under its fingerprint, in a script anyone can spend", one(unheld, explicit(30_000, anyone.clone()), fp, None), "refused", 1, 0),
+        ("the key at its path under a foreign fingerprint, in a script anyone can spend", one(unheld, explicit(30_000, anyone.clone()), foreign_fp, None), "refused", 0, 0),
+        ("the key under a foreign fingerprint, in a P2WSH that checks it", one(unheld, explicit(30_000, wsh.clone()), foreign_fp, Some(checksig.clone())), "refused", 0, 1),
+    ];
+    let mut broken = vec![];
+    for (what, pset, want, want_sw, want_raw) in cases {
+        let reading = match wollet.get_details(&pset) {
+            Err(_) => "refused",
+            Ok(d) if d.balance.balances.is_empty() => "nobody's",
+            Ok(_) => "mine",
+        };
+        let sw = signer.sign(&mut pset.clone()).unwrap();
+        let raw = sign_with_seckey(secret, &mut pset.clone()).unwrap();
+        let own = match wollet.own_inputs(&pset) {
+            Ok(only) => signer
+                .sign_filtered(&mut pset.clone(), Some(&only), None)
+                .unwrap(),
+            Err(_) => 0,
+        };
+        let scoped = match wollet.signing_scope(&pset, &[]) {
+            Ok(scope) => {
+                let only: Vec<usize> = scope.signed.iter().map(|c| c.index).collect();
+                signer
+                    .sign_filtered(&mut pset.clone(), Some(&only), None)
+                    .unwrap()
+            }
+            Err(_) => 0,
+        };
+        if reading == "nobody's" && sw + raw + own + scoped > 0 {
+            broken.push(format!("{what}: nobody's, signed {sw}/{raw}/{own}/{scoped}"));
+        }
+        if (reading, sw, raw) != (want, want_sw, want_raw) {
+            broken.push(format!(
+                "{what}: {:?}, expected {:?}",
+                (reading, sw, raw),
+                (want, want_sw, want_raw)
+            ));
+        }
+    }
+    assert!(broken.is_empty(), "{broken:#?}");
+}

@@ -270,12 +270,19 @@ fn every_signer_signs_only_what_the_reading_covers() {
     let p2pkh_code = Address::p2pkh(&k0, None, PARAMS).script_pubkey();
     let wsh = |ws: &Script| Address::p2wsh(ws, None, PARAMS).script_pubkey();
     let p2wpkh0 = Address::p2wpkh(&k0, None, PARAMS).script_pubkey();
+    // With the `sequentia` feature the reading takes a coin's asset and amount only from the
+    // wallet's records, so a coin of the wallet's it has not scanned yet is refused, not read.
+    let unscanned = if cfg!(feature = "sequentia") {
+        Reading::Refused
+    } else {
+        Reading::Mine
+    };
 
     #[rustfmt::skip]
     let cases: Vec<(&str, PartiallySignedTransaction, _, Reading, u32, u32)> = vec![
         ("the wallet's held coin, as the wallet describes it", pset_at(held, own_coin.clone(), (k0, fp, path(at0)), None, None), s0, Reading::Mine, 1, 1),
-        ("the wallet's coin, as the wallet describes it", pset(own_coin.clone(), (k0, fp, path(at0)), None, None), s0, Reading::Mine, 1, 1),
-        ("the wallet's coin, its key under a foreign fingerprint and another path", pset(own_coin.clone(), (k0, foreign, path("m/9/9/7")), None, None), s0, Reading::Mine, 0, 1),
+        ("the wallet's coin, as the wallet describes it", pset(own_coin.clone(), (k0, fp, path(at0)), None, None), s0, unscanned, 1, 1),
+        ("the wallet's coin, its key under a foreign fingerprint and another path", pset(own_coin.clone(), (k0, foreign, path("m/9/9/7")), None, None), s0, unscanned, 0, 1),
         ("the wallet's key under its fingerprint, in a script anyone can spend", pset(explicit(anyone.clone()), (k0, fp, path(at0)), None, None), s0, Reading::Refused, 1, 0),
         ("the wallet's key at its path under a foreign fingerprint, in a script anyone can spend", pset(explicit(anyone.clone()), (k0, foreign, path(at0)), None, None), s0, Reading::Refused, 0, 0),
         ("the wallet's key under a foreign fingerprint, in a P2WSH that checks it", pset(explicit(wsh(&checksig)), (k0, foreign, path(at0)), Some(checksig.clone()), None), s0, Reading::Refused, 0, 1),
