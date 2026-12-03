@@ -86,6 +86,105 @@ impl Signer {
         Ok(pset.into())
     }
 
+    /// Sign a PSET someone else built, as `Wollet.signingScope` showed it: every key origin on
+    /// it is taken off, the scope is read again and must give `shownDigest`, the wallet's own
+    /// origins are added, and exactly the coins the scope names are signed, each with the hash
+    /// type the scope allowed. Nothing is signed otherwise: the error's message is JSON,
+    /// `{ refusal: { code, ... } }` as `Wollet.signingScope` gives it, or `code`
+    /// `digest-mismatch` (the PSET no longer gives the reading shown) or `not-all-signed`.
+    /// Returns the PSET with no key origin left on it, neither finalized nor broadcast.
+    #[wasm_bindgen(js_name = signScoped)]
+    pub fn sign_scoped(
+        &self,
+        wollet: &crate::Wollet,
+        pset: &Pset,
+        allow_sighash: Vec<String>,
+        shown_digest: &str,
+    ) -> Result<Pset, Error> {
+        let refused = |j: serde_json::Value| Error::Generic(serde_json::json!({ "refusal": j }).to_string());
+        let allowed = crate::wollet::allowed_sighash(&allow_sighash).map_err(refused)?;
+        let w: &lwk_wollet::Wollet = wollet.as_ref();
+        let mut p: PartiallySignedTransaction = pset.clone().into();
+        lwk_wollet::strip_key_origins(&mut p);
+        let scope = w
+            .signing_scope(&p, &allowed)
+            .map_err(|r| refused(crate::wollet::scope_refusal_json(&r)))?;
+        if scope.digest != shown_digest {
+            return Err(refused(crate::wollet::refusal_json(
+                "digest-mismatch",
+                None,
+                None,
+                None,
+                "the PSET does not give the reading shown; nothing is signed".to_string(),
+            )));
+        }
+        w.add_details(&mut p)?;
+        let only: Vec<usize> = scope.signed.iter().map(|c| c.index).collect();
+        let added = self
+            .inner
+            .sign_filtered(&mut p, Some(&only), Some(&allowed))
+            .map_err(|e| match e {
+                lwk_signer::SignError::SighashRefused(r) => refused(crate::wollet::refusal_json(
+                    r.code(),
+                    Some(r.input()),
+                    Some(r.sighash()),
+                    None,
+                    r.to_string(),
+                )),
+                e => Error::from(e),
+            })?;
+        if added as usize != only.len() {
+            return Err(refused(crate::wollet::refusal_json(
+                "not-all-signed",
+                None,
+                None,
+                None,
+                "not every coin of the reading could be signed; nothing is returned".to_string(),
+            )));
+        }
+        lwk_wollet::strip_key_origins(&mut p);
+        Ok(p.into())
+    }
+
+    /// Sign a PSET this wallet built itself: only the inputs that spend the wallet's unspent
+    /// coins, each one's witness utxo being the wallet's stored output
+    /// (`lwk_wollet::Wollet::own_inputs`), with `all` (or `default`) and the types listed in
+    /// `allowSighash`. Refuses, signing nothing, any other type on those inputs, and every
+    /// `none`; the error's message is JSON as for `signScoped`.
+    #[wasm_bindgen(js_name = signOwn)]
+    pub fn sign_own(
+        &self,
+        wollet: &crate::Wollet,
+        pset: Pset,
+        allow_sighash: Vec<String>,
+    ) -> Result<Pset, Error> {
+        let refused = |j: serde_json::Value| Error::Generic(serde_json::json!({ "refusal": j }).to_string());
+        let allowed = crate::wollet::allowed_sighash(&allow_sighash).map_err(refused)?;
+        let w: &lwk_wollet::Wollet = wollet.as_ref();
+        let mut p: PartiallySignedTransaction = pset.into();
+        let own = w
+            .own_inputs(&p)
+            .map_err(|r| refused(crate::wollet::scope_refusal_json(&r)))?;
+        w.add_details(&mut p)?;
+        let added = self
+            .inner
+            .sign_filtered(&mut p, Some(&own), Some(&allowed))
+            .map_err(|e| match e {
+                lwk_signer::SignError::SighashRefused(r) => refused(crate::wollet::refusal_json(
+                    r.code(),
+                    Some(r.input()),
+                    Some(r.sighash()),
+                    None,
+                    r.to_string(),
+                )),
+                e => Error::from(e),
+            })?;
+        if added == 0 {
+            return Err(Error::Generic("No signature added".to_string()));
+        }
+        Ok(p.into())
+    }
+
     /// Sign a message with the master key, return the signature as a base64 string
     #[wasm_bindgen(js_name = signMessage)]
     pub fn sign_message(&self, message: &str) -> Result<String, Error> {
@@ -549,7 +648,7 @@ impl lwk_common::Signer for FakeSigner {
 
 #[cfg(all(test, target_arch = "wasm32"))]
 mod tests {
-    use crate::{Bip, Mnemonic, Pset, Signer};
+    use crate::{Bip, Mnemonic, Network, Pset, Signer};
     use lwk_wollet::elements;
     use std::str::FromStr;
     use wasm_bindgen_test::*;
@@ -595,6 +694,8 @@ mod tests {
         let keyorigin = signer.electrum_keyorigin_xpub().unwrap();
         assert!(keyorigin.starts_with(&format!("[{fingerprint}/0h]tpub")));
         let desc = signer.wpkh_slip77_descriptor().unwrap().to_string();
+        // The descriptor spells the hardened step 0' where the key origin spells it 0h.
+        let keyorigin = keyorigin.replace("/0h]", "/0']");
         assert!(
             desc.contains(&format!("elwpkh({keyorigin}/<0;1>/*)")),
             "{desc}"

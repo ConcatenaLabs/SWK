@@ -220,6 +220,43 @@ impl Wollet {
         Ok(details.into())
     }
 
+    /// What this wallet's signatures over a PSET someone else built would commit it to, read only
+    /// from the transaction the signer extracts, witnesses and script_sigs aside, and from this
+    /// wallet's own records (its unspent coins by outpoint, its scripts); never from a witness, a
+    /// proof, or a PSET field the signature hash does not reach (`lwk_wollet::Wollet::signing_scope`).
+    /// A blinded output to the wallet's own script is reported as `hiddenToWallet` and not counted.
+    ///
+    /// Returns JSON. When the wallet signs nothing: `{ refusal: { code, input, sighash,
+    /// sighashName, name, message } }`, `code` one of `unreadable`, `no-own-input`,
+    /// `coin-not-held`, `witness-utxo-mismatch`, `issuance-on-own-coin`, `pegin-on-own-coin`,
+    /// `sighash-covers-no-output`, `sighash-no-output-at-index`, `sighash-not-allowed`,
+    /// `sighash-rangeproof-flag`, `sighash-unsupported`, `sighash-name-covers-no-output`,
+    /// `sighash-name-unknown`, `fee-not-explicit`, for the application to word. Otherwise
+    /// `{ refusal: null, signedTxid, lockTime, lockTimeBinds (the lock time is enforced: every
+    /// signature commits to a sequence that is not final), digest, signed: [{ index, outpoint,
+    /// asset, value, sighash, sighashName, output, thisInputOnly, sequence, relativeLock: { blocks } |
+    /// { seconds } | null }], outputs: [{ index, script, mine, hiddenToWallet, fee, asset, value }],
+    /// covered, balance: { asset: atoms }, coversAllOutputs, fees: [{ asset, value }] (the covered
+    /// fee outputs, per asset), coversAllInputs, issuances: [{ index, asset, amount, token,
+    /// tokenAmount, reissuance }] (other inputs' issuances, only when every signature covers every
+    /// input) }`, amounts as decimal strings of atoms. `allowSighash` lists the
+    /// hash types besides `all` the caller accepts, by the kit's names. Sign what it shows with
+    /// `Signer.signScoped(wollet, pset, allowSighash, digest)`.
+    #[wasm_bindgen(js_name = signingScope)]
+    pub fn signing_scope(&self, pset: &Pset, allow_sighash: Vec<String>) -> Result<String, Error> {
+        let allowed = match allowed_sighash(&allow_sighash) {
+            Ok(a) => a,
+            Err(r) => return Ok(serde_json::json!({ "refusal": r }).to_string()),
+        };
+        let mut p: PartiallySignedTransaction = pset.clone().into();
+        lwk_wollet::strip_key_origins(&mut p);
+        Ok(match self.inner.signing_scope(&p, &allowed) {
+            Ok(scope) => scope_json(&scope),
+            Err(r) => serde_json::json!({ "refusal": scope_refusal_json(&r) }),
+        }
+        .to_string())
+    }
+
     /// Get a copy of the wallet descriptor of this wallet.
     pub fn descriptor(&self) -> Result<WolletDescriptor, Error> {
         Ok(self.inner.wollet_descriptor().into())
@@ -276,6 +313,89 @@ impl Tip {
     pub fn timestamp(&self) -> Option<u32> {
         self.inner.timestamp()
     }
+}
+
+/// The values of the kit's names of the hash types a caller allows besides `all`, or the refusal
+/// of a name, as JSON.
+pub(crate) fn allowed_sighash(names: &[String]) -> Result<Vec<u32>, serde_json::Value> {
+    names
+        .iter()
+        .map(|n| {
+            lwk_common::allowed_sighash_from_name(n)
+                .map_err(|r| refusal_json(r.code(), None, None, Some(r.name()), r.to_string()))
+        })
+        .collect()
+}
+
+/// A refusal as JSON: a stable code for the application to word, and a neutral sentence.
+pub(crate) fn refusal_json(
+    code: &str,
+    input: Option<usize>,
+    sighash: Option<u32>,
+    name: Option<&str>,
+    message: String,
+) -> serde_json::Value {
+    serde_json::json!({
+        "code": code,
+        "input": input,
+        "sighash": sighash,
+        "sighashName": sighash.map(lwk_common::sighash_type_name),
+        "name": name,
+        "message": message,
+    })
+}
+
+pub(crate) fn scope_refusal_json(r: &lwk_wollet::ScopeRefusal) -> serde_json::Value {
+    refusal_json(r.code(), r.input(), r.sighash(), None, r.to_string())
+}
+
+/// A signing scope as JSON: ids in display hex, amounts as strings of atoms.
+pub(crate) fn scope_json(s: &lwk_wollet::SigningScope) -> serde_json::Value {
+    use serde_json::json;
+    json!({
+        "refusal": null,
+        "signedTxid": s.signed_txid.to_string(),
+        "lockTime": s.lock_time,
+        "lockTimeBinds": s.lock_time_binds,
+        "digest": s.digest,
+        "signed": s.signed.iter().map(|c| json!({
+            "index": c.index,
+            "outpoint": c.outpoint.to_string(),
+            "asset": c.asset.to_string(),
+            "value": c.value.to_string(),
+            "sighash": c.sighash,
+            "sighashName": c.sighash_name,
+            "output": c.output,
+            "thisInputOnly": c.this_input_only,
+            "sequence": c.sequence,
+            "relativeLock": c.relative_lock.map(|l| match l {
+                lwk_wollet::RelativeLock::Blocks(n) => json!({ "blocks": n }),
+                lwk_wollet::RelativeLock::Seconds(n) => json!({ "seconds": n }),
+            }),
+        })).collect::<Vec<_>>(),
+        "outputs": s.outputs.iter().map(|o| json!({
+            "index": o.index,
+            "script": o.script,
+            "mine": o.mine,
+            "hiddenToWallet": o.hidden_to_wallet,
+            "fee": o.fee,
+            "asset": o.asset.map(|a| a.to_string()),
+            "value": o.value.map(|v| v.to_string()),
+        })).collect::<Vec<_>>(),
+        "covered": s.covered,
+        "balance": s.balance.iter().map(|(a, v)| (a.to_string(), json!(v.to_string()))).collect::<serde_json::Map<_, _>>(),
+        "coversAllOutputs": s.covers_all_outputs,
+        "fees": s.fees.iter().map(|(a, v)| json!({ "asset": a.to_string(), "value": v.to_string() })).collect::<Vec<_>>(),
+        "coversAllInputs": s.covers_all_inputs,
+        "issuances": s.issuances.iter().map(|i| json!({
+            "index": i.index,
+            "asset": i.asset.to_string(),
+            "amount": i.amount.map(|v| v.to_string()),
+            "token": i.token.to_string(),
+            "tokenAmount": i.token_amount.map(|v| v.to_string()),
+            "reissuance": i.reissuance,
+        })).collect::<Vec<_>>(),
+    })
 }
 
 #[cfg(all(test, target_arch = "wasm32"))]

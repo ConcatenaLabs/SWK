@@ -144,6 +144,7 @@ pub mod staking_rewards;
 mod coinjoin;
 #[cfg(feature = "sequentia")]
 mod seqdex_swap;
+mod signing_scope;
 // SEQUENTIA dual-chain: the Bitcoin parent-chain wallet + HTLC leg, so every
 // standard Sequentia wallet is Bitcoin + Sequentia from one seed (shared address).
 #[cfg(feature = "btc")]
@@ -219,6 +220,10 @@ pub use crate::seqob_covenant::{
     build_covenant_fill_tx, build_covenant_refund_tx, covenant_secret_from_hex,
     maker_payout_program, CovenantFillPlan, CovenantInput, CovenantRefundInput, CovenantRefundPlan,
     FillCredit, FillRemainder, TakerFundingInput,
+};
+pub use crate::signing_scope::{
+    strip_key_origins, RelativeLock, ScopeIssuance, ScopeOutput, ScopeRefusal, SignedCoin,
+    SigningScope,
 };
 #[cfg(feature = "sequentia")]
 pub use crate::seqdex_swap::{SeqdexSwapRequest, SeqdexSwapRequestOpts, SeqdexUnblindedInput};
