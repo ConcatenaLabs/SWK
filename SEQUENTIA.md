@@ -639,7 +639,8 @@ The fork is not published to npm; consumers build `pkg/` with `wasm-pack`.
   takes its range proof, which no signature covers); each
   signature's scope follows its hash type: the fee outputs it covers, totalled per asset, other
   inputs' issuances only when every signature covers every input, each signed input's sequence
-  and relative lock. Nothing in the reading comes from a witness or a
+  and relative lock, and whether a node enforces the lock time (`lockTimeBinds`: every
+  signature commits to a sequence that is not final). Nothing in the reading comes from a witness or a
   PSET field outside the signature hash (`the_reading_is_the_same_whatever_the_witnesses`).
   When the wallet signs nothing the answer is `{ refusal: { code, ... } }`, with a stable
   code (a witness utxo that is not the stored output, a coin it does not hold unspent, an

@@ -198,8 +198,15 @@ pub struct SigningScope {
     /// The id of the transaction as its signatures cover it: every input's script_sig and every
     /// witness left out
     pub signed_txid: Txid,
-    /// Its lock time, as a consensus number (0: none)
+    /// Its lock time, as a consensus number (0: none). Every signature commits to it, but a node
+    /// enforces it only when some input's sequence is not final: see
+    /// [`SigningScope::lock_time_binds`].
     pub lock_time: u32,
+    /// The lock time keeps the transaction from confirming until then in every transaction these
+    /// signatures are valid in: it is not 0, and each signature commits to a sequence that is not
+    /// final (its own coin's, or, under `all`, any input's, since only `all` commits to the other
+    /// inputs' sequences).
+    pub lock_time_binds: bool,
     /// The wallet's coins it spends, one signature each
     pub signed: Vec<SignedCoin>,
     /// Every output of the transaction
@@ -415,11 +422,21 @@ impl Wollet {
         if !covers_all_inputs {
             issuances.clear();
         }
+        let final_seq = elements::Sequence::MAX.to_consensus_u32();
+        let any_not_final = tx
+            .input
+            .iter()
+            .any(|i| i.sequence.to_consensus_u32() != final_seq);
+        let lock_time_binds = tx.lock_time.to_consensus_u32() != 0
+            && signed
+                .iter()
+                .all(|s| s.sequence != final_seq || (s.sighash == 0x01 && any_not_final));
         let signed_txid = signed_txid(&tx);
         let digest = SigningScope::compute_digest(&signed_txid, &signed);
         Ok(SigningScope {
             signed_txid,
             lock_time: tx.lock_time.to_consensus_u32(),
+            lock_time_binds,
             signed,
             outputs,
             covered,
@@ -687,10 +704,22 @@ mod tests {
         pset
     }
 
+    const KEY: &str = "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
+
+    /// A key origin made from `v`.
+    fn origin(v: &[u8]) -> elements::bitcoin::bip32::KeySource {
+        let first = v.first().copied().unwrap_or(0);
+        (
+            elements::bitcoin::bip32::Fingerprint::from([first, 1, 2, 3]),
+            vec![ChildNumber::from_normal_idx(u32::try_from(v.len()).unwrap_or(0)).unwrap()].into(),
+        )
+    }
+
     /// Every witness of `pset`, and every PSET field the signature hash does not reach, set by `f`:
     /// script_sigs and script witnesses, issuance and peg-in witnesses, range, surjection and blind
     /// proofs, explicit amounts beside commitments, output blinding keys, the non-witness coin data,
-    /// other inputs' coin data, partial signatures, unknown and proprietary fields.
+    /// other inputs' coin data, partial signatures, key origins (BIP32 derivations), unknown and
+    /// proprietary fields.
     fn mutate(
         pset: &PartiallySignedTransaction,
         f: impl Fn(&mut Vec<u8>),
@@ -732,6 +761,7 @@ mod tests {
             i.partial_sigs.clear();
             let mut u = vec![9, 9];
             f(&mut u);
+            i.bip32_derivation.insert(KEY.parse().unwrap(), origin(&u));
             i.unknown.insert(
                 raw::Key {
                     type_value: 0xf0,
@@ -753,13 +783,10 @@ mod tests {
             }
         }
         for o in p.outputs_mut() {
-            o.blinding_key = Some(
-                "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
-                    .parse()
-                    .unwrap(),
-            );
+            o.blinding_key = Some(KEY.parse().unwrap());
             let mut u = vec![8];
             f(&mut u);
+            o.bip32_derivation.insert(KEY.parse().unwrap(), origin(&u));
             o.unknown.insert(
                 raw::Key {
                     type_value: 0xf1,
@@ -902,6 +929,45 @@ mod tests {
         assert_eq!(with(2, 10), (10, Some(RelativeLock::Blocks(10))));
         assert_eq!(with(1, 10), (10, None), "version 1 has no relative locks");
         assert_eq!(with(2, 0xffff_fffe), (0xffff_fffe, None));
+    }
+
+    /// A lock time binds only where every signature commits to a sequence that is not final: a
+    /// node enforces it only then.
+    #[test]
+    fn a_lock_time_binds_only_with_a_sequence_that_is_not_final() {
+        let (w, op, coin) = funded();
+        let with = |lock: u32, own: u32, other: u32, sighash: u32| {
+            let mut p = site_pset(&w, op, &coin);
+            p.global.tx_data.fallback_locktime = Some(elements::LockTime::from_consensus(lock));
+            p.inputs_mut()[0].sequence = Some(Sequence::from_consensus(own));
+            p.inputs_mut()[1].sequence = Some(Sequence::from_consensus(other));
+            p.inputs_mut()[0].sighash_type = Some(PsbtSighashType::from_u32(sighash));
+            let r = w.signing_scope(&p, &[0x81]).unwrap();
+            (r.lock_time, r.lock_time_binds)
+        };
+        const F: u32 = 0xffff_ffff;
+        assert_eq!(
+            with(216, F, F, 0x01),
+            (216, false),
+            "every sequence final: not enforced"
+        );
+        assert_eq!(
+            with(216, F - 1, F, 0x01),
+            (216, true),
+            "its own coin's sequence"
+        );
+        assert_eq!(
+            with(216, F, F - 1, 0x01),
+            (216, true),
+            "all commits to the other's"
+        );
+        assert_eq!(
+            with(216, F, F - 1, 0x81),
+            (216, false),
+            "anyonecanpay leaves it free"
+        );
+        assert_eq!(with(216, F - 1, F, 0x81), (216, true));
+        assert_eq!(with(0, F - 1, F - 1, 0x01), (0, false), "no lock time");
     }
 
     #[test]

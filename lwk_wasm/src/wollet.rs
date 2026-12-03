@@ -232,8 +232,9 @@ impl Wollet {
     /// `sighash-covers-no-output`, `sighash-no-output-at-index`, `sighash-not-allowed`,
     /// `sighash-rangeproof-flag`, `sighash-unsupported`, `sighash-name-covers-no-output`,
     /// `sighash-name-unknown`, `fee-not-explicit`, for the application to word. Otherwise
-    /// `{ refusal: null, signedTxid, lockTime, digest, signed: [{ index, outpoint, asset, value,
-    /// sighash, sighashName, output, thisInputOnly, sequence, relativeLock: { blocks } |
+    /// `{ refusal: null, signedTxid, lockTime, lockTimeBinds (the lock time is enforced: every
+    /// signature commits to a sequence that is not final), digest, signed: [{ index, outpoint,
+    /// asset, value, sighash, sighashName, output, thisInputOnly, sequence, relativeLock: { blocks } |
     /// { seconds } | null }], outputs: [{ index, script, mine, hiddenToWallet, fee, asset, value }],
     /// covered, balance: { asset: atoms }, coversAllOutputs, fees: [{ asset, value }] (the covered
     /// fee outputs, per asset), coversAllInputs, issuances: [{ index, asset, amount, token,
@@ -355,6 +356,7 @@ pub(crate) fn scope_json(s: &lwk_wollet::SigningScope) -> serde_json::Value {
         "refusal": null,
         "signedTxid": s.signed_txid.to_string(),
         "lockTime": s.lock_time,
+        "lockTimeBinds": s.lock_time_binds,
         "digest": s.digest,
         "signed": s.signed.iter().map(|c| json!({
             "index": c.index,
