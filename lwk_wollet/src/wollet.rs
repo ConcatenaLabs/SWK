@@ -1459,9 +1459,11 @@ impl Wollet {
     /// refused ([`lwk_common::Error::InputNotAsRecorded`]). An input on any
     /// script the wallet holds, its staking key's included, whose coin is not
     /// in its records (a payment it has not scanned yet) is refused
-    /// ([`lwk_common::Error::InputNotInRecords`]: update and try again). An
-    /// output to the wallet's script that it cannot open (blinded to another
-    /// key) is refused too. Explicit amounts are read as they are.
+    /// ([`lwk_common::Error::InputNotInRecords`]: update and try again), and
+    /// so is any input the records do not hold that carries a key origin
+    /// under the wallet's master key, whatever script it is presented under.
+    /// An output to the wallet's script that it cannot open (blinded to
+    /// another key) is refused too. Explicit amounts are read as they are.
     pub fn get_details(&self, pset: &PartiallySignedTransaction) -> Result<PsetDetails, Error> {
         // Sequentia: what the wallet holds counts as its own, its staking key's
         // scripts and coins included ([`crate::staking_key`]), whether or not

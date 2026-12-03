@@ -338,6 +338,21 @@ fn is_own_xonly_key(
     own
 }
 
+/// What refuses an input of the wallet's: a peg-in, and an issuance or reissuance whose amount or
+/// token amount is hidden (its reading would be unknown, while a signature commits to it).
+fn input_refusal(idx: usize, input: &elements::pset::Input) -> Option<Error> {
+    if input.is_pegin() {
+        return Some(Error::InputPeginUnsupported { idx });
+    }
+    if input.has_issuance() {
+        let issuance = input.asset_issuance();
+        if issuance.amount.is_confidential() || issuance.inflation_keys.is_confidential() {
+            return Some(Error::InputBlindedIssuance { idx });
+        }
+    }
+    None
+}
+
 /// Whether an input carries one of the wallet's keys in its key origins ([`is_own_key`]).
 fn carries_own_key(
     input: &elements::pset::Input,
@@ -399,7 +414,9 @@ pub fn pset_balance_with_scripts(
 /// - `records_only`: an input of the wallet's whose coin `held_coin` does not know is refused
 ///   ([`Error::InputNotInRecords`]) instead of being read at what the PSET states. A signature
 ///   over a segwit v0 input commits to the coin's amount but not to its asset, so the PSET's word
-///   for a coin the wallet has not scanned yet is not evidence of what it spends.
+///   for a coin the wallet has not scanned yet is not evidence of what it spends. So is any input
+///   the records do not hold that carries one of the wallet's keys in its key origins
+///   ([`is_own_key`]), whatever script it is presented under: a signer signs by origin.
 #[allow(clippy::too_many_arguments)]
 pub fn pset_balance_with(
     pset: &PartiallySignedTransaction,
@@ -440,7 +457,13 @@ pub fn pset_balance_with(
                     *balances.entry(secrets.asset).or_default() -= secrets.value as i64;
                     continue;
                 }
+                // Not in the records, but carrying one of the wallet's keys: a signer of the
+                // wallet would sign it whatever script it is presented under, so it is never
+                // read as someone else's.
                 let own_key = carries_own_key(input, descriptor, held_script);
+                if records_only && own_key {
+                    return Err(Error::InputNotInRecords { idx, outpoint });
+                }
                 if !held_script(&txout.script_pubkey)
                     && !is_mine(
                         &txout.script_pubkey,
@@ -457,16 +480,8 @@ pub fn pset_balance_with(
                     continue;
                 }
 
-                if input.is_pegin() {
-                    return Err(Error::InputPeginUnsupported { idx });
-                }
-                if input.has_issuance() {
-                    let issuance = input.asset_issuance();
-                    if issuance.amount.is_confidential()
-                        || issuance.inflation_keys.is_confidential()
-                    {
-                        return Err(Error::InputBlindedIssuance { idx });
-                    }
+                if let Some(refusal) = input_refusal(idx, input) {
+                    return Err(refusal);
                 }
 
                 if records_only {

@@ -910,3 +910,123 @@ fn an_output_to_the_wallet_blinded_by_someone_else_is_refused() {
         "refused, not counted: {err}"
     );
 }
+
+/// An input the wallet's records do not hold, presented under a foreign
+/// script but carrying the wallet's own key origin (a descriptor path, or the
+/// staking key's m/2/0): the signer would sign it, so the reading refuses it
+/// rather than read it as someone else's.
+#[test]
+fn an_unheld_input_with_the_wallets_own_origin_is_refused() {
+    let (signer, desc, key) = parts();
+    let mut wollet = keyed(&desc, &key);
+    let mut chain = Mock::at(1);
+    wollet
+        .apply_update(chain.full_scan(&wollet).unwrap().unwrap())
+        .unwrap();
+    let fingerprint = signer.fingerprint();
+    let mut read_as_foreign = vec![];
+    for (marker, at) in [(31u8, "m/84'/1'/0'/0/0"), (32u8, "m/2/0")] {
+        let path = DerivationPath::from_str(at).unwrap();
+        let pubkey = signer.derive_xpub(&path).unwrap().public_key;
+        let pubkey = elements::bitcoin::PublicKey::new(pubkey);
+        // Paid to the wallet, not scanned yet; presented under OP_TRUE.
+        let paid = tx(
+            vec![foreign(marker)],
+            vec![explicit(
+                100_000,
+                lwk_wollet::sequentia_stake_records::key_coin_script(&pubkey.to_bytes()),
+            )],
+        );
+        let mut presented = paid.output[0].clone();
+        presented.script_pubkey = Script::from(vec![0x51]);
+        let mut pset = PartiallySignedTransaction::new_v2();
+        let mut input = Input::from_prevout(OutPoint::new(paid.txid(), 0));
+        input.witness_utxo = Some(presented);
+        input.bip32_derivation.insert(pubkey, (fingerprint, path));
+        pset.add_input(input);
+        pset.add_output(Output::new_explicit(
+            Script::from(vec![0x52]),
+            99_900,
+            asset(),
+            None,
+        ));
+        pset.add_output(Output::new_explicit(Script::new(), 100, asset(), None));
+        match wollet.get_details(&pset) {
+            Err(e) => assert!(
+                e.to_string().contains("is not in this wallet's records yet"),
+                "{e}"
+            ),
+            Ok(read) => read_as_foreign.push(format!("{at}: {:?}", read.balance.balances)),
+        }
+        // Why it must be refused: the signer signs it.
+        let mut signed = pset.clone();
+        assert_eq!(signer.sign(&mut signed).unwrap(), 1);
+    }
+    assert!(read_as_foreign.is_empty(), "read: {read_as_foreign:?}");
+}
+
+/// No transaction the wallet builds itself is refused by the reading, though
+/// every input it builds carries the wallet's own key origin: a send from a
+/// coin just scanned; a two-transaction step, whose second send spends the
+/// unconfirmed change of the first, applied when sent; a payment to the
+/// staking address, then a drain that spends that unconfirmed key coin.
+#[test]
+fn the_wallets_own_builds_are_read() {
+    let (signer, desc, key) = parts();
+    let mut wollet = keyed(&desc, &key);
+    let mut chain = Mock::at(1);
+    let a0 = wollet.address(Some(0)).unwrap().address().script_pubkey();
+    let funding = tx(vec![foreign(33)], vec![explicit(10_000_000, a0)]);
+    chain.confirm(&funding, 2);
+    wollet
+        .apply_update(chain.full_scan(&wollet).unwrap().unwrap())
+        .unwrap();
+    let params = Network::default_regtest().address_params();
+    let someone = [0x00u8, 0x14].into_iter().chain([9u8; 20]).collect::<Vec<u8>>();
+    let out = Address::from_script(&Script::from(someone), None, params).unwrap();
+    let key_address = Address::from_script(&key_script(&key), None, params).unwrap();
+    let steps: [(&str, &Address, u64); 3] = [
+        ("a coin just scanned", &out, 1_000_000),
+        ("the first send's unconfirmed change", &out, 2_000_000),
+        ("a payment to the staking address", &key_address, 3_000_000),
+    ];
+    for (what, to, amount) in steps {
+        let mut pset = lwk_wollet::TxBuilder::new(Network::default_regtest())
+            .add_explicit_recipient(to, amount, asset())
+            .unwrap()
+            .finish(&wollet)
+            .unwrap();
+        let read = wollet
+            .get_details(&pset)
+            .unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert!(read.balance.balances.get(&asset()).unwrap() < &0, "{what}");
+        assert!(
+            pset.inputs().iter().all(|i| !i.bip32_derivation.is_empty()),
+            "{what}: built with the wallet's origins"
+        );
+        assert!(signer.sign(&mut pset).unwrap() > 0, "{what}");
+        let sent = wollet.finalize(&mut pset).unwrap();
+        wollet.apply_transaction(sent).unwrap();
+    }
+    // Everything, the unconfirmed key coin included.
+    let mut drain = lwk_wollet::TxBuilder::new(Network::default_regtest())
+        .drain_lbtc_wallet()
+        .drain_lbtc_to(out.clone())
+        .finish(&wollet)
+        .unwrap();
+    let key_coin = wollet
+        .staking_key_coins()
+        .unwrap()
+        .into_iter()
+        .map(|u| u.outpoint)
+        .next()
+        .expect("the payment's key coin");
+    assert!(drain
+        .inputs()
+        .iter()
+        .any(|i| i.previous_outpoint() == key_coin));
+    wollet
+        .get_details(&drain)
+        .unwrap_or_else(|e| panic!("the drain: {e}"));
+    assert!(signer.sign(&mut drain).unwrap() > 0);
+}
