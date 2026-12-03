@@ -235,7 +235,27 @@ Changes by file:
   (wasm `checkStakingKey`) checks it. Every scan reads the key's whole
   history, following the server's pages on the esplora and the waterfalls
   protocols (`get_script_history_complete`; Electrum answers whole histories).
-  Every pager ends, and never with a shorter history returned as if whole: a
+  Every pager ends. A history longer than one page, on either protocol, is
+  read twice, completely, and accepted only when the two readings agree on
+  their confirmed entries page by page; the unconfirmed entries, which both
+  servers give only with the first page, are taken from the later reading and
+  cause no restart. Esplora, which pages by the last confirmed transaction
+  seen, also asks at the end of each reading whether that transaction is still
+  confirmed. A difference reads the history again from the start after a pause
+  that doubles each time, at most five times; then the scan fails with
+  `HistoryKeptChanging` (wasm code `Wollet::HistoryKeptChanging`), and the
+  remedy is to scan again. Every request of such a reading asks not to be
+  answered from a cache. Measured on a history of five entries, two a page,
+  each change removing or inserting one entry: no single change and no pair of
+  changes between requests yields a list the history never was (36,900
+  schedules). Three changes can, when an entry leaves and comes back (remove
+  the first entry, put it back, remove it again: [1, 2, 4, 5], 3 missing), and
+  four with entries that never come back ([1, 2, 2, 3, 5], 4 missing); of
+  1,546,980 schedules of three changes with entries that never come back, 36
+  list an entry twice and none leaves one out. A missing entry is absent from
+  the wallet's view until the next scan. One double reading costs 1 request
+  for one page; waterfalls 2 a page beyond; esplora 6 for 25 or 26 confirmed
+  transactions, 8 for 50 or 51, 10 for 80; as much again for each restart. A
   page that brings nothing new while the server says there is more, a
   waterfalls answer for another page than the one asked for, or a history past
   the pages a server may answer in (100,000 esplora pages, 65,536 waterfalls

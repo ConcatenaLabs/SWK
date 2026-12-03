@@ -573,7 +573,7 @@ fn a_store_written_with_and_without_the_key_replays_in_either() {
     assert_eq!(keyed_again.status(), plain_again.status());
 }
 
-/// The reviewer's interleaving: one update with the key's secret, one
+/// Interleaved updates: one with the key's secret, one
 /// without, applied to a wallet with the key and to one without, then a
 /// further update made at either: every wallet takes it.
 #[test]
