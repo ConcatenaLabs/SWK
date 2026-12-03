@@ -12,6 +12,10 @@ This is done with `Wollet::get_details()`, which returns:
 If the `Signer` fingerprint is included in the missing signatures,
 then a `Signer` with that fingerprint expected to sign.
 
+An input that carries one of the wallet's keys (by its fingerprint, or by the key itself
+whatever fingerprint is written beside it) on a script that is not the wallet's is refused:
+a signer of the wallet would sign it, so it is never shown as someone else's.
+
 The balance can be shown to the user or validated against the `Signer` expectations.
 
 It's worth noticing that `Wollet`s can work without internet,

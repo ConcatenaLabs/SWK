@@ -551,7 +551,59 @@ impl Signer for SwSigner {
 #[cfg(feature = "amp0")]
 impl lwk_common::Amp0Signer for SwSigner {}
 
-/// Sign a PSET with a given secret key
+/// Whether the script `input` is presented under commits to `pk`: its P2WPKH or P2SH-P2WPKH, or
+/// a P2WSH or P2SH whose witness or redeem script (in the PSET, matching the script's hash)
+/// holds the key.
+///
+/// A signature binds the script code computed from what the PSET presents. Under a script that
+/// does not commit to the key (one anyone can spend, say) the key's signature serves only to be
+/// moved onto a coin that does, and a wallet's reading of the PSET does not see that coin.
+fn script_binds_key(
+    input: &elements_miniscript::elements::pset::Input,
+    pk: &bitcoin::PublicKey,
+) -> bool {
+    use elements_miniscript::elements::{script::Instruction, Address, AddressParams, Script};
+    let Some(spk) = input.witness_utxo.as_ref().map(|o| &o.script_pubkey) else {
+        return false;
+    };
+    let params = &AddressParams::ELEMENTS;
+    let holds = |s: &Script| {
+        let key = pk.to_bytes();
+        s.instructions()
+            .any(|i| matches!(i, Ok(Instruction::PushBytes(b)) if b == key.as_slice()))
+    };
+    let wsh_binds = |wsh: &Script| {
+        input
+            .witness_script
+            .as_ref()
+            .is_some_and(|ws| &Address::p2wsh(ws, None, params).script_pubkey() == wsh && holds(ws))
+    };
+    if spk == &Address::p2wpkh(pk, None, params).script_pubkey()
+        || spk == &Address::p2shwpkh(pk, None, params).script_pubkey()
+    {
+        return true;
+    }
+    if spk.is_v0_p2wsh() {
+        return wsh_binds(spk);
+    }
+    if spk.is_p2sh() {
+        return input.redeem_script.as_ref().is_some_and(|rs| {
+            &Address::p2sh(rs, None, params).script_pubkey() == spk
+                && if rs.is_v0_p2wsh() {
+                    wsh_binds(rs)
+                } else {
+                    holds(rs)
+                }
+        });
+    }
+    false
+}
+
+/// Sign a PSET with a given secret key: every input whose key origins list the key's public key
+/// and whose script commits to that key ([`script_binds_key`]). An input under any other script
+/// is left unsigned, whatever its key origins say: a wallet's reading of the PSET
+/// (`lwk_common::pset_balance`) reads an input carrying the wallet's key only on the wallet's own
+/// script, and refuses it on any other, so what this signs is what that reading covers.
 pub fn sign_with_seckey(
     seckey: bitcoin::secp256k1::SecretKey,
     pset: &mut PartiallySignedTransaction,
@@ -578,6 +630,9 @@ pub fn sign_with_seckey(
             .sighash_type
             .map(|h| h.ecdsa_hash_ty().unwrap_or(EcdsaSighashType::All))
             .unwrap_or(EcdsaSighashType::All);
+        if !script_binds_key(input, &signing_pk) {
+            continue;
+        }
         for pk in input.bip32_derivation.keys() {
             if pk == &signing_pk {
                 let sig = secp.sign_ecdsa_low_r(&msg, &seckey);
