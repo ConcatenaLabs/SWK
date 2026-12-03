@@ -10,9 +10,11 @@
 //! - the extracted transaction, witnesses and script_sigs aside: its inputs' outpoints and
 //!   issuances, its outputs (a commitment whenever the PSET carries one, whatever explicit amount
 //!   sits beside it), its fee output, its lock time;
-//! - the wallet's own records: the coin each signed input spends, looked up by outpoint (its
-//!   asset and amount; a segwit v0 signature commits to a coin's value but not its asset, so the
-//!   PSET's word for the asset is never taken), and the wallet's own scripts.
+//! - the wallet's own records ([`Wollet::spendable_utxos`]: its staking key's coins included, a
+//!   coinbase output the next block may not spend excluded): the coin each signed input spends,
+//!   looked up by outpoint (its asset and amount; a segwit v0 signature commits to a coin's value
+//!   but not its asset, so the PSET's word for the asset is never taken), and the wallet's own
+//!   scripts.
 //!
 //! What it states is only what the signatures commit to: every output and every input's issuance
 //! only when every signature covers them (`all`), otherwise the one output each covers; every fee
@@ -285,7 +287,7 @@ impl Wollet {
     ) -> Result<SigningScope, ScopeRefusal> {
         let tx = pset.extract_tx().map_err(|_| ScopeRefusal::Unreadable)?;
         let utxos: HashMap<OutPoint, crate::WalletTxOut> = self
-            .utxos()
+            .spendable_utxos()
             .map_err(|_| ScopeRefusal::Unreadable)?
             .into_iter()
             .map(|u| (u.outpoint, u))
@@ -458,7 +460,7 @@ impl Wollet {
     ) -> Result<Vec<usize>, ScopeRefusal> {
         let tx = pset.extract_tx().map_err(|_| ScopeRefusal::Unreadable)?;
         let utxos: HashMap<OutPoint, crate::WalletTxOut> = self
-            .utxos()
+            .spendable_utxos()
             .map_err(|_| ScopeRefusal::Unreadable)?
             .into_iter()
             .map(|u| (u.outpoint, u))

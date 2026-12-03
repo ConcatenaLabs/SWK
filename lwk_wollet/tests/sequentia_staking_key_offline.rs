@@ -1146,3 +1146,43 @@ fn every_refusal_holds_for_a_held_coin_as_for_an_unheld_one() {
     }
     assert!(broken.is_empty(), "{broken:#?}");
 }
+
+/// A site's PSET spending a coin at the staking key is in the scope of the
+/// signing-approval reading: the coin is the wallet's, read at its record,
+/// and `own_inputs` names it. A wallet built without the key has no input of
+/// its own in that PSET.
+#[test]
+fn a_site_pset_spending_a_staking_key_coin_is_in_scope() {
+    let (_, desc, key) = parts();
+    let mut wollet = keyed(&desc, &key);
+    let funding = tx(vec![foreign(54)], vec![explicit(1_000, key_script(&key))]);
+    wollet.apply_transaction(funding.clone()).unwrap();
+    let coin = OutPoint::new(funding.txid(), 0);
+    let mut pset = PartiallySignedTransaction::new_v2();
+    let mut input = Input::from_prevout(coin);
+    input.witness_utxo = Some(funding.output[0].clone());
+    pset.add_input(input);
+    pset.add_output(Output::new_explicit(
+        Script::from(vec![0x51]),
+        900,
+        asset(),
+        None,
+    ));
+    pset.add_output(Output::new_explicit(Script::new(), 100, asset(), None));
+
+    let scope = wollet
+        .signing_scope(&pset, &[])
+        .expect("the key's coin is the wallet's own");
+    assert_eq!(scope.signed.len(), 1);
+    assert_eq!(scope.signed[0].outpoint, coin);
+    assert_eq!(scope.signed[0].value, 1_000);
+    assert_eq!(scope.balance.get(&asset()), Some(&-1_000));
+    assert_eq!(wollet.own_inputs(&pset).unwrap(), vec![0]);
+    let plain = WolletBuilder::new(Network::default_regtest(), desc)
+        .build()
+        .unwrap();
+    assert_eq!(
+        plain.signing_scope(&pset, &[]).unwrap_err(),
+        lwk_wollet::ScopeRefusal::NoOwnInput
+    );
+}
