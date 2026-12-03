@@ -604,6 +604,10 @@ fn script_binds_key(
 /// is left unsigned, whatever its key origins say: a wallet's reading of the PSET
 /// (`lwk_common::pset_balance`) reads an input carrying the wallet's key only on the wallet's own
 /// script, and refuses it on any other, so what this signs is what that reading covers.
+///
+/// The kit's hash-type rule applies as it does to [`Signer::sign`] ([`lwk_common::sighash_refusal`]
+/// with no list of allowed types): `none` in any combination, and `single` on an input with no
+/// output at its index, are refused, and nothing is signed.
 pub fn sign_with_seckey(
     seckey: bitcoin::secp256k1::SecretKey,
     pset: &mut PartiallySignedTransaction,
@@ -614,6 +618,17 @@ pub fn sign_with_seckey(
     let signing_pk = bitcoin::key::PublicKey::new(signing_pk);
 
     let tx = pset.extract_tx()?;
+    // The kit's hash-type rule, as `Signer::sign` applies it when its caller gives no list:
+    // nothing is signed when an input this would sign asks for a type it refuses.
+    for (i, input) in pset.inputs().iter().enumerate() {
+        if script_binds_key(input, &signing_pk) && input.bip32_derivation.contains_key(&signing_pk)
+        {
+            let t = input.sighash_type.map(|h| h.to_u32()).unwrap_or(0x01);
+            if let Some(r) = lwk_common::sighash_refusal(i, t, tx.output.len(), None) {
+                return Err(SignError::SighashRefused(r));
+            }
+        }
+    }
     let mut sighash_cache = SighashCache::new(&tx);
     let mut signature_added = 0;
     let genesis_hash = elements_miniscript::elements::BlockHash::all_zeros();

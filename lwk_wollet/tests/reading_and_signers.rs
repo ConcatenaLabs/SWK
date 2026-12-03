@@ -291,3 +291,98 @@ fn every_signer_signs_only_what_the_reading_covers() {
     }
     assert!(broken.is_empty(), "{broken:#?}");
 }
+
+/// A hash type that covers no output (`none`, `none|anyonecanpay`) lets whoever holds the
+/// signature send the coin anywhere. On a coin the reading shows as the wallet's, every exported
+/// signer refuses both: the software signer, filtered and not, the raw-secret signer, and the
+/// signers limited by `own_inputs` and `signing_scope`.
+#[test]
+fn every_signer_refuses_a_hash_type_that_covers_no_output() {
+    let (signer, unfunded) = wallet();
+    let at0 = "m/84'/1'/0'/0/0";
+    let k0 = key(&signer, at0);
+    let s0 = signer.derive_xprv(&path(at0)).unwrap().private_key;
+    let address = unfunded.address(Some(0)).unwrap().address().clone();
+    let spent = [TxOutSecrets::new(
+        asset(),
+        AssetBlindingFactor::zero(),
+        30_000,
+        ValueBlindingFactor::zero(),
+    )];
+    let secp = elements::secp256k1_zkp::Secp256k1::new();
+    let own_coin = TxOut::new_not_last_confidential(
+        &mut rand::thread_rng(),
+        &secp,
+        30_000,
+        address,
+        asset(),
+        &spent,
+    )
+    .unwrap()
+    .0;
+    let paying = elements::Transaction {
+        version: 2,
+        lock_time: elements::LockTime::ZERO,
+        input: vec![elements::TxIn {
+            previous_output: OutPoint::new(Txid::from_byte_array([46; 32]), 0),
+            ..Default::default()
+        }],
+        output: vec![own_coin.clone()],
+    };
+    let held = OutPoint::new(paying.txid(), 0);
+    let (_, w) = wallet_holding(Some(paying));
+    let fp = signer.fingerprint();
+
+    let mut signed = vec![];
+    for t in [0x02u32, 0x82] {
+        let mut p = pset_at(held, own_coin.clone(), (k0, fp, path(at0)), None, None);
+        p.inputs_mut()[0].sighash_type = Some(elements::pset::PsbtSighashType::from_u32(t));
+        assert_eq!(
+            read(&w, &p),
+            Reading::Mine,
+            "hash type {t:#x}: the wallet's coin"
+        );
+        let refuses = |r: Result<u32, lwk_signer::SignError>| !matches!(r, Ok(n) if n > 0);
+        let only_own = w.own_inputs(&p).unwrap_or_default();
+        let only_scope: Vec<usize> = w
+            .signing_scope(&p, &[])
+            .map(|s| s.signed.iter().map(|c| c.index).collect())
+            .unwrap_or_default();
+        let mut with_details = p.clone();
+        w.add_details(&mut with_details).unwrap();
+        for (name, refused) in [
+            ("Signer.sign", refuses(signer.sign(&mut p.clone()))),
+            (
+                "sign_filtered",
+                refuses(signer.sign_filtered(&mut p.clone(), None, None)),
+            ),
+            (
+                "sign_with_seckey",
+                refuses(sign_with_seckey(s0, &mut p.clone())),
+            ),
+            (
+                "own_inputs",
+                only_own.is_empty()
+                    || refuses(signer.sign_filtered(
+                        &mut with_details.clone(),
+                        Some(&only_own),
+                        None,
+                    )),
+            ),
+            (
+                "signing_scope",
+                only_scope.is_empty()
+                    || refuses(signer.sign_filtered(
+                        &mut with_details.clone(),
+                        Some(&only_scope),
+                        None,
+                    )),
+            ),
+        ] {
+            if !refused {
+                signed.push(format!("{name} signed hash type {t:#x}"));
+            }
+        }
+    }
+    assert!(signed.is_empty(), "{signed:#?}");
+}

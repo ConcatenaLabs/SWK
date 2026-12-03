@@ -14,7 +14,32 @@ then a `Signer` with that fingerprint expected to sign.
 
 An input that carries one of the wallet's keys (by its fingerprint, or by the key itself
 whatever fingerprint is written beside it) on a script that is not the wallet's is refused:
-a signer of the wallet would sign it, so it is never shown as someone else's.
+a signer of the wallet would sign it, so it is not shown as someone else's.
+
+The raw-secret signer (`sign_with_seckey`, `SecretKey.sign` in the bindings) signs only an input
+whose presented script commits to its key, and refuses the hash types the software signer refuses
+(`none` in any combination, and `single` with no output at its index).
+
+### What the reading cannot know
+
+The reading recognises a key of the wallet's from what the wallet knows: its descriptor, the
+fingerprint written beside the key, the path written beside it, and the scripts it has derived.
+Two cases fall outside that:
+
+* A key of the wallet's at an index the wallet has never derived, written beside a foreign
+  fingerprint and another path. The reading shows such an input as nobody's, and the raw-secret
+  signer holding that key signs it in a P2WSH with `CHECKSIG`, a P2WSH multisig, a bare P2SH
+  multisig, a P2SH-P2WSH multisig and the key's own P2WPKH. The software signer, and the signers
+  limited by `Wollet::own_inputs` and `Wollet::signing_scope`, sign none of them.
+* A wallet built from a descriptor whose keys carry no key origin. The reading then compares the
+  account key's own fingerprint, while the software signer signs by the master fingerprint: a key
+  of the same seed outside the descriptor is shown as nobody's and `Signer.sign` signs it. A wallet
+  built from the signer's own descriptor, which carries the origin, refuses the same PSET.
+
+So: build the wallet from the signer's own descriptor (`Signer::wpkh_slip77_descriptor` and the
+like), show the user the reading, and sign with a signer limited to what that reading names
+(`Signer.signOwn` for a transaction the wallet built, `Signer.signScoped` for one built by anyone
+else) rather than with `Signer.sign` or `SecretKey.sign`.
 
 The balance can be shown to the user or validated against the `Signer` expectations.
 
