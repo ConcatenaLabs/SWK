@@ -1,21 +1,28 @@
 //! SEQUENTIA staking pools, for the browser and mobile wallets: join a pool,
 //! move between pools, and leave one.
 //!
-//! Joining takes two transactions, mined together, because the network accepts
-//! a delegation record only from a transaction that spends a coin of its
-//! controller (the wallet's staking key, m/2/0), and the wallet's descriptor
-//! coins are not that key's:
+//! The network accepts a delegation record only from a transaction that spends
+//! a coin of its controller (the wallet's staking key, m/2/0, at its `P2WPKH`).
+//! A wallet built with its staking key (`new Wollet(network, descriptor,
+//! stakerPublicKey)`) lists those coins (`Wollet.stakingKeyCoins()`), so a join
+//! is:
 //!
-//! 1. `TxBuilder.addRecordAuthorization(stakerPublicKey, recordAtoms + feeAtoms)`,
-//!    an ordinary wallet payment to the staking key's `P2WPKH`, signed and
-//!    broadcast the usual way;
-//! 2. `buildDelegationCreateTx`, the record, funded by that coin and nothing
-//!    else; broadcast it straight after, unconfirmed parent and all.
+//! 1. a spendable, explicit Sequence token coin at the key that holds the
+//!    record and its fee: the record spends it (the record builder takes the
+//!    coin and nothing else, and pays any `change` the recipe asks for);
+//! 2. or, when no coin there is used, `TxBuilder.addRecordAuthorization(
+//!    stakerPublicKey, recordAtoms + feeAtoms)`, an ordinary wallet payment
+//!    to the staking key's `P2WPKH`, then the record, funded by that payment's
+//!    coin; both are signed before either is sent, and the record is sent
+//!    straight after the payment.
 //!
-//! Spending a record (`buildDelegationSpendTx`) moves to another pool or
-//! leaves. A bare script matches no descriptor, so the wallet's own signer will
-//! not touch either the record or the staking key's coin; this module signs
-//! both. Its signature is the one the chain wants at the next block, chosen
+//! `buildDelegationCreateTx` signs the record's coin with the staking key from
+//! the phrase. Spending a record (`buildDelegationSpendTx`) moves to another
+//! pool or leaves; a record is a bare script, which matches no descriptor and
+//! which the wallet never holds as a coin, so this module signs it. The
+//! staking key's `P2WPKH` coins are the wallet's like any other, and
+//! `Signer.sign` signs them in any transaction `TxBuilder.finish(wollet)`
+//! builds. Its signature is the one the chain wants at the next block, chosen
 //! from the chain tip (`locktime`, the chain's height; `tipHeight`, if given,
 //! must be the same): stake record spends commit to the amount from
 //! `pos_records_v2_height`, 163,000 on the testnet.

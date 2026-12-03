@@ -1,0 +1,584 @@
+//! The staking key's coins as part of a kit wallet, against a backend held in
+//! memory: what a scan, a saved store, an update and a PSET reading do with
+//! them. The chain behaviour is proven against a node in
+//! `sequentia_staking_key.rs`; these cases need no node.
+//!
+//! ```text
+//! cargo test -p lwk_wollet --features sequentia,esplora --test sequentia_staking_key_offline
+//! ```
+
+use std::collections::HashMap;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::str::FromStr;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use elements::bitcoin::bip32::{ChildNumber, DerivationPath};
+use elements::encode::serialize;
+use elements::hashes::Hash as _;
+use elements::pset::{Input, Output, PartiallySignedTransaction};
+use elements::{
+    Address, BlockExtData, BlockHash, BlockHeader, OutPoint, Script, Transaction, TxIn,
+    TxMerkleNode, TxOut, TxOutWitness, Txid,
+};
+use lwk_common::{MemoryStore, Network, Signer as _};
+use lwk_signer::SwSigner;
+use lwk_wollet::asyncr::EsploraClientBuilder;
+use lwk_wollet::clients::blocking::BlockchainBackend;
+use lwk_wollet::clients::{History, LastUnused};
+use lwk_wollet::{
+    staking_key::staking_public_key, Chain, DownloadTxResult, Error, Update, Wollet, WolletBuilder,
+    WolletDescriptor,
+};
+
+const MNEMONIC: &str =
+    "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+
+fn header(height: u32) -> BlockHeader {
+    BlockHeader {
+        version: 1,
+        prev_blockhash: BlockHash::all_zeros(),
+        merkle_root: TxMerkleNode::all_zeros(),
+        time: height,
+        height,
+        ext: BlockExtData::default(),
+        bitcoin_anchor: Some((0, BlockHash::all_zeros())),
+    }
+}
+
+/// A chain held in memory: each script's history, the transactions, the tip.
+struct Mock {
+    history: HashMap<Script, Vec<History>>,
+    txs: HashMap<Txid, Transaction>,
+    tip: BlockHeader,
+}
+
+impl Mock {
+    fn at(height: u32) -> Mock {
+        Mock {
+            history: HashMap::new(),
+            txs: HashMap::new(),
+            tip: header(height),
+        }
+    }
+
+    /// Confirm `tx` at `height`, in the history of every script it pays or
+    /// spends from.
+    fn confirm(&mut self, tx: &Transaction, height: u32) {
+        let txid = tx.txid();
+        let mut scripts: Vec<Script> = tx.output.iter().map(|o| o.script_pubkey.clone()).collect();
+        for i in &tx.input {
+            if let Some(prev) = self.txs.get(&i.previous_output.txid) {
+                scripts.push(
+                    prev.output[i.previous_output.vout as usize]
+                        .script_pubkey
+                        .clone(),
+                );
+            }
+        }
+        scripts.sort();
+        scripts.dedup();
+        for s in scripts {
+            self.history.entry(s).or_default().push(History {
+                txid,
+                height: height as i32,
+                block_hash: None,
+                block_timestamp: None,
+                v: 0,
+            });
+        }
+        self.txs.insert(txid, tx.clone());
+        if height > self.tip.height {
+            self.tip = header(height);
+        }
+    }
+}
+
+impl BlockchainBackend for Mock {
+    fn tip(&mut self) -> Result<BlockHeader, Error> {
+        Ok(self.tip.clone())
+    }
+    fn broadcast(&self, _tx: &Transaction) -> Result<Txid, Error> {
+        unreachable!()
+    }
+    fn get_transactions(&self, txids: &[Txid]) -> Result<Vec<Transaction>, Error> {
+        Ok(txids
+            .iter()
+            .filter_map(|id| self.txs.get(id).cloned())
+            .collect())
+    }
+    fn get_headers(
+        &self,
+        heights: &[u32],
+        _known: &HashMap<u32, BlockHash>,
+    ) -> Result<Vec<BlockHeader>, Error> {
+        Ok(heights.iter().map(|h| header(*h)).collect())
+    }
+    fn get_scripts_history(&self, scripts: &[&Script]) -> Result<Vec<Vec<History>>, Error> {
+        Ok(scripts
+            .iter()
+            .map(|s| self.history.get(*s).cloned().unwrap_or_default())
+            .collect())
+    }
+}
+
+fn parts() -> (SwSigner, WolletDescriptor, String) {
+    let signer = SwSigner::new(MNEMONIC, false).unwrap();
+    let desc = WolletDescriptor::from_str(&signer.wpkh_slip77_descriptor().unwrap()).unwrap();
+    let key = staking_public_key(&signer).unwrap();
+    (signer, desc, key)
+}
+
+fn keyed(desc: &WolletDescriptor, key: &str) -> Wollet {
+    WolletBuilder::new(Network::default_regtest(), desc.clone())
+        .with_staking_key(key)
+        .build()
+        .unwrap()
+}
+
+fn asset() -> elements::AssetId {
+    *Network::default_regtest().policy_asset()
+}
+
+fn explicit(value: u64, script: Script) -> TxOut {
+    TxOut {
+        asset: elements::confidential::Asset::Explicit(asset()),
+        value: elements::confidential::Value::Explicit(value),
+        nonce: elements::confidential::Nonce::Null,
+        script_pubkey: script,
+        witness: TxOutWitness::default(),
+    }
+}
+
+fn tx(inputs: Vec<OutPoint>, outputs: Vec<TxOut>) -> Transaction {
+    Transaction {
+        version: 2,
+        lock_time: elements::LockTime::ZERO,
+        input: inputs
+            .into_iter()
+            .map(|o| TxIn {
+                previous_output: o,
+                ..Default::default()
+            })
+            .collect(),
+        output: outputs,
+    }
+}
+
+fn foreign(marker: u8) -> OutPoint {
+    OutPoint::new(Txid::from_byte_array([marker; 32]), 0)
+}
+
+fn key_script(key: &str) -> Script {
+    let pk = elements::bitcoin::PublicKey::from_str(key).unwrap();
+    lwk_wollet::sequentia_stake_records::key_coin_script(&pk.to_bytes())
+}
+
+fn balance(w: &Wollet) -> u64 {
+    *w.balance().unwrap().get(&asset()).unwrap_or(&0)
+}
+
+fn holds(w: &Wollet, txid: Txid) -> bool {
+    w.transactions().unwrap().iter().any(|t| t.txid == txid)
+}
+
+/// A store saved by a wallet built without the key (as an app saved it before
+/// it tracked the key) replays, update by update, into a wallet built with it.
+/// The updates: a payment in, the wallet paying its own staking address, a
+/// payment in. Then one more scan fetches nothing again.
+#[test]
+fn a_store_saved_without_the_key_replays_with_it() {
+    let (_, desc, key) = parts();
+    let store = Arc::new(MemoryStore::default());
+    // Updates only, unmerged, as Ambra's store keeps them.
+    let mut plain = WolletBuilder::new(Network::default_regtest(), desc.clone())
+        .with_updates_store(store.clone())
+        .build()
+        .unwrap();
+    let mut chain = Mock::at(1);
+    let a0 = plain.address(Some(0)).unwrap().address().script_pubkey();
+    let c0 = plain.change(Some(0)).unwrap().address().script_pubkey();
+    let a1 = plain.address(Some(1)).unwrap().address().script_pubkey();
+
+    let pay_in = tx(vec![foreign(1)], vec![explicit(100_000, a0)]);
+    chain.confirm(&pay_in, 2);
+    plain
+        .apply_update(chain.full_scan(&plain).unwrap().unwrap())
+        .unwrap();
+
+    let to_key = tx(
+        vec![OutPoint::new(pay_in.txid(), 0)],
+        vec![explicit(30_000, key_script(&key)), explicit(69_000, c0)],
+    );
+    chain.confirm(&to_key, 3);
+    plain
+        .apply_update(chain.full_scan(&plain).unwrap().unwrap())
+        .unwrap();
+
+    let pay_in_2 = tx(vec![foreign(2)], vec![explicit(50_000, a1)]);
+    chain.confirm(&pay_in_2, 4);
+    plain
+        .apply_update(chain.full_scan(&plain).unwrap().unwrap())
+        .unwrap();
+    assert_eq!(
+        balance(&plain),
+        119_000,
+        "without the key, the key's coin is not counted"
+    );
+    assert_eq!(plain.updates().unwrap().len(), 3, "three updates saved");
+
+    // The same store, opened with the key: every saved update applies.
+    let mut upgraded = WolletBuilder::new(Network::default_regtest(), desc)
+        .with_updates_store(store)
+        .with_staking_key(&key)
+        .build()
+        .expect("the saved updates replay into the keyed wallet");
+    assert_eq!(
+        balance(&upgraded),
+        149_000,
+        "the key's coin is counted on replay"
+    );
+    assert_eq!(upgraded.staking_key_coins().unwrap().len(), 1);
+    // A scan now fetches no transaction again.
+    let next = chain.full_scan(&upgraded).unwrap();
+    if let Some(update) = next {
+        assert!(update.new_txs.txs.is_empty(), "nothing fetched again");
+        assert!(update.txid_height_delete.is_empty());
+        upgraded.apply_update(update).unwrap();
+    }
+    assert_eq!(balance(&upgraded), 149_000);
+}
+
+/// A transaction that left the chain and the mempool leaves the wallet at the
+/// next scan, and the coin it spent is spendable again, with no new block.
+#[test]
+fn a_dropped_transaction_leaves_with_the_tip_unchanged() {
+    let (_, desc, key) = parts();
+    let mut wollet = keyed(&desc, &key);
+    let mut chain = Mock::at(1);
+    let funding = tx(vec![foreign(3)], vec![explicit(10_000, key_script(&key))]);
+    chain.confirm(&funding, 2);
+    wollet
+        .apply_update(chain.full_scan(&wollet).unwrap().unwrap())
+        .unwrap();
+    let coin = OutPoint::new(funding.txid(), 0);
+    // A spend of the key's coin, seen unconfirmed and then dropped.
+    let spending = tx(vec![coin], vec![explicit(9_900, Script::from(vec![0x51]))]);
+    wollet.apply_transaction(spending.clone()).unwrap();
+    assert!(!wollet
+        .spendable_utxos()
+        .unwrap()
+        .iter()
+        .any(|u| u.outpoint == coin));
+
+    let tip_before = chain.tip.height;
+    let update = chain
+        .full_scan(&wollet)
+        .unwrap()
+        .expect("a scan that finds a transaction gone is a change");
+    assert_eq!(chain.tip.height, tip_before);
+    assert_eq!(update.txid_height_delete, vec![spending.txid()]);
+    wollet.apply_update(update).unwrap();
+    assert!(!holds(&wollet, spending.txid()));
+    assert!(wollet
+        .spendable_utxos()
+        .unwrap()
+        .iter()
+        .any(|u| u.outpoint == coin));
+}
+
+/// An update may not set the slot the wallet keeps for its staking key, under
+/// a hardened index or the key's own script.
+#[test]
+fn an_update_cannot_set_the_staking_slot() {
+    let (_, desc, key) = parts();
+    let mut wollet = keyed(&desc, &key);
+    let blinding = wollet.address(Some(0)).unwrap().address().blinding_pubkey;
+    let with = |chain: Chain, child: ChildNumber, script: Script| Update {
+        version: 4,
+        wollet_status: 0,
+        new_txs: DownloadTxResult::default(),
+        txid_height_new: vec![],
+        txid_height_delete: vec![],
+        timestamps: vec![],
+        scripts_with_blinding_pubkey: vec![(chain, child, script, blinding)],
+        tip: header(0),
+        unspent: vec![],
+        last_unused: LastUnused::default(),
+    };
+    let status = wollet.status();
+    let hardened = with(
+        Chain::External,
+        ChildNumber::Hardened { index: 0 },
+        Script::from(vec![0x51]),
+    );
+    let err = wollet.apply_update(hardened).unwrap_err().to_string();
+    assert!(err.contains("staking key"), "{err}");
+    let keys = with(
+        Chain::External,
+        ChildNumber::Normal { index: 7 },
+        key_script(&key),
+    );
+    let err = wollet.apply_update(keys).unwrap_err().to_string();
+    assert!(err.contains("staking key"), "{err}");
+    assert_eq!(wollet.status(), status, "nothing applied");
+    assert_eq!(wollet.staking_key_script().unwrap(), key_script(&key));
+}
+
+/// A descriptor that derives the staking key itself is refused a staking key:
+/// its coins would be held twice.
+#[test]
+fn a_descriptor_deriving_the_key_is_refused_it() {
+    let (signer, desc, key) = parts();
+    let text = desc.to_string();
+    let text = text.split('#').next().unwrap();
+    let prefix = text.split("elwpkh(").next().unwrap();
+    let origin = text.split('[').nth(1).unwrap().split('/').next().unwrap();
+    let single =
+        WolletDescriptor::from_str(&format!("{prefix}elwpkh([{origin}/2/0]{key}))")).unwrap();
+    let err = WolletBuilder::new(Network::default_regtest(), single)
+        .with_staking_key(&key)
+        .build()
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("derives the staking key"), "{err}");
+    // The master key's chain 2 holds m/2/0 at index 0.
+    let master = signer.xpub();
+    let chain2 =
+        WolletDescriptor::from_str(&format!("{prefix}elwpkh([{origin}]{master}/2/*))")).unwrap();
+    let err = WolletBuilder::new(Network::default_regtest(), chain2)
+        .with_staking_key(&key)
+        .build()
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("derives the staking key"), "{err}");
+}
+
+/// A PSET built outside the wallet that spends a coin at the staking key: the
+/// wallet's reading shows the debit, with or without the key origins the PSET
+/// carries, and the signer signs it only once the wallet has given it the
+/// key's origin. A wallet built without the key neither shows nor signs it.
+#[test]
+fn a_site_pset_spending_a_key_coin_shows_the_debit() {
+    let (signer, desc, key) = parts();
+    let mut wollet = keyed(&desc, &key);
+    let funding = tx(vec![foreign(4)], vec![explicit(1_000, key_script(&key))]);
+    wollet.apply_transaction(funding.clone()).unwrap();
+    let plain = WolletBuilder::new(Network::default_regtest(), desc)
+        .build()
+        .unwrap();
+
+    let mut pset = PartiallySignedTransaction::new_v2();
+    let mut input = Input::from_prevout(OutPoint::new(funding.txid(), 0));
+    input.witness_utxo = Some(funding.output[0].clone());
+    pset.add_input(input);
+    pset.add_output(Output::new_explicit(
+        Script::from(vec![0x51]),
+        900,
+        asset(),
+        None,
+    ));
+    pset.add_output(Output::new_explicit(Script::new(), 100, asset(), None));
+
+    let as_given = wollet.get_details(&pset).unwrap();
+    assert_eq!(as_given.balance.balances.get(&asset()), Some(&-1_000));
+    assert_eq!(as_given.balance.fees.get(&asset()), Some(&100));
+    assert_eq!(as_given.balance.recipients.len(), 1);
+
+    let mut unsigned = pset.clone();
+    plain.add_details(&mut unsigned).unwrap();
+    assert_eq!(
+        signer.sign(&mut unsigned).unwrap(),
+        0,
+        "a key-less wallet signs nothing"
+    );
+
+    wollet.add_details(&mut pset).unwrap();
+    let detailed = wollet.get_details(&pset).unwrap();
+    assert_eq!(detailed.balance.balances.get(&asset()), Some(&-1_000));
+    assert_eq!(signer.sign(&mut pset).unwrap(), 1);
+}
+
+/// The key given is checked against the signer's own m/2/0.
+#[test]
+fn the_staking_key_is_checked_against_the_signer() {
+    let (signer, desc, key) = parts();
+    let wollet = keyed(&desc, &key);
+    wollet.check_staking_key(&signer).unwrap();
+    let other = SwSigner::new(
+        "legal winner thank year wave sausage worth useful legal winner thank yellow",
+        false,
+    )
+    .unwrap();
+    let err = wollet.check_staking_key(&other).unwrap_err().to_string();
+    assert!(err.contains("not this signer's"), "{err}");
+    let wrong = staking_public_key(&other).unwrap();
+    let mismatched = keyed(&desc, &wrong);
+    assert!(mismatched.check_staking_key(&signer).is_err());
+    let none = WolletBuilder::new(Network::default_regtest(), desc)
+        .build()
+        .unwrap();
+    assert!(none.check_staking_key(&signer).is_err());
+    let _ = DerivationPath::from_str("m/2/0").unwrap();
+}
+
+fn reply(stream: &mut TcpStream, body: Vec<u8>) {
+    let head = format!(
+        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(head.as_bytes()).unwrap();
+    stream.write_all(&body).unwrap();
+}
+
+/// A waterfalls server that answers the key's history in two pages, the
+/// payment on the second. Returns its address, a stop flag, the paths asked
+/// for and the thread.
+#[allow(clippy::type_complexity)]
+fn waterfalls_server(
+    address: String,
+    tip: BlockHeader,
+    payment: Transaction,
+) -> (
+    String,
+    Arc<AtomicBool>,
+    Arc<Mutex<Vec<String>>>,
+    std::thread::JoinHandle<()>,
+) {
+    let tip_hash = tip.block_hash();
+    let tip_hex = elements::hex::ToHex::to_hex(serialize(&tip).as_slice());
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let stop = Arc::new(AtomicBool::new(false));
+    let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+    let (stop2, seen2) = (stop.clone(), seen.clone());
+    let txid = payment.txid().to_string();
+    let server = std::thread::spawn(move || {
+        while !stop2.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut s, _)) => {
+                    s.set_nonblocking(false).unwrap();
+                    let mut buf = [0u8; 16384];
+                    let n = s.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let path = req.split_whitespace().nth(1).unwrap_or("").to_string();
+                    seen2.lock().unwrap().push(path.clone());
+                    let page = |n: u16, txs: serde_json::Value, more: bool| {
+                        serde_json::to_vec(&serde_json::json!({
+                            "txs_seen": {"addresses": [txs]},
+                            "page": n, "tip": null,
+                            "has_more": if more { serde_json::json!([address.clone()]) } else { serde_json::Value::Null },
+                        }))
+                        .unwrap()
+                    };
+                    if path.starts_with("/v2/waterfalls?descriptor=") {
+                        reply(
+                            &mut s,
+                            br#"{"txs_seen":{},"page":0,"tip":null,"has_more":null}"#.to_vec(),
+                        );
+                    } else if path == format!("/v2/waterfalls?addresses={address}&page=0")
+                        || path == format!("/v2/waterfalls?addresses={address}")
+                    {
+                        reply(&mut s, page(0, serde_json::json!([]), true));
+                    } else if path == format!("/v2/waterfalls?addresses={address}&page=1") {
+                        let tx = serde_json::json!([{
+                            "txid": txid, "height": 1, "block_hash": tip_hash.to_string(),
+                            "block_timestamp": 1, "v": 0
+                        }]);
+                        reply(&mut s, page(1, tx, false));
+                    } else if path == "/blocks/tip/hash" || path == "/block-height/1" {
+                        reply(&mut s, tip_hash.to_string().into_bytes());
+                    } else if path == format!("/block/{tip_hash}/header") {
+                        reply(&mut s, tip_hex.clone().into_bytes());
+                    } else if path == format!("/tx/{txid}/raw") {
+                        reply(&mut s, serialize(&payment));
+                    } else {
+                        let head = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                        s.write_all(head.as_bytes()).unwrap();
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(e) => panic!("accept: {e}"),
+            }
+        }
+    });
+    (format!("http://127.0.0.1:{port}"), stop, seen, server)
+}
+
+fn waterfalls_case() -> (Wollet, String, Transaction) {
+    let (_, desc, key) = parts();
+    let wollet = keyed(&desc, &key);
+    let script = wollet.staking_key_script().unwrap();
+    let address = Address::from_script(&script, None, Network::default_regtest().address_params())
+        .unwrap()
+        .to_string();
+    let payment = tx(vec![foreign(5)], vec![explicit(50_000, script)]);
+    (wollet, address, payment)
+}
+
+fn stop_server(port_url: &str, stop: Arc<AtomicBool>, server: std::thread::JoinHandle<()>) {
+    stop.store(true, Ordering::Relaxed);
+    let _ = TcpStream::connect(port_url.trim_start_matches("http://"));
+    server.join().unwrap();
+}
+
+/// The async client (the browser wallets'): a waterfalls server answers the
+/// key's history in two pages, the payment on the second; a scan reads both.
+#[tokio::test]
+async fn a_waterfalls_scan_reads_the_keys_second_page() {
+    let (mut wollet, address, payment) = waterfalls_case();
+    let (url, stop, seen, server) = waterfalls_server(address.clone(), header(1), payment);
+    let mut client = EsploraClientBuilder::new(&url, Network::default_regtest())
+        .waterfalls(true)
+        .build()
+        .unwrap();
+    client.avoid_encryption();
+    let update = client.full_scan(&wollet).await.unwrap().expect("a change");
+    wollet.apply_update(update).unwrap();
+    let calls = seen.lock().unwrap().clone();
+    stop_server(&url, stop, server);
+    assert!(
+        calls
+            .iter()
+            .any(|p| p == &format!("/v2/waterfalls?addresses={address}&page=1")),
+        "{calls:?}"
+    );
+    assert_eq!(
+        balance(&wollet),
+        50_000,
+        "the payment on the second page is counted"
+    );
+    assert_eq!(wollet.staking_key_coins().unwrap().len(), 1);
+}
+
+/// The blocking client (Ambra's), on the same server.
+#[test]
+fn a_blocking_waterfalls_scan_reads_the_keys_second_page() {
+    let (mut wollet, address, payment) = waterfalls_case();
+    let (url, stop, seen, server) = waterfalls_server(address.clone(), header(1), payment);
+    let mut client = EsploraClientBuilder::new(&url, Network::default_regtest())
+        .waterfalls(true)
+        .build_blocking()
+        .unwrap();
+    client.avoid_encryption();
+    let update = client.full_scan(&wollet).unwrap().expect("a change");
+    wollet.apply_update(update).unwrap();
+    let calls = seen.lock().unwrap().clone();
+    stop_server(&url, stop, server);
+    assert!(
+        calls
+            .iter()
+            .any(|p| p == &format!("/v2/waterfalls?addresses={address}&page=1")),
+        "{calls:?}"
+    );
+    assert_eq!(
+        balance(&wollet),
+        50_000,
+        "the payment on the second page is counted"
+    );
+}

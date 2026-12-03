@@ -9,6 +9,10 @@
 //!
 //! `pool_payouts_and_joins`, a split pool with the kit wallet as a member:
 //!
+//! - a store of updates saved by a wallet built without the key (a payment
+//!   in, the wallet paying its own staking address, a payment in) replays,
+//!   update by update, into a wallet built with it, and a scan then fetches
+//!   nothing again;
 //! - two joins' payments to the staking key, neither followed by its record:
 //!   both coins are counted and a send may spend either, also when the scan
 //!   that holds them was made by a wallet built without the key;
@@ -18,7 +22,9 @@
 //!   are gone from the history and the coin is spendable again, through the
 //!   native client and through the bindings;
 //! - the join finished from the other coin, and the first coin spent by an
-//!   ordinary send; the stake and the record are never selected;
+//!   ordinary send; the stake and the record are never selected, and forced
+//!   into ordinary spends (signed as wallet coins, or the stake paid to an
+//!   address) they are refused by the mempool and by a block;
 //! - a split pool's claim pays the member at its staking key, in the Sequence
 //!   token and in a second asset whose fees went into the pool's pots: the
 //!   balance shows both after one scan, and ordinary sends spend them, the
@@ -32,6 +38,10 @@
 //!   spent;
 //! - a payment to the key whose block is taken back leaves the balance after
 //!   the next scan;
+//! - a key history longer than one page of the esplora's is counted whole,
+//!   and the next scan deletes none of it;
+//! - a send of a key coin that leaves the mempool with no block coming is
+//!   gone at the next scan and its coin is spendable again;
 //! - a block reward at the key is listed but neither counted nor selected
 //!   until the next block may spend it: one block earlier, a block carrying a
 //!   spend of it is refused `bad-txns-premature-spend-of-coinbase`; at maturity
@@ -53,6 +63,7 @@ use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::str::FromStr;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use elements::bitcoin::bip32::DerivationPath;
@@ -64,15 +75,17 @@ use elements::{
     Address, AssetId, BlockHash, LockTime, OutPoint, Script, Sequence, Transaction, TxIn,
     TxInWitness, TxMerkleNode, TxOut, Txid,
 };
-use lwk_common::{DescriptorBlindingKey, ElementsParamsBuilder, Network, Signer as _, Singlesig};
+use lwk_common::{
+    DescriptorBlindingKey, ElementsParamsBuilder, MemoryStore, Network, Signer as _, Singlesig,
+};
 use lwk_signer::SwSigner;
 use lwk_wollet::blocking::BlockchainBackend;
 use lwk_wollet::clients::blocking::EsploraClient;
 use lwk_wollet::sequentia_stake_records::{find_key_coins, key_coin_script};
 use lwk_wollet::{
     build_delegation_create_tx, record_statement_expiry, sequentia_stake_script,
-    sign_key_coin_input, DelegationCreatePlan, TxBuilder, Wollet, WolletBuilder, WolletDescriptor,
-    STAKING_KEY_WILDCARD_INDEX,
+    sign_key_coin_input, sign_stake_record_input, DelegationCreatePlan, StakeRecordSigning,
+    TxBuilder, Wollet, WolletBuilder, WolletDescriptor, STAKING_KEY_WILDCARD_INDEX,
 };
 use serde_json::{json, Value as Json};
 
@@ -755,6 +768,27 @@ fn pool_payouts_and_joins() {
     assert_eq!(kit.balance_of(seq), 400 * COIN, "the wallet's own coins");
     assert!(kit.wollet.staking_key_coins().unwrap().is_empty());
 
+    // A wallet of the same phrase built without the key, saving every update
+    // as Ambra's store does (updates only, unmerged): an app before it tracked
+    // the key. Its first update: payments in.
+    let desc = WolletDescriptor::from_str(
+        &lwk_common::singlesig_desc(&kit.signer, Singlesig::Wpkh, DescriptorBlindingKey::Slip77)
+            .unwrap(),
+    )
+    .unwrap();
+    let store = Arc::new(MemoryStore::default());
+    let mut stored = WolletBuilder::new(kit.network, desc.clone())
+        .with_updates_store(store.clone())
+        .build()
+        .unwrap();
+    let scan_stored = |w: &mut Wollet, client: EsploraClient| {
+        let mut client = client;
+        if let Some(u) = client.full_scan(w).unwrap() {
+            w.apply_update(u).unwrap();
+        }
+    };
+    scan_stored(&mut stored, kit.client(&node));
+
     // The member's stake, bonded to its staking key. Its odd atoms keep the
     // pool's shares from dividing exactly: the node wallet's claim builder
     // cannot take its fee from a closing round whose shares leave no crumb
@@ -775,6 +809,39 @@ fn pool_payouts_and_joins() {
     let pay_a_id = kit.broadcast(&node, &pay_a);
     node.produce(&pool);
     kit.scan(&node);
+    // Its second: the wallet paid its own staking address.
+    scan_stored(&mut stored, kit.client(&node));
+    // Its third: a payment in.
+    node.wallet(
+        "sendtoaddress",
+        json!({"address": kit.address(10).to_string(), "amount": 1, "fee_asset_label": "bitcoin"}),
+    );
+    node.produce(&pool);
+    kit.scan(&node);
+    scan_stored(&mut stored, kit.client(&node));
+    assert_eq!(stored.updates().unwrap().len(), 3, "three updates saved");
+    // The same store opened with the key: every saved update replays, the
+    // key's coin is counted, and a scan fetches nothing again.
+    let mut reopened = WolletBuilder::new(kit.network, desc.clone())
+        .with_updates_store(store)
+        .with_staking_key(&kit.staker.to_hex())
+        .build()
+        .expect("the saved updates replay into the wallet built with the key");
+    assert_eq!(
+        *reopened.balance().unwrap().get(&seq).unwrap(),
+        kit.balance_of(seq),
+        "the replayed store counts what the wallet holds"
+    );
+    assert_eq!(reopened.staking_key_coins().unwrap().len(), 1);
+    if let Some(u) = kit.client(&node).full_scan(&reopened).unwrap() {
+        assert!(u.new_txs.txs.is_empty(), "nothing fetched again");
+        assert!(u.txid_height_delete.is_empty());
+        reopened.apply_update(u).unwrap();
+    }
+    println!(
+        "a store of three updates saved without the key replays with it: balance {}",
+        kit.balance_of(seq)
+    );
     // Paid from the wallet's own coins: a payment to the key may otherwise
     // take coin A, which is the wallet's like any other.
     let (a_vout, a_value) = find_key_coins(&pay_a, &kit.staker, seq)[0];
@@ -804,11 +871,6 @@ fn pool_payouts_and_joins() {
     // key, or a cached scan it made then) holds both payments but neither
     // coin. Its update, applied to a wallet built with the key, counts them
     // without another scan.
-    let desc = WolletDescriptor::from_str(
-        &lwk_common::singlesig_desc(&kit.signer, Singlesig::Wpkh, DescriptorBlindingKey::Slip77)
-            .unwrap(),
-    )
-    .unwrap();
     let mut plain = WolletBuilder::new(kit.network, desc.clone())
         .build()
         .unwrap();
@@ -1057,6 +1119,66 @@ fn pool_payouts_and_joins() {
         !spent(&drain_now).contains(&stake_coin) && !spent(&drain_now).contains(&record_coin),
         "a send takes neither the stake nor the record"
     );
+
+    // Forced: the stake's bond and the record's coin in ordinary spends, each
+    // signed as the wallet signs a P2WPKH coin, and the stake also signed as
+    // a stake but paid to an ordinary address. Each is refused by the mempool
+    // and by a block.
+    let stake_value = 50 * COIN + 7;
+    let ordinary = |coin: OutPoint, value: u64, sequence: u32| Transaction {
+        version: 2,
+        lock_time: LockTime::ZERO,
+        input: vec![TxIn {
+            previous_output: coin,
+            is_pegin: false,
+            script_sig: Script::new(),
+            sequence: Sequence::from_consensus(sequence),
+            asset_issuance: Default::default(),
+            witness: TxInWitness::default(),
+        }],
+        output: vec![
+            explicit(seq, value - 1_000, node_to.script_pubkey()),
+            TxOut::new_fee(1_000, seq),
+        ],
+    };
+    let mut stake_as_coin = ordinary(stake_coin, stake_value, 0xffff_fffd);
+    sign_key_coin_input(&mut stake_as_coin, 0, stake_value, &kit.staker_secret).unwrap();
+    let mut record_as_coin = ordinary(record_coin, RECORD, 0xffff_fffd);
+    sign_key_coin_input(&mut record_as_coin, 0, RECORD, &kit.staker_secret).unwrap();
+    let mut stake_paid_out = ordinary(stake_coin, stake_value, UNBONDING);
+    sign_stake_record_input(
+        &mut stake_paid_out,
+        0,
+        &sequentia_stake_script(&kit.staker, UNBONDING),
+        elements::confidential::Value::Explicit(stake_value),
+        &kit.staker_secret,
+        StakeRecordSigning::for_next_block(node.tip(), 1),
+    )
+    .unwrap();
+    for (what, forced) in [
+        ("the stake's bond signed as a wallet coin", &stake_as_coin),
+        ("the record signed as a wallet coin", &record_as_coin),
+        (
+            "the stake signed as a stake, paid to an address",
+            &stake_paid_out,
+        ),
+    ] {
+        let by_mempool = node.refusal(forced);
+        let by_block = node
+            .block_verdict(&pool, &[forced.clone()])
+            .expect_err("a block carrying it is invalid");
+        println!("forced: {what}: mempool \"{by_mempool}\"; block {by_block}");
+        let (mempool_reason, block_reason) = if std::ptr::eq(forced, &record_as_coin) {
+            (
+                "bad-witness-nonstandard",
+                "mandatory-script-verify-flag-failed (Witness provided for non-witness script)",
+            )
+        } else {
+            ("bad-unbond-required", "bad-unbond-required")
+        };
+        assert!(by_mempool.contains(mempool_reason), "{what}: {by_mempool}");
+        assert!(by_block.contains(block_reason), "{what}: {by_block}");
+    }
     assert_eq!(
         node.rpc("getdelegationinfo", json!([]))[kit.staker.to_hex()],
         json!(pool_pub.to_hex()),
@@ -1408,6 +1530,129 @@ fn block_rewards_and_payments() {
     assert!(node.produce(&producer).contains(&send_id));
     kit.scan(&node);
     println!("both coins sent in {send_id}");
+
+    // --- A key history longer than one page ----------------------------------
+    // 35 payments to the key, besides its block rewards: the esplora answers
+    // 25 confirmed transactions a page. Every one is counted, through the
+    // native client and the bindings, and the next scan deletes none.
+    let mut paid = vec![];
+    for i in 0..35 {
+        let txid = node.wallet(
+            "sendtoaddress",
+            json!({"address": kit.key_address().to_string(), "amount": 0.1, "fee_asset_label": "bitcoin"}),
+        );
+        paid.push(Txid::from_str(txid.as_str().unwrap()).unwrap());
+        if i % 10 == 9 {
+            node.produce(&producer);
+        }
+    }
+    node.produce(&producer);
+    kit.scan(&node);
+    let held = |kit: &Kit| -> HashSet<Txid> {
+        kit.wollet
+            .staking_key_coins()
+            .unwrap()
+            .iter()
+            .map(|c| c.outpoint.txid)
+            .collect()
+    };
+    assert!(
+        paid.iter().all(|t| held(&kit).contains(t)),
+        "all 35 payments counted"
+    );
+    let listed = held(&kit).len();
+    assert!(listed > 25, "more than one page at the key: {listed}");
+    kit.scan(&node);
+    assert_eq!(held(&kit).len(), listed, "the next scan deletes none");
+    let history_fx = json!({
+        "phase": "history",
+        "policy_asset": seq.to_string(),
+        "genesis_hash": kit.network.genesis_hash().to_string(),
+        "mnemonic": MNEMONIC,
+        "staker": kit.staker.to_hex(),
+        "esplora_url": node.esplora_url,
+        "paid": paid.iter().map(|t| t.to_string()).collect::<Vec<_>>(),
+        "coins": listed,
+    });
+    wasm_half(&history_fx);
+    println!("{listed} coins at the key, over more than one page, all counted");
+
+    // --- A drop with the tip unchanged ---------------------------------------
+    // A send of one of those coins, whole, with no change (so nothing else
+    // about the wallet moves), seen unconfirmed; the node then restarts
+    // without its mempool, and no block comes. The next scan drops the send
+    // and gives the coin back, through the native client and the bindings.
+    let coin = OutPoint::new(paid[0], {
+        let t = node_tx(&node, &paid[0]);
+        find_coin(&t, &kit.key_script(), seq).vout
+    });
+    let with_coin = kit.balance_of(seq);
+    let gone = kit.signed(
+        TxBuilder::new(kit.network)
+            .set_wallet_utxos(vec![coin])
+            .drain_lbtc_wallet()
+            .drain_lbtc_to(node_addr.clone()),
+    );
+    assert_eq!(spent(&gone), HashSet::from([coin]));
+    assert!(
+        gone.output
+            .iter()
+            .all(|o| o.is_fee() || o.script_pubkey == node_addr.script_pubkey()),
+        "no change"
+    );
+    let gone_id = kit.broadcast(&node, &gone);
+    kit.scan(&node);
+    assert!(!kit
+        .wollet
+        .spendable_utxos()
+        .unwrap()
+        .iter()
+        .any(|u| u.outpoint == coin));
+    let update_path = Path::new(env!("CARGO_TARGET_TMPDIR")).join("staking_key_same_tip.update");
+    let before_drop = json!({
+        "phase": "dropped-before",
+        "policy_asset": seq.to_string(),
+        "genesis_hash": kit.network.genesis_hash().to_string(),
+        "mnemonic": MNEMONIC,
+        "staker": kit.staker.to_hex(),
+        "esplora_url": node.esplora_url,
+        "update_path": update_path.display().to_string(),
+        "record": gone_id.to_string(),
+        "child": gone_id.to_string(),
+        "coin": {"txid": coin.txid.to_string(), "vout": coin.vout},
+        "balance": kit.balance_of(seq).to_string(),
+    });
+    wasm_half(&before_drop);
+    let tip = node.tip();
+    // The send pays the node's own wallet, which would send it again on
+    // start; it is told not to.
+    node.restart(&["-walletbroadcast=0"]);
+    assert_eq!(node.tip(), tip, "no block came");
+    assert!(node
+        .try_rpc("getrawtransaction", json!([gone_id.to_string(), true]))
+        .is_err());
+    let mut after_drop = before_drop.clone();
+    after_drop["phase"] = json!("dropped-after");
+    after_drop["esplora_url"] = json!(node.esplora_url);
+    after_drop["balance"] = json!(with_coin.to_string());
+    wasm_half(&after_drop);
+    kit.scan(&node);
+    assert!(
+        !kit.wollet
+            .transactions()
+            .unwrap()
+            .iter()
+            .any(|t| t.txid == gone_id),
+        "the dropped send leaves the history with the tip unchanged"
+    );
+    assert!(kit
+        .wollet
+        .spendable_utxos()
+        .unwrap()
+        .iter()
+        .any(|u| u.outpoint == coin));
+    assert_eq!(kit.balance_of(seq), with_coin);
+    println!("a send dropped with the tip unchanged at {tip} left the wallet; its coin is back");
 
     // --- The reward, one block before it may be spent -----------------------
     while kit

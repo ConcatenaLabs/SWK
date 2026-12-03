@@ -584,7 +584,7 @@ impl Wollet {
         let Update {
             version,
             wollet_status: _,
-            mut new_txs,
+            new_txs,
             txid_height_new,
             txid_height_delete,
             timestamps,
@@ -594,6 +594,16 @@ impl Wollet {
             last_unused,
         } = update;
 
+        // Only the wallet sets the staking key's slot (`crate::staking_key`): an
+        // update that names a hardened index, or the staking key's script, is
+        // refused before anything is applied.
+        for (_, child, script, _) in scripts_with_blinding_pubkey.iter() {
+            if child.is_hardened() || staking_script.as_ref() == Some(script) {
+                return Err(Error::Generic(
+                    "this update sets a script the wallet keeps for its staking key".into(),
+                ));
+            }
+        }
         let scripts_with_blinding_pubkey =
             compute_blinding_pubkey_if_missing(scripts_with_blinding_pubkey, descriptor.clone())?;
 
@@ -613,13 +623,14 @@ impl Wollet {
         // or persisted before it was added) holds transactions that pay the key
         // but carries no secrets for those outputs: read them here, so that the
         // coin of a join made before the key was tracked is counted too.
-        if let Some(script) = staking_script {
+        let mut key_unblinds = vec![];
+        if let Some(script) = staking_script.as_ref() {
             for (txid, _) in txid_height_new.iter() {
                 let Some(tx) = cache.tx_as_fallback(txid, &new_txs.txs) else {
                     continue;
                 };
                 for (vout, output) in tx.output.iter().enumerate() {
-                    if output.script_pubkey != script {
+                    if &output.script_pubkey != script {
                         continue;
                     }
                     let outpoint = OutPoint::new(*txid, vout as u32);
@@ -629,12 +640,13 @@ impl Wollet {
                         continue;
                     }
                     if let Ok(secrets) = try_unblind(output, &descriptor) {
-                        new_txs.unblinds.push((outpoint, secrets));
+                        key_unblinds.push((outpoint, secrets));
                     }
                 }
             }
         }
         cache.extend_unblinded(new_txs.unblinds);
+        cache.extend_key_unblinded(key_unblinds);
         cache.scripts.extend(
             scripts_with_blinding_pubkey
                 .clone()

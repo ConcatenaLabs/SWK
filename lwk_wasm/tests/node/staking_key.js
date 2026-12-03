@@ -14,7 +14,10 @@
 //                   native one, and the scan is kept (`fx.update_path`);
 //   dropped-after   the network has dropped both: a wallet restored from the
 //                   kept scan and scanned again no longer holds them, and the
-//                   coin is spendable again;
+//                   coin is spendable again (with the tip moved, or not);
+//   history         the key's history runs over more than one page of the
+//                   server's: every payment in `fx.paid` is counted, and a
+//                   second scan deletes none;
 //   payout          a split pool paid the key in two assets: the wallet counts
 //                   what the native one counts, a wallet built without the
 //                   key counts none of it, and a send built by the bindings
@@ -66,6 +69,18 @@ async function main() {
         assert.ok(spendable(wollet, fx.coin), 'the coin is spendable again');
         assert.strictEqual(balanceOf(wollet, fx.policy_asset).toString(), fx.balance, 'the native balance');
         console.log('staking_key: dropped-after: the record and the send on it are gone, the coin is back');
+        console.log('ok');
+        return;
+    }
+    if (fx.phase === 'history') {
+        const wollet = new lwk.Wollet(network, descriptor, signer.stakerPublicKey());
+        await scan(wollet);
+        const txids = () => new Set(wollet.stakingKeyCoins().map(c => c.txid));
+        for (const t of fx.paid) assert.ok(txids().has(t), `payment ${t} counted`);
+        assert.strictEqual(txids().size, fx.coins, 'as many coins as the native wallet');
+        await scan(wollet);
+        assert.strictEqual(txids().size, fx.coins, 'the next scan deletes none');
+        console.log(`staking_key: history: ${fx.coins} coins at the key, all counted`);
         console.log('ok');
         return;
     }

@@ -213,6 +213,21 @@ impl EsploraClient {
         }
     }
 
+    /// Every transaction involving `script`, following the server's pages on
+    /// either protocol (esplora's `/txs/chain/:last_seen`, waterfalls' `page`).
+    /// The wallet's staking key is read this way ([`crate::staking_key`]): a
+    /// transaction missing from a scan is deleted from the wallet.
+    pub async fn get_script_history_complete(&self, script: &Script) -> Result<Vec<History>, Error> {
+        let address = Address::from_script(script, None, self.network.address_params())
+            .ok_or_else(|| Error::Generic("script generated is not a known template".to_owned()))?;
+        if self.waterfalls {
+            self.get_address_history_waterfalls(&address.to_string())
+                .await
+        } else {
+            self.get_address_history_esplora(&address).await
+        }
+    }
+
     /// Sequentia: the histories of `addresses`, in the same order, fetched `concurrency` at a time.
     ///
     /// A scan asks for one batch of addresses per call and each address is one round trip, so
@@ -589,8 +604,8 @@ impl EsploraClient {
         // The staking key's script, beside the descriptor's on either path: a
         // transaction of the wallet's that no scan returns is deleted from it.
         if let Some(script) = wollet.staking_key_script() {
-            let history = self.get_scripts_history(&[&script]).await?;
-            data.add_history(history.into_iter().flatten());
+            let history = self.get_script_history_complete(&script).await?;
+            data.add_history(history);
         }
         let Data {
             txid_height,
@@ -633,7 +648,25 @@ impl EsploraClient {
         let last_unused_changed = cache_last_unused_external != last_unused.external
             || cache_last_unused_internal != last_unused.internal;
 
+        let txid_height_new: Vec<_> = txid_height
+            .iter()
+            .filter(|(k, v)| match cache.tx_height(k) {
+                Some(e) => e != *v,
+                None => true,
+            })
+            .map(|(k, v)| (*k, *v))
+            .collect();
+        let txid_height_delete: Vec<_> = cache
+            .heights()
+            .keys()
+            .filter(|k| !txid_height.contains_key(*k))
+            .cloned()
+            .collect();
+        // A transaction that left the chain and the mempool, or changed its height,
+        // is a change even when nothing else moved (the tip included).
         let changed = !new_txs.txs.is_empty()
+            || !txid_height_new.is_empty()
+            || !txid_height_delete.is_empty()
             || last_unused_changed
             || !scripts.is_empty()
             || !timestamps.is_empty()
@@ -642,20 +675,6 @@ impl EsploraClient {
         if changed {
             log::debug!("something changed: !new_txs.txs.is_empty():{} last_unused_changed:{} !scripts.is_empty():{} !timestamps.is_empty():{}", !new_txs.txs.is_empty(), last_unused_changed, !scripts.is_empty(), !timestamps.is_empty() );
 
-            let txid_height_new: Vec<_> = txid_height
-                .iter()
-                .filter(|(k, v)| match cache.tx_height(k) {
-                    Some(e) => e != *v,
-                    None => true,
-                })
-                .map(|(k, v)| (*k, *v))
-                .collect();
-            let txid_height_delete: Vec<_> = cache
-                .heights()
-                .keys()
-                .filter(|k| !txid_height.contains_key(*k))
-                .cloned()
-                .collect();
             let wollet_status = wollet.status();
 
             let scripts_with_blinding_pubkey: Vec<(_, _, _, _)> = scripts

@@ -29,8 +29,8 @@ use elements_miniscript::{
 };
 use fxhash::FxHasher;
 use lwk_common::{
-    burn_script, get_genesis_hash, pset_balance_with_scripts, pset_issuances, pset_signatures,
-    Balance, DynStore, EncryptedStore, FakeStore, FileStore, MemoryStore, PsetDetails,
+    burn_script, get_genesis_hash, pset_issuances, pset_signatures, Balance, DynStore,
+    EncryptedStore, FakeStore, FileStore, MemoryStore, PsetDetails,
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::Hasher;
@@ -106,14 +106,22 @@ impl WolletBuilder {
     /// count in the balance and every transaction the kit builds may spend them
     /// ([`crate::staking_key`]). The key's origin is the master fingerprint of
     /// the descriptor's key origin, so the descriptor must carry one.
+    ///
+    /// Take the key from the wallet's own signer and nowhere else:
+    /// [`crate::staking_key::staking_public_key`] (in the browser bindings,
+    /// `Signer.stakerPublicKey()`), and check it with
+    /// [`Wollet::check_staking_key`] where the signer is at hand.
     pub fn with_staking_key(mut self, public_key: &str) -> Self {
         self.staking_key = Some(public_key.to_string());
         self
     }
 
     /// The chain's coinbase maturity, in blocks, when it is not the network's
-    /// ([`crate::staking_key::coinbase_maturity`]): a custom chain started with
-    /// `-con_coinbase_maturity`, or the Sequentia mainnet (1,000).
+    /// ([`crate::staking_key::coinbase_maturity`]). The kit knows the Sequentia
+    /// testnet's and mainnet's, and gives any other network 100; an app on a
+    /// custom chain started with `-con_coinbase_maturity` must pass that figure
+    /// here, or its wallet counts a block reward before the chain lets it be
+    /// spent.
     pub fn with_coinbase_maturity(mut self, blocks: u32) -> Self {
         self.coinbase_maturity = Some(blocks);
         self
@@ -272,7 +280,20 @@ impl WolletBuilder {
                         "a staking key needs a wallet that reads whole histories, not a utxo_only one".into(),
                     ));
                 }
-                Some(StakingKey::new(&self.descriptor, key)?)
+                let staking = StakingKey::new(&self.descriptor, key)?;
+                // A descriptor that derives the key itself would hold its
+                // coins twice. The key's path ends in 0, so it can only be a
+                // descriptor's script at index 0, or a single-key descriptor's.
+                for chain in [Chain::External, Chain::Internal] {
+                    if let Ok(script) = self.descriptor.script_pubkey(chain, 0) {
+                        if script == staking.script {
+                            return Err(Error::Generic(
+                                "this descriptor derives the staking key itself; build the wallet without with_staking_key".into(),
+                            ));
+                        }
+                    }
+                }
+                Some(staking)
             }
             None => None,
         };
@@ -882,6 +903,23 @@ impl Wollet {
         Ok(utxos)
     }
 
+    /// Check that the wallet's staking key is `signer`'s own (`m/2/0` under its
+    /// master key, [`crate::staking_key::staking_public_key`]). A wrong key
+    /// would have the wallet count coins that its signer cannot spend.
+    pub fn check_staking_key<S: lwk_common::Signer>(&self, signer: &S) -> Result<(), Error> {
+        let Some(key) = self.staking_key.as_ref() else {
+            return Err(Error::Generic("this wallet has no staking key".into()));
+        };
+        let expected = crate::staking_key::staking_public_key(signer)?;
+        if key.public_key.to_string() != expected {
+            return Err(Error::Generic(format!(
+                "the wallet's staking key {} is not this signer's ({expected}, at m/2/0)",
+                key.public_key
+            )));
+        }
+        Ok(())
+    }
+
     /// Whether `script_pubkey` is the wallet's staking key's.
     pub fn is_staking_key_script(&self, script_pubkey: &Script) -> bool {
         self.staking_key
@@ -1276,7 +1314,7 @@ impl Wollet {
     ///
     /// **Experimental**: this API might change without notice.
     pub fn all_unblinded(&self) -> HashMap<OutPoint, TxOutSecrets> {
-        self.cache.all_unblinded().clone()
+        self.cache.all_unblinded()
     }
 
     pub(crate) fn balance_from_utxos(&self, utxos: &[WalletTxOut]) -> Result<Balance, Error> {
@@ -1407,13 +1445,28 @@ impl Wollet {
 
     /// Get the PSET details with respect to the wallet
     pub fn get_details(&self, pset: &PartiallySignedTransaction) -> Result<PsetDetails, Error> {
+        // Sequentia: what the wallet holds counts as its own, its staking key's
+        // scripts and coins included ([`crate::staking_key`]), whether or not
+        // the PSET carries key origins; a coin it holds is counted at the
+        // wallet's own record of it; explicit amounts are read as they are.
+        #[cfg(feature = "sequentia")]
+        let balance = lwk_common::pset_balance_with(
+            pset,
+            self.descriptor()?,
+            self.network.address_params(),
+            &|s| self.cache.paths.contains_key(s),
+            &|o| self.cache.get_unblinded(o).copied(),
+            true,
+        )?;
+        #[cfg(not(feature = "sequentia"))]
+        let balance = lwk_common::pset_balance_with_scripts(
+            pset,
+            self.descriptor()?,
+            self.network.address_params(),
+            &|s| self.cache.paths.contains_key(s),
+        )?;
         Ok(PsetDetails {
-            balance: pset_balance_with_scripts(
-                pset,
-                self.descriptor()?,
-                self.network.address_params(),
-                &|s| self.cache.paths.contains_key(s),
-            )?,
+            balance,
             sig_details: pset_signatures(pset),
             issuances: pset_issuances(pset),
         })

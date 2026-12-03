@@ -61,8 +61,13 @@ impl Wollet {
     /// names the master fingerprint the key is under.
     ///
     /// `coinbaseMaturity`, when given, is the chain's coinbase maturity in
-    /// blocks; by default 1,000 on the Sequentia testnet and 100 on any other
-    /// network (a custom chain's `-con_coinbase_maturity` must be passed here).
+    /// blocks. The kit knows the Sequentia testnet's (1,000) and mainnet's
+    /// (1,000), and gives any other network 100. On a custom chain started
+    /// with `-con_coinbase_maturity`, pass that figure, or block rewards count
+    /// before the chain lets them be spent.
+    ///
+    /// Take `stakingPublicKey` from the wallet's own signer and nowhere else
+    /// (`Signer.stakerPublicKey()`), and check it with `checkStakingKey(signer)`.
     #[wasm_bindgen(constructor)]
     pub fn new(
         network: &Network,
@@ -254,6 +259,14 @@ impl Wollet {
             })
             .collect();
         Ok(serde_wasm_bindgen::to_value(&coins)?)
+    }
+
+    /// Fails unless the wallet's staking key is `signer`'s own (`m/2/0` under
+    /// its master key). A wrong key would have the wallet count coins its
+    /// signer cannot spend.
+    #[wasm_bindgen(js_name = checkStakingKey)]
+    pub fn check_staking_key(&self, signer: &crate::Signer) -> Result<(), Error> {
+        Ok(self.inner.check_staking_key(&signer.inner)?)
     }
 
     /// The staking key's script (its `P2WPKH`), or undefined for a wallet

@@ -229,29 +229,43 @@ Changes by file:
   `src/clients/`: the wallet's staking key (`m/2/0`) as part of the wallet. A
   wallet built with `WolletBuilder::with_staking_key(pubkey)` (wasm: the third
   argument of `new Wollet(network, descriptor, stakingPublicKey)`) tracks the
-  key's `P2WPKH` beside its descriptor's scripts: every scan reads its history
-  (on the waterfalls path too), its coins (a split pool's payouts in any
-  asset, a solo staker's block rewards, the coin of a join whose record never
-  went out, anything paid to it, confidential ones sent to the key's own
-  `blech32` address) count in `balance()`, and every transaction the kit
-  builds may spend them, each input carrying the key's origin
-  `[fingerprint/2/0]` so the software signer signs it like any other. An
-  update made without the key gets the key's outputs read when it is applied,
-  so a join paid before the key was tracked is counted too. The key's slot
-  stays out of the wallet's state hash, so updates move between wallets with
-  and without it. `utxos()` and `txos()` keep listing the descriptor's coins
-  only, because a caller that signs a listed coin itself from its
-  `(ext_int, wildcard_index)` would derive the wrong key for one of the key's;
-  `staking_key_coins()` lists those (with `blocks_to_spend` and `spendable`),
-  and a `WalletTxOut` of the key has `is_staking_key()` and the hardened
-  `wildcard_index` 2^31. `balance()` and coin selection count what
-  `spendable_utxos()` lists: everything but a coinbase output the next block
-  may not spend yet (1,000 blocks on the testnet, 100 on other networks,
-  `with_coinbase_maturity()` for any other figure). Nothing else can be set
-  aside. Stake and record outputs are bare scripts, never the wallet's coins.
-  A transaction the network drops (a record at its statement's expiry, with
-  what was built on it) leaves the history at the next scan, and the coins it
-  spent are spendable again. A `utxo_only` wallet refuses a staking key.
+  key's `P2WPKH` beside its descriptor's scripts. The key comes from the
+  wallet's own signer and nowhere else (`staking_key::staking_public_key`,
+  wasm `Signer.stakerPublicKey()`), and `Wollet::check_staking_key(signer)`
+  (wasm `checkStakingKey`) checks it. Every scan reads the key's whole
+  history, following the server's pages on the esplora and the waterfalls
+  protocols (`get_script_history_complete`; Electrum answers whole histories).
+  Its coins (a split pool's payouts in any asset, a solo staker's block
+  rewards, the coin of a join whose record never went out, anything paid to
+  it, confidential ones sent to the key's own `blech32` address) count in
+  `balance()`, and every transaction the kit builds may spend them, each input
+  carrying the key's origin `[fingerprint/2/0]` so the software signer signs it
+  like any other. `get_details` (wasm `psetDetails`) counts an input or output
+  on any script the wallet holds, the key's included, as the wallet's own,
+  whether or not the PSET carries key origins, at the wallet's own record of a
+  coin it holds, and reads explicit amounts as they are
+  (`lwk_common::pset_balance_with`), so a PSET someone else built that spends a
+  coin at the key shows the debit. A store of updates saved by a wallet
+  without the key replays, update by update, into a wallet with it: the key's
+  outputs in those updates are read as they are applied and kept out of the
+  wallet's state hash, like the key's slot itself, so each later update still
+  applies. An update that sets a hardened slot or the key's script is refused,
+  and so is a staking key that the descriptor itself derives. `utxos()` and
+  `txos()` keep listing the descriptor's coins only, because a caller that
+  signs a listed coin itself from its `(ext_int, wildcard_index)` would derive
+  the wrong key for one of the key's; `staking_key_coins()` lists those (with
+  `blocks_to_spend` and `spendable`), and a `WalletTxOut` of the key has
+  `is_staking_key()` and the hardened `wildcard_index` 2^31. `balance()` and
+  coin selection count what `spendable_utxos()` lists: everything but a
+  coinbase output the next block may not spend yet (1,000 blocks on the
+  testnet and on the mainnet, which the kit knows by its `bc`/`sqb` addresses,
+  100 on any other network; `with_coinbase_maturity()` for a custom chain's
+  own figure). Nothing else can be set aside. Stake and record outputs are
+  bare scripts, never the wallet's coins. A transaction that leaves the chain
+  and the mempool (a record at its statement's expiry, with what was built on
+  it) leaves the history at the next scan, whether or not a block came, and
+  the coins it spent are spendable again. A `utxo_only` wallet refuses a
+  staking key.
 - `src/tx_builder.rs`: coin selection. For each asset a send takes only the
   coins it needs, explicit before confidential and the larger first; for the
   asset that pays the fee it weighs the transaction and takes the next coin
@@ -749,8 +763,8 @@ The fork is not published to npm; consumers build `pkg/` with `wasm-pack`.
   `addDelegationOutput()`.
 - `src/wollet.rs`: explicit-UTXO and rescue (bump/replace/CPFP) bindings;
   `new Wollet(network, descriptor, stakingPublicKey?, coinbaseMaturity?)`,
-  `spendableUtxos()`, `stakingKeyCoins()` and `stakingKeyScript()` for the
-  staking key's coins (`WolletBuilder`:
+  `spendableUtxos()`, `stakingKeyCoins()`, `stakingKeyScript()` and
+  `checkStakingKey(signer)` for the staking key's coins (`WolletBuilder`:
   `withStakingKey`, `withCoinbaseMaturity`); `WalletTxOut.isStakingKey()`.
 - `src/network.rs`: `Network.regtestWithGenesis(policyAsset, genesisHash)`, a
   regtest network for a chain started with its own parameters, whose genesis

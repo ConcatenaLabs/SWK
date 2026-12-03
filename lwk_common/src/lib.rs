@@ -371,13 +371,36 @@ pub fn pset_balance(
 }
 
 /// [`pset_balance`] for a wallet that knows the scripts it has derived (`own_script`): an input
-/// on one of them that carries one of the wallet's keys is the wallet's whatever path is written
-/// beside the key, and a key whose single-key script is one of them is the wallet's key.
+/// or output on one of them is the wallet's, and a key whose single-key script is one of them is
+/// the wallet's key.
 pub fn pset_balance_with_scripts(
     pset: &PartiallySignedTransaction,
     descriptor: &ConfidentialDescriptor<DescriptorPublicKey>,
     params: &'static elements::AddressParams,
     own_script: &dyn Fn(&Script) -> bool,
+) -> Result<PsetBalance, Error> {
+    pset_balance_with(pset, descriptor, params, own_script, &|_| None, false)
+}
+
+/// [`pset_balance`] for a wallet that knows more than its descriptor's derivations.
+///
+/// - `held_script`: a script the wallet holds besides those the descriptor derives at the
+///   PSET's key origins (on Sequentia, its scanned scripts and its staking key's); an input or
+///   output on one is the wallet's, whatever key origins the PSET carries or omits, and a key
+///   whose single-key script is one of them is the wallet's key.
+/// - `held_coin`: the wallet's own record of a coin it holds, by outpoint; an input of the
+///   wallet's that spends one is counted at the recorded asset and amount, never at the PSET's
+///   word for them.
+/// - `explicit_ok`: an explicit (unblinded) input or output of the wallet's is counted at its
+///   explicit asset and amount, as on Sequentia, where explicit is the default; otherwise it is
+///   an error, as on Liquid.
+pub fn pset_balance_with(
+    pset: &PartiallySignedTransaction,
+    descriptor: &ConfidentialDescriptor<DescriptorPublicKey>,
+    params: &'static elements::AddressParams,
+    held_script: &dyn Fn(&Script) -> bool,
+    held_coin: &dyn Fn(&elements::OutPoint) -> Option<elements::TxOutSecrets>,
+    explicit_ok: bool,
 ) -> Result<PsetBalance, Error> {
     let secp = Secp256k1::new();
     let mut balances: BTreeMap<AssetId, i64> = BTreeMap::new();
@@ -392,16 +415,16 @@ pub fn pset_balance_with_scripts(
                 });
             }
             Some(txout) => {
-                let own_key = carries_own_key(input, descriptor, own_script);
-                let mine = is_mine(
-                    &txout.script_pubkey,
-                    descriptor,
-                    &input.bip32_derivation,
-                    &input.tap_key_origins,
-                )
-                .unwrap_or(false)
-                    || (own_key && own_script(&txout.script_pubkey));
-                if !mine {
+                let own_key = carries_own_key(input, descriptor, held_script);
+                if !held_script(&txout.script_pubkey)
+                    && !is_mine(
+                        &txout.script_pubkey,
+                        descriptor,
+                        &input.bip32_derivation,
+                        &input.tap_key_origins,
+                    )
+                    .unwrap_or(false)
+                {
                     if own_key {
                         return Err(Error::InputOwnKeyNotOwnScript { idx });
                     }
@@ -421,9 +444,18 @@ pub fn pset_balance_with_scripts(
                     }
                 }
 
+                if let Some(secrets) = held_coin(&input.previous_outpoint()) {
+                    *balances.entry(secrets.asset).or_default() -= secrets.value as i64;
+                    continue;
+                }
+
                 // We expect the input to be blinded
                 let (asset_comm, amount_comm) = match (txout.asset, txout.value) {
                     (Asset::Confidential(g), Value::Confidential(c)) => (g, c),
+                    (Asset::Explicit(asset), Value::Explicit(value)) if explicit_ok => {
+                        *balances.entry(asset).or_default() -= value as i64;
+                        continue;
+                    }
                     _ => return Err(Error::InputNotBlinded { idx }),
                 };
 
@@ -493,13 +525,14 @@ pub fn pset_balance_with_scripts(
             continue;
         }
 
-        if !is_mine(
-            &output.script_pubkey,
-            descriptor,
-            &output.bip32_derivation,
-            &output.tap_key_origins,
-        )
-        .unwrap_or(false)
+        if !held_script(&output.script_pubkey)
+            && !is_mine(
+                &output.script_pubkey,
+                descriptor,
+                &output.bip32_derivation,
+                &output.tap_key_origins,
+            )
+            .unwrap_or(false)
         {
             // external recipients
             let blinding_pubkey = output.blinding_key.as_ref().map(|k| k.inner);
@@ -515,6 +548,13 @@ pub fn pset_balance_with_scripts(
             recipients.push(recipient);
 
             continue;
+        }
+
+        if explicit_ok && output.asset_comm.is_none() && output.amount_comm.is_none() {
+            if let (Some(asset), Some(amount)) = (output.asset, output.amount) {
+                *balances.entry(asset).or_default() += amount as i64;
+                continue;
+            }
         }
 
         // Expect all outputs to be blinded and with blind proofs

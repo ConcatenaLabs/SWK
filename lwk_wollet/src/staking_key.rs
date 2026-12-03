@@ -71,20 +71,40 @@ pub const SEQUENTIA_TESTNET_COINBASE_MATURITY: u32 = 1000;
 /// in; below it the testnet used [`DEFAULT_COINBASE_MATURITY`].
 pub const SEQUENTIA_TESTNET_COINBASE_MATURITY_HEIGHT: u32 = 93_800;
 
+/// The Sequentia mainnet's coinbase maturity, from its first block (the node's
+/// `consensus.coinbase_maturity` for the `sequentia` chain).
+pub const SEQUENTIA_MAINNET_COINBASE_MATURITY: u32 = 1000;
+
 /// The coinbase maturity a spend in the block at `spend_height` must meet on
-/// `network`, as the node reads it (`CoinbaseMaturityAt`): 1,000 blocks on the
-/// Sequentia testnet from block 93,800 and 100 below it, 100 on every other
-/// network. A custom chain started with `-con_coinbase_maturity`, or the
-/// Sequentia mainnet (1,000 from block 1), needs its own figure given to
-/// [`crate::WolletBuilder::with_coinbase_maturity`].
+/// `network`, as the node reads it (`CoinbaseMaturityAt`):
+///
+/// * the Sequentia testnet: 1,000 blocks from block 93,800, 100 below it;
+/// * the Sequentia mainnet, recognised by its addresses (`bc` and `sqb`):
+///   1,000 from block 1;
+/// * any other network: 100, the figure every chain inherits.
+///
+/// A custom chain started with `-con_coinbase_maturity` has another figure,
+/// which the app must give to [`crate::WolletBuilder::with_coinbase_maturity`].
 pub fn coinbase_maturity(network: &Network, spend_height: u32) -> u32 {
-    if *network == Network::sequentia_testnet()
-        && spend_height >= SEQUENTIA_TESTNET_COINBASE_MATURITY_HEIGHT
-    {
-        SEQUENTIA_TESTNET_COINBASE_MATURITY
+    if *network == Network::sequentia_testnet() {
+        if spend_height >= SEQUENTIA_TESTNET_COINBASE_MATURITY_HEIGHT {
+            SEQUENTIA_TESTNET_COINBASE_MATURITY
+        } else {
+            DEFAULT_COINBASE_MATURITY
+        }
+    } else if is_sequentia_mainnet(network) {
+        SEQUENTIA_MAINNET_COINBASE_MATURITY
     } else {
         DEFAULT_COINBASE_MATURITY
     }
+}
+
+/// Whether `network` has the Sequentia mainnet's addresses: bech32 `bc`,
+/// blech32 `sqb` (the node's `sequentia` chain). The mainnet's genesis is not
+/// fixed yet, so its addresses are what names it.
+fn is_sequentia_mainnet(network: &Network) -> bool {
+    let params = network.address_params();
+    params.bech_hrp.to_string() == "bc" && params.blech_hrp.to_string() == "sqb"
 }
 
 /// Blocks until the coinbase output of a transaction confirmed at `height` may
@@ -103,9 +123,28 @@ pub fn coinbase_blocks_to_spend(height: Option<u32>, tip_height: u32, maturity: 
     }
 }
 
+/// The staking key's public key at `m/2/0` under `signer`'s master key: the one
+/// source of the key a wallet is built with
+/// ([`crate::WolletBuilder::with_staking_key`]). In the browser bindings it is
+/// `Signer.stakerPublicKey()`.
+pub fn staking_public_key<S: lwk_common::Signer>(signer: &S) -> Result<String, Error> {
+    let path = elements::bitcoin::bip32::DerivationPath::from(
+        STAKING_KEY_PATH
+            .iter()
+            .map(|i| ChildNumber::Normal { index: *i })
+            .collect::<Vec<_>>(),
+    );
+    let xpub = signer
+        .derive_xpub(&path)
+        .map_err(|e| Error::Generic(format!("derive the staking key: {e:?}")))?;
+    Ok(xpub.public_key.to_string())
+}
+
 /// The wallet's staking key, as the wallet tracks it.
 #[derive(Debug, Clone)]
 pub(crate) struct StakingKey {
+    /// The key, as given.
+    pub(crate) public_key: elements::bitcoin::PublicKey,
     /// Its `P2WPKH`.
     pub(crate) script: Script,
     /// The blinding public key the wallet's descriptor gives that script, so a
@@ -144,6 +183,7 @@ impl StakingKey {
             .blinding_key_for_script(&script)
             .map(|sk| sk.public_key(&crate::EC));
         Ok(Self {
+            public_key: key,
             script,
             blinding_pubkey,
             descriptor: definite,
@@ -249,6 +289,26 @@ mod tests {
         assert_eq!(coinbase_maturity(&testnet, 93_799), 100);
         assert_eq!(coinbase_maturity(&testnet, 93_800), 1_000);
         assert_eq!(coinbase_maturity(&Network::default_regtest(), 93_800), 100);
+    }
+
+    #[test]
+    fn the_mainnet_matures_coinbases_in_a_thousand_blocks_from_the_first() {
+        use elements::bitcoin::bech32::Hrp;
+        static MAINNET: elements::AddressParams = elements::AddressParams {
+            p2pkh_prefix: 0,
+            p2sh_prefix: 5,
+            blinded_prefix: 12,
+            bech_hrp: Hrp::parse_unchecked("bc"),
+            blech_hrp: Hrp::parse_unchecked("sqb"),
+        };
+        let mainnet = Network::CustomElements(
+            lwk_common::ElementsParamsBuilder::new()
+                .with_address_params(&MAINNET)
+                .build()
+                .unwrap(),
+        );
+        assert_eq!(coinbase_maturity(&mainnet, 1), 1_000);
+        assert_eq!(coinbase_maturity(&mainnet, 500_000), 1_000);
     }
 
     #[test]

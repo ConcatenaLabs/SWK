@@ -198,6 +198,11 @@ path = "tests/sequentia_staking_key.rs"
 required-features = ["sequentia", "esplora"]
 
 [[test]]
+name = "sequentia_staking_key_offline"
+path = "tests/sequentia_staking_key_offline.rs"
+required-features = ["sequentia", "esplora"]
+
+[[test]]
 name = "sequentia_sizes"
 path = "tests/sequentia_sizes.rs"
 required-features = ["sequentia"]
