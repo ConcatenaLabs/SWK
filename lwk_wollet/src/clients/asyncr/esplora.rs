@@ -293,10 +293,11 @@ impl EsploraClient {
             confirmed: bool,
         }
         let url = format!("{}/tx/{}/status", self.base_url, txid);
-        let response = self.get_with_retry(&url).await?;
-        if response.status() == StatusCode::NOT_FOUND {
-            return Ok(false);
-        }
+        let response = match self.get_with_retry(&url).await {
+            Ok(response) => response,
+            Err(Error::EsploraHttpError { status: 404, .. }) => return Ok(false),
+            Err(e) => return Err(e),
+        };
         if response.status() != StatusCode::OK {
             return Err(Error::Generic(response.text().await?));
         }
@@ -1756,7 +1757,7 @@ mod tests {
     }
 
     /// An esplora server answering each path from a list, one answer a request, the last answer
-    /// repeated; a path it has no answers for is not found.
+    /// repeated; a path it has no answers for, or an answer "not found", is not found.
     async fn changing_esplora(
         port: u16,
         answers: std::collections::HashMap<String, Vec<String>>,
@@ -1784,7 +1785,7 @@ mod tests {
                         }
                     })
                 };
-                let resp = match answer {
+                let resp = match answer.filter(|body| body != "not found") {
                     Some(body) => format!(
                         "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                         body.len()
@@ -1824,6 +1825,22 @@ mod tests {
         answers.insert(next.clone(), vec!["[]".to_string(), esplora_txs(25..28)]);
         answers.insert(status.clone(), vec![unconfirmed.clone(), confirmed]);
         let base = changing_esplora(27267, answers).await;
+        let histories = EsploraClient::new(Network::Liquid, &base)
+            .get_scripts_history(&[&script])
+            .await
+            .unwrap();
+        assert_eq!(histories[0].len(), 28);
+
+        // The server does not know the key at all for a while (a transaction reorganised out of
+        // its index): not confirmed, read again.
+        let mut answers = std::collections::HashMap::new();
+        answers.insert(first.clone(), vec![esplora_txs(0..25)]);
+        answers.insert(next.clone(), vec!["[]".to_string(), esplora_txs(25..28)]);
+        answers.insert(
+            status.clone(),
+            vec!["not found".to_string(), r#"{"confirmed":true}"#.to_string()],
+        );
+        let base = changing_esplora(27269, answers).await;
         let histories = EsploraClient::new(Network::Liquid, &base)
             .get_scripts_history(&[&script])
             .await
