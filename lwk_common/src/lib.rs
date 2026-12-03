@@ -62,7 +62,7 @@ pub use crate::store::{
     ArcDynStoreError, BoxError, DynStore, EncryptedStore, EncryptedStoreError, FakeStore,
     FileStore, MemoryStore, Store,
 };
-use elements::bitcoin::bip32::{DerivationPath, Fingerprint};
+use elements::bitcoin::bip32::{ChildNumber, DerivationPath, Fingerprint};
 use elements::bitcoin::PublicKey as BitcoinPublicKey;
 use elements::taproot::TapLeafHash;
 use elements_miniscript::elements::secp256k1_zkp::XOnlyPublicKey;
@@ -84,6 +84,7 @@ use elements::confidential::{Asset, Value};
 use elements_miniscript::confidential::bare::tweak_private_key;
 use elements_miniscript::confidential::Key;
 use elements_miniscript::descriptor::DescriptorSecretKey;
+use elements_miniscript::descriptor::SinglePubKey;
 use elements_miniscript::elements::bitcoin::secp256k1::SecretKey;
 use elements_miniscript::elements::{
     opcodes::all::OP_RETURN,
@@ -92,7 +93,7 @@ use elements_miniscript::elements::{
     secp256k1_zkp::{All, Generator, PedersenCommitment, Secp256k1},
     AssetId, BlindAssetProofs, BlindValueProofs, Script, TxOutSecrets,
 };
-use elements_miniscript::{ConfidentialDescriptor, DescriptorPublicKey};
+use elements_miniscript::{ConfidentialDescriptor, DescriptorPublicKey, ForEachKey};
 use std::collections::btree_map::BTreeMap;
 use std::collections::HashMap;
 
@@ -186,12 +187,139 @@ fn is_mine(
     Ok(false)
 }
 
+/// Whether `pk`, written in a PSET beside `fingerprint` and `path`, is one of the wallet's keys.
+///
+/// Each signer the kit exports decides by a different part of that entry: the software signer by
+/// the fingerprint (and the key it derives at the path), the raw-secret signer by the key alone.
+/// So the key is the wallet's when any part says so: the fingerprint is one of the descriptor's,
+/// or the key is one of the descriptor's single keys, or the descriptor derives it at the path's
+/// last index, or one of its single-key scripts is among `own_script` (the scripts the wallet
+/// has derived), whatever fingerprint and path are written beside it.
+fn is_own_key(
+    descriptor: &ConfidentialDescriptor<DescriptorPublicKey>,
+    pk: &BitcoinPublicKey,
+    fingerprint: &Fingerprint,
+    path: &DerivationPath,
+    own_script: &dyn Fn(&Script) -> bool,
+) -> bool {
+    let mut own = false;
+    descriptor.descriptor.for_each_key(|k| {
+        if k.master_fingerprint() == *fingerprint {
+            own = true;
+        }
+        if let DescriptorPublicKey::Single(single) = k {
+            if single.key == SinglePubKey::FullKey(*pk) {
+                own = true;
+            }
+        }
+        true
+    });
+    if own {
+        return true;
+    }
+    if let Some(ChildNumber::Normal { index }) = path.into_iter().last() {
+        let secp = Secp256k1::verification_only();
+        if let Ok(singles) = descriptor.descriptor.clone().into_single_descriptors() {
+            for d in singles {
+                if let Ok(definite) = d.at_derivation_index(*index) {
+                    definite.for_each_key(|k| {
+                        if k.derive_public_key(&secp).ok().as_ref() == Some(pk) {
+                            own = true;
+                        }
+                        true
+                    });
+                }
+            }
+        }
+    }
+    if own {
+        return true;
+    }
+    let params = &elements::AddressParams::ELEMENTS;
+    [
+        elements::Address::p2wpkh(pk, None, params),
+        elements::Address::p2shwpkh(pk, None, params),
+        elements::Address::p2pkh(pk, None, params),
+    ]
+    .iter()
+    .any(|a| own_script(&a.script_pubkey()))
+}
+
+/// [`is_own_key`] for a taproot key origin: by fingerprint, or by the key the descriptor derives
+/// at the path's last index.
+fn is_own_xonly_key(
+    descriptor: &ConfidentialDescriptor<DescriptorPublicKey>,
+    pk: &XOnlyPublicKey,
+    fingerprint: &Fingerprint,
+    path: &DerivationPath,
+) -> bool {
+    let mut own = false;
+    descriptor.descriptor.for_each_key(|k| {
+        if k.master_fingerprint() == *fingerprint {
+            own = true;
+        }
+        true
+    });
+    if let (false, Some(ChildNumber::Normal { index })) = (own, path.into_iter().last()) {
+        let secp = Secp256k1::verification_only();
+        if let Ok(singles) = descriptor.descriptor.clone().into_single_descriptors() {
+            for d in singles {
+                if let Ok(definite) = d.at_derivation_index(*index) {
+                    definite.for_each_key(|k| {
+                        if let Ok(derived) = k.derive_public_key(&secp) {
+                            if derived.inner.x_only_public_key().0 == *pk {
+                                own = true;
+                            }
+                        }
+                        true
+                    });
+                }
+            }
+        }
+    }
+    own
+}
+
+/// Whether an input carries one of the wallet's keys in its key origins ([`is_own_key`]).
+fn carries_own_key(
+    input: &elements::pset::Input,
+    descriptor: &ConfidentialDescriptor<DescriptorPublicKey>,
+    own_script: &dyn Fn(&Script) -> bool,
+) -> bool {
+    input
+        .bip32_derivation
+        .iter()
+        .any(|(pk, (fp, path))| is_own_key(descriptor, pk, fp, path, own_script))
+        || input
+            .tap_key_origins
+            .iter()
+            .any(|(pk, (_, (fp, path)))| is_own_xonly_key(descriptor, pk, fp, path))
+}
+
 /// Return the net balance of a PSET from the perspective of the given `descriptor`.
 /// It returns also the fee and the recipients (external receivers) of the PSET.
+///
+/// An input that carries one of the wallet's keys in its key origins (by its fingerprint, or by
+/// the key itself, whatever fingerprint is written beside it) is the wallet's: it is read when
+/// its script is the wallet's, and refused ([`Error::InputOwnKeyNotOwnScript`]) when it is not,
+/// since a signer of the wallet signs it whatever script it is presented under. So an input this
+/// reading shows as nobody's carries no key of the wallet, and no signer of the wallet signs it.
 pub fn pset_balance(
     pset: &PartiallySignedTransaction,
     descriptor: &ConfidentialDescriptor<DescriptorPublicKey>,
     params: &'static elements::AddressParams,
+) -> Result<PsetBalance, Error> {
+    pset_balance_with_scripts(pset, descriptor, params, &|_| false)
+}
+
+/// [`pset_balance`] for a wallet that knows the scripts it has derived (`own_script`): an input
+/// on one of them that carries one of the wallet's keys is the wallet's whatever path is written
+/// beside the key, and a key whose single-key script is one of them is the wallet's key.
+pub fn pset_balance_with_scripts(
+    pset: &PartiallySignedTransaction,
+    descriptor: &ConfidentialDescriptor<DescriptorPublicKey>,
+    params: &'static elements::AddressParams,
+    own_script: &dyn Fn(&Script) -> bool,
 ) -> Result<PsetBalance, Error> {
     let secp = Secp256k1::new();
     let mut balances: BTreeMap<AssetId, i64> = BTreeMap::new();
@@ -206,14 +334,19 @@ pub fn pset_balance(
                 });
             }
             Some(txout) => {
-                if !is_mine(
+                let own_key = carries_own_key(input, descriptor, own_script);
+                let mine = is_mine(
                     &txout.script_pubkey,
                     descriptor,
                     &input.bip32_derivation,
                     &input.tap_key_origins,
                 )
                 .unwrap_or(false)
-                {
+                    || (own_key && own_script(&txout.script_pubkey));
+                if !mine {
+                    if own_key {
+                        return Err(Error::InputOwnKeyNotOwnScript { idx });
+                    }
                     // Ignore outputs we don't own
                     continue;
                 }
