@@ -648,7 +648,7 @@ impl lwk_common::Signer for FakeSigner {
 
 #[cfg(all(test, target_arch = "wasm32"))]
 mod tests {
-    use crate::{Bip, Mnemonic, Pset, Signer};
+    use crate::{Bip, Mnemonic, Network, Pset, Signer};
     use lwk_wollet::elements;
     use std::str::FromStr;
     use wasm_bindgen_test::*;
@@ -694,6 +694,8 @@ mod tests {
         let keyorigin = signer.electrum_keyorigin_xpub().unwrap();
         assert!(keyorigin.starts_with(&format!("[{fingerprint}/0h]tpub")));
         let desc = signer.wpkh_slip77_descriptor().unwrap().to_string();
+        // The descriptor spells the hardened step 0' where the key origin spells it 0h.
+        let keyorigin = keyorigin.replace("/0h]", "/0']");
         assert!(
             desc.contains(&format!("elwpkh({keyorigin}/<0;1>/*)")),
             "{desc}"

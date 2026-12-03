@@ -636,12 +636,14 @@ The fork is not published to npm; consumers build `pkg/` with `wasm-pack`.
   found by outpoint, with their asset and amount from its records; an output counts as
   received only when its script is the wallet's and its asset and amount are explicit, and a
   blinded output to the wallet's script is reported as hidden and not counted (opening it
-  takes its range proof, which no signature covers); the fee is the fee output; each
-  signature's scope follows its hash type. Nothing in the reading comes from a witness or a
+  takes its range proof, which no signature covers); each
+  signature's scope follows its hash type: the fee outputs it covers, totalled per asset, other
+  inputs' issuances only when every signature covers every input, each signed input's sequence
+  and relative lock. Nothing in the reading comes from a witness or a
   PSET field outside the signature hash (`the_reading_is_the_same_whatever_the_witnesses`).
   When the wallet signs nothing the answer is `{ refusal: { code, ... } }`, with a stable
   code (a witness utxo that is not the stored output, a coin it does not hold unspent, an
-  issuance or peg-in on its coin, a hash type outside `lwk_common::sighash_refusal`, ...) for
+  issuance or peg-in on its coin, a fee output that is not explicit, a hash type outside `lwk_common::sighash_refusal`, ...) for
   the application to word. `Signer.signScoped(wollet, pset, allowSighash, digest)` reads it
   again, signs only those coins when the reading gives `digest`, and returns it with no key
   origin. `Signer.signOwn(wollet, pset, allowSighash)` signs a PSET the wallet built itself,

@@ -231,11 +231,14 @@ impl Wollet {
     /// `coin-not-held`, `witness-utxo-mismatch`, `issuance-on-own-coin`, `pegin-on-own-coin`,
     /// `sighash-covers-no-output`, `sighash-no-output-at-index`, `sighash-not-allowed`,
     /// `sighash-rangeproof-flag`, `sighash-unsupported`, `sighash-name-covers-no-output`,
-    /// `sighash-name-unknown`, for the application to word. Otherwise `{ refusal: null,
-    /// signedTxid, lockTime, digest, signed: [{ index, outpoint, asset, value, sighash,
-    /// sighashName, output, thisInputOnly }], outputs: [{ index, script, mine, hiddenToWallet, fee,
-    /// asset, value }], covered, balance: { asset: atoms }, fee: { asset, value } | null,
-    /// feeCovered, otherIssuances }`, amounts as decimal strings of atoms. `allowSighash` lists the
+    /// `sighash-name-unknown`, `fee-not-explicit`, for the application to word. Otherwise
+    /// `{ refusal: null, signedTxid, lockTime, digest, signed: [{ index, outpoint, asset, value,
+    /// sighash, sighashName, output, thisInputOnly, sequence, relativeLock: { blocks } |
+    /// { seconds } | null }], outputs: [{ index, script, mine, hiddenToWallet, fee, asset, value }],
+    /// covered, balance: { asset: atoms }, coversAllOutputs, fees: [{ asset, value }] (the covered
+    /// fee outputs, per asset), coversAllInputs, issuances: [{ index, asset, amount, token,
+    /// tokenAmount, reissuance }] (other inputs' issuances, only when every signature covers every
+    /// input) }`, amounts as decimal strings of atoms. `allowSighash` lists the
     /// hash types besides `all` the caller accepts, by the kit's names. Sign what it shows with
     /// `Signer.signScoped(wollet, pset, allowSighash, digest)`.
     #[wasm_bindgen(js_name = signingScope)]
@@ -317,9 +320,8 @@ pub(crate) fn allowed_sighash(names: &[String]) -> Result<Vec<u32>, serde_json::
     names
         .iter()
         .map(|n| {
-            lwk_common::allowed_sighash_from_name(n).map_err(|r| {
-                refusal_json(r.code(), None, None, Some(r.name()), r.to_string())
-            })
+            lwk_common::allowed_sighash_from_name(n)
+                .map_err(|r| refusal_json(r.code(), None, None, Some(r.name()), r.to_string()))
         })
         .collect()
 }
@@ -363,6 +365,11 @@ pub(crate) fn scope_json(s: &lwk_wollet::SigningScope) -> serde_json::Value {
             "sighashName": c.sighash_name,
             "output": c.output,
             "thisInputOnly": c.this_input_only,
+            "sequence": c.sequence,
+            "relativeLock": c.relative_lock.map(|l| match l {
+                lwk_wollet::RelativeLock::Blocks(n) => json!({ "blocks": n }),
+                lwk_wollet::RelativeLock::Seconds(n) => json!({ "seconds": n }),
+            }),
         })).collect::<Vec<_>>(),
         "outputs": s.outputs.iter().map(|o| json!({
             "index": o.index,
@@ -375,9 +382,17 @@ pub(crate) fn scope_json(s: &lwk_wollet::SigningScope) -> serde_json::Value {
         })).collect::<Vec<_>>(),
         "covered": s.covered,
         "balance": s.balance.iter().map(|(a, v)| (a.to_string(), json!(v.to_string()))).collect::<serde_json::Map<_, _>>(),
-        "fee": s.fee.map(|(a, v)| json!({ "asset": a.to_string(), "value": v.to_string() })),
-        "feeCovered": s.fee_covered,
-        "otherIssuances": s.other_issuances,
+        "coversAllOutputs": s.covers_all_outputs,
+        "fees": s.fees.iter().map(|(a, v)| json!({ "asset": a.to_string(), "value": v.to_string() })).collect::<Vec<_>>(),
+        "coversAllInputs": s.covers_all_inputs,
+        "issuances": s.issuances.iter().map(|i| json!({
+            "index": i.index,
+            "asset": i.asset.to_string(),
+            "amount": i.amount.map(|v| v.to_string()),
+            "token": i.token.to_string(),
+            "tokenAmount": i.token_amount.map(|v| v.to_string()),
+            "reissuance": i.reissuance,
+        })).collect::<Vec<_>>(),
     })
 }
 

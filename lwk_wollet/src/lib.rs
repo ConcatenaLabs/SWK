@@ -221,7 +221,10 @@ pub use crate::seqob_covenant::{
     maker_payout_program, CovenantFillPlan, CovenantInput, CovenantRefundInput, CovenantRefundPlan,
     FillCredit, FillRemainder, TakerFundingInput,
 };
-pub use crate::signing_scope::{strip_key_origins, ScopeOutput, ScopeRefusal, SignedCoin, SigningScope};
+pub use crate::signing_scope::{
+    strip_key_origins, RelativeLock, ScopeIssuance, ScopeOutput, ScopeRefusal, SignedCoin,
+    SigningScope,
+};
 #[cfg(feature = "sequentia")]
 pub use crate::seqdex_swap::{SeqdexSwapRequest, SeqdexSwapRequestOpts, SeqdexUnblindedInput};
 #[cfg(feature = "sequentia")]

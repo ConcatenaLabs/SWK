@@ -14,6 +14,11 @@
 //!   asset and amount; a segwit v0 signature commits to a coin's value but not its asset, so the
 //!   PSET's word for the asset is never taken), and the wallet's own scripts.
 //!
+//! What it states is only what the signatures commit to: every output and every input's issuance
+//! only when every signature covers them (`all`), otherwise the one output each covers; every fee
+//! output among those, totalled per asset (an output with no script is a fee and must be
+//! explicit); each signed input's sequence and the relative lock it sets; the lock time.
+//!
 //! An output counts as received only when its script is the wallet's and its asset and amount are
 //! explicit. A blinded output to the wallet's script is reported as hidden and not counted: opening
 //! it takes its range proof, which no signature covers, so whoever completes the transaction can
@@ -71,6 +76,10 @@ pub enum ScopeRefusal {
     #[error("input {0} claims the wallet's coin is a peg-in")]
     Pegin(usize),
 
+    /// A fee output the signatures cover is not explicit
+    #[error("output {0} is a fee whose asset or amount is not explicit")]
+    FeeNotExplicit(usize),
+
     /// A signature hash type outside the rule
     #[error("{0}")]
     Sighash(lwk_common::SighashRefusal),
@@ -86,6 +95,7 @@ impl ScopeRefusal {
             Self::WitnessUtxoMismatch(_) => "witness-utxo-mismatch",
             Self::Issuance(_) => "issuance-on-own-coin",
             Self::Pegin(_) => "pegin-on-own-coin",
+            Self::FeeNotExplicit(_) => "fee-not-explicit",
             Self::Sighash(r) => r.code(),
         }
     }
@@ -95,7 +105,8 @@ impl ScopeRefusal {
             Self::NotHeld(i)
             | Self::WitnessUtxoMismatch(i)
             | Self::Issuance(i)
-            | Self::Pegin(i) => Some(*i),
+            | Self::Pegin(i)
+            | Self::FeeNotExplicit(i) => Some(*i),
             Self::Sighash(r) => Some(r.input()),
             Self::Unreadable | Self::NoOwnInput => None,
         }
@@ -128,6 +139,38 @@ pub struct SignedCoin {
     pub output: Option<usize>,
     /// The signature covers only this input (anyonecanpay)
     pub this_input_only: bool,
+    /// The input's sequence, which every signature on it commits to
+    pub sequence: u32,
+    /// The relative lock that sequence sets (a transaction of version 2 or more), if any: the
+    /// transaction cannot confirm until that long after this coin confirmed
+    pub relative_lock: Option<RelativeLock>,
+}
+
+/// A relative lock on an input (BIP68).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RelativeLock {
+    /// So many blocks after the coin confirmed
+    Blocks(u16),
+    /// So many seconds (a multiple of 512) after the coin confirmed
+    Seconds(u32),
+}
+
+/// An issuance on an input that is not the wallet's, when every signature covers it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ScopeIssuance {
+    /// The input's index
+    pub index: usize,
+    /// The asset it creates
+    pub asset: AssetId,
+    /// How much of it, when explicit
+    pub amount: Option<u64>,
+    /// Its reissuance token
+    pub token: AssetId,
+    /// How much of the token, when explicit (0: none)
+    pub token_amount: Option<u64>,
+    /// A reissuance of an asset that exists, not a new asset
+    pub reissuance: bool,
 }
 
 /// One output of the transaction as signed.
@@ -167,12 +210,17 @@ pub struct SigningScope {
     /// given, and the wallet's own explicit outputs among `covered` received. Whatever the wallet's
     /// coins pay of the fee is in it.
     pub balance: BTreeMap<AssetId, i64>,
-    /// The fee output's asset and amount, when every signature covers it and it is explicit
-    pub fee: Option<(AssetId, u64)>,
-    /// Every signature covers the fee output
-    pub fee_covered: bool,
-    /// Inputs that are not the wallet's and issue an asset
-    pub other_issuances: Vec<usize>,
+    /// Every one of the wallet's signatures covers every output
+    pub covers_all_outputs: bool,
+    /// The fee outputs every signature covers, totalled per asset (each must be explicit). When
+    /// [`SigningScope::covers_all_outputs`] it is the whole fee; otherwise whoever completes the
+    /// transaction can add more.
+    pub fees: BTreeMap<AssetId, u64>,
+    /// Every one of the wallet's signatures covers every input (none is anyonecanpay)
+    pub covers_all_inputs: bool,
+    /// The issuances of inputs that are not the wallet's, when every signature covers every
+    /// input; empty otherwise, since a signature that leaves the other inputs free commits to none
+    pub issuances: Vec<ScopeIssuance>,
     /// The reading as one string: [`SigningScope::signed_txid`] and each signed coin
     pub digest: String,
 }
@@ -206,6 +254,19 @@ fn signed_txid(tx: &Transaction) -> Txid {
     t.txid()
 }
 
+/// The relative lock a sequence sets on an input of a transaction of `version` (BIP68), if any.
+fn relative_lock(version: u32, sequence: elements::Sequence) -> Option<RelativeLock> {
+    if version < 2 || !sequence.is_relative_lock_time() {
+        return None;
+    }
+    let n = (sequence.to_consensus_u32() & 0xffff) as u16;
+    Some(if sequence.is_time_locked() {
+        RelativeLock::Seconds(u32::from(n) * 512)
+    } else {
+        RelativeLock::Blocks(n)
+    })
+}
+
 impl Wollet {
     /// What this wallet's signatures over `pset` would commit it to (module documentation), or why
     /// it signs nothing. `allowed` lists the hash types besides `all` the caller accepts (0x03,
@@ -226,7 +287,7 @@ impl Wollet {
         let n_out = tx.output.len();
 
         let mut signed = vec![];
-        let mut other_issuances = vec![];
+        let mut issuances = vec![];
         for (i, txin) in tx.input.iter().enumerate() {
             let psetin = &pset.inputs()[i];
             let Some(utxo) = utxos.get(&txin.previous_output) else {
@@ -241,7 +302,21 @@ impl Wollet {
                     return Err(ScopeRefusal::NotHeld(i));
                 }
                 if txin.has_issuance() {
-                    other_issuances.push(i);
+                    let (asset, token) = txin.issuance_ids();
+                    let explicit = |v: Value| match v {
+                        Value::Explicit(x) => Some(x),
+                        Value::Null => Some(0),
+                        _ => None,
+                    };
+                    issuances.push(ScopeIssuance {
+                        index: i,
+                        asset,
+                        amount: explicit(txin.asset_issuance.amount),
+                        token,
+                        token_amount: explicit(txin.asset_issuance.inflation_keys),
+                        reissuance: txin.asset_issuance.asset_blinding_nonce
+                            != elements::secp256k1_zkp::ZERO_TWEAK,
+                    });
                 }
                 continue;
             };
@@ -278,6 +353,8 @@ impl Wollet {
                 sighash_name: lwk_common::sighash_type_name(t),
                 output: ((t & 0x1f) == 0x03).then_some(i),
                 this_input_only: t & 0x80 != 0,
+                sequence: txin.sequence.to_consensus_u32(),
+                relative_lock: relative_lock(tx.version, txin.sequence),
             });
         }
         if signed.is_empty() {
@@ -286,7 +363,9 @@ impl Wollet {
 
         let mut outputs = vec![];
         for (n, o) in tx.output.iter().enumerate() {
-            let fee = o.is_fee();
+            // Every output with an empty script is a fee output, explicit or not: a blinded one is
+            // refused below rather than read as paid away.
+            let fee = o.script_pubkey.is_empty();
             let ours = !fee && mine_script(&o.script_pubkey);
             let (asset, value) = match (o.asset, o.value) {
                 (Asset::Explicit(a), Value::Explicit(v)) => (Some(a), Some(v)),
@@ -320,15 +399,22 @@ impl Wollet {
             }
         }
         balance.retain(|_, v| *v != 0);
-        let fee_at = outputs.iter().position(|o| o.fee);
-        let fee_covered = fee_at.map(|f| covered.contains(&f)).unwrap_or(false);
-        let fee = match fee_at {
-            Some(f) if fee_covered => match (outputs[f].asset, outputs[f].value) {
-                (Some(a), Some(v)) => Some((a, v)),
-                _ => None,
-            },
-            _ => None,
-        };
+        let covers_all_outputs = covered.len() == n_out;
+        let mut fees: BTreeMap<AssetId, u64> = BTreeMap::new();
+        for &n in &covered {
+            let o = &outputs[n];
+            if !o.fee {
+                continue;
+            }
+            match (o.asset, o.value) {
+                (Some(a), Some(v)) => *fees.entry(a).or_default() += v,
+                _ => return Err(ScopeRefusal::FeeNotExplicit(n)),
+            }
+        }
+        let covers_all_inputs = signed.iter().all(|s| !s.this_input_only);
+        if !covers_all_inputs {
+            issuances.clear();
+        }
         let signed_txid = signed_txid(&tx);
         let digest = SigningScope::compute_digest(&signed_txid, &signed);
         Ok(SigningScope {
@@ -338,9 +424,10 @@ impl Wollet {
             outputs,
             covered,
             balance,
-            fee,
-            fee_covered,
-            other_issuances,
+            covers_all_outputs,
+            fees,
+            covers_all_inputs,
+            issuances,
             digest,
         })
     }
@@ -415,18 +502,27 @@ pub fn strip_key_origins(pset: &mut PartiallySignedTransaction) {
     }
 }
 
-#[cfg(test)]
+// These tests hold the wallet's coin in the clear, which the wallet counts as its own only with the
+// `sequentia` feature (explicit outputs as wallet funds). The kit's CI runs them through
+// `cargo test --lib` at the workspace root, where the wasm crate turns that feature on for this
+// one; `cargo test -p lwk_wollet --lib` alone does not build them, and says so by not listing
+// them. Run them alone with `cargo test -p lwk_wollet --lib --features sequentia signing_scope`.
+#[cfg(all(test, feature = "sequentia"))]
 mod tests {
+    use std::collections::BTreeMap;
     use std::sync::Arc;
 
     use elements::bitcoin::bip32::ChildNumber;
     use elements::confidential::{self, AssetBlindingFactor, ValueBlindingFactor};
     use elements::hashes::Hash;
-    use elements::pset::PartiallySignedTransaction;
+    use elements::pset::{raw, PartiallySignedTransaction, PsbtSighashType};
     use elements::secp256k1_zkp::{Generator, PedersenCommitment, RangeProof, SurjectionProof};
-    use elements::{AssetId, OutPoint, Script, Transaction, TxIn, TxOut, TxOutSecrets, Txid};
+    use elements::{
+        AssetId, AssetIssuance, OutPoint, Script, Sequence, Transaction, TxIn, TxOut, TxOutSecrets,
+        Txid,
+    };
 
-    use super::ScopeRefusal;
+    use super::{RelativeLock, ScopeRefusal};
     use crate::clients::LastUnused;
     use crate::descriptor::Chain;
     use crate::update::{default_blockheader, DownloadTxResult, Update};
@@ -435,6 +531,25 @@ mod tests {
     // A slip77 descriptor, so outputs can be blinded to the wallet's own key.
     const DESC: &str = "ct(slip77(ac53739ddde9fdf6bba3dbc51e989b09aa8c9cdce7b7d7eddd49cec86ddf71f7),elwpkh([93970d14/84'/1'/0']tpubDC3BrFCCjXq4jAceV8k6UACxDDJCFb1eb7R7BiKYUGZdNagEhNfJoYtUrRdci9JFs1meiGGModvmNm8PrqkrEjJ6mpt6gA1DRNU8vu7GqXH/<0;1>/*))#u0y4axgs";
     const GOLD: [u8; 32] = [0x11; 32];
+    const USDX: [u8; 32] = [0x33; 32];
+    const OTHER: [u8; 22] = [
+        0x00, 0x14, 0x77, 0x77, 0x77, 0x77, 0x77, 0x77, 0x77, 0x77, 0x77, 0x77, 0x77, 0x77, 0x77,
+        0x77, 0x77, 0x77, 0x77, 0x77, 0x77, 0x77,
+    ];
+
+    fn gold() -> AssetId {
+        AssetId::from_slice(&GOLD).unwrap()
+    }
+
+    fn explicit(script: Script, asset: AssetId, value: u64) -> TxOut {
+        TxOut {
+            asset: confidential::Asset::Explicit(asset),
+            value: confidential::Value::Explicit(value),
+            nonce: confidential::Nonce::Null,
+            script_pubkey: script,
+            witness: Default::default(),
+        }
+    }
 
     /// A wallet that knows its first receive and change scripts and holds one explicit coin of
     /// 10 GOLD at its address 0.
@@ -474,13 +589,11 @@ mod tests {
             last_unused: LastUnused::default(),
         })
         .unwrap();
-        let coin = TxOut {
-            asset: confidential::Asset::Explicit(AssetId::from_slice(&GOLD).unwrap()),
-            value: confidential::Value::Explicit(1_000_000_000),
-            nonce: confidential::Nonce::Null,
-            script_pubkey: w.address(Some(0)).unwrap().address().script_pubkey(),
-            witness: Default::default(),
-        };
+        let coin = explicit(
+            w.address(Some(0)).unwrap().address().script_pubkey(),
+            gold(),
+            1_000_000_000,
+        );
         let tx = Transaction {
             version: 2,
             lock_time: elements::LockTime::ZERO,
@@ -495,22 +608,13 @@ mod tests {
         (w, op, coin)
     }
 
-    /// The wallet's coin at input 0, another wallet's coin at input 1; out 0 explicit to another
-    /// wallet, out 1 blinded to the wallet's own address 1 (its change), out 2 blinded to another
-    /// wallet, out 3 explicit to the wallet, out 4 the fee.
+    /// The wallet's coin at input 0; at input 1 another party's coin that issues 50 units, with an
+    /// issuance proof and a peg-in witness on it. Out 0 explicit to another party, out 1 blinded to
+    /// the wallet's own address 1 (its change), out 2 blinded to another party, out 3 explicit to
+    /// the wallet, out 4 and out 5 two fee outputs in GOLD, out 6 a fee output in USDX.
     fn site_pset(w: &Wollet, op: OutPoint, coin: &TxOut) -> PartiallySignedTransaction {
-        let gold = AssetId::from_slice(&GOLD).unwrap();
-        let other = Script::from(vec![
-            0x00, 0x14, 0x77, 0x77, 0x77, 0x77, 0x77, 0x77, 0x77, 0x77, 0x77, 0x77, 0x77, 0x77,
-            0x77, 0x77, 0x77, 0x77, 0x77, 0x77, 0x77, 0x77,
-        ]);
-        let explicit = |script: Script, value: u64| TxOut {
-            asset: confidential::Asset::Explicit(gold),
-            value: confidential::Value::Explicit(value),
-            nonce: confidential::Nonce::Null,
-            script_pubkey: script,
-            witness: Default::default(),
-        };
+        let gold = gold();
+        let other = Script::from(OTHER.to_vec());
         let spent = [TxOutSecrets::new(
             gold,
             AssetBlindingFactor::zero(),
@@ -522,24 +626,34 @@ mod tests {
             &mut rand::thread_rng(),
             &EC,
             600_000_000,
+            mine.clone(),
+            gold,
+            &spent,
+        )
+        .unwrap()
+        .0;
+        let mut theirs_blinded = TxOut::new_not_last_confidential(
+            &mut rand::thread_rng(),
+            &EC,
+            99_700_000,
             mine,
             gold,
             &spent,
         )
         .unwrap()
         .0;
-        let theirs = w.address(Some(1)).unwrap().address().clone();
-        let mut theirs_blinded = TxOut::new_not_last_confidential(
-            &mut rand::thread_rng(),
-            &EC,
-            99_900_000,
-            theirs,
-            gold,
-            &spent,
-        )
-        .unwrap()
-        .0;
         theirs_blinded.script_pubkey = other.clone();
+        // A real range proof, to stand as the issuing input's issuance proof.
+        let change_proof = change.witness.rangeproof.clone();
+        let issuing = TxIn {
+            previous_output: OutPoint::new(Txid::from_byte_array([9; 32]), 3),
+            asset_issuance: AssetIssuance {
+                asset_entropy: [5; 32],
+                amount: confidential::Value::Explicit(50),
+                ..AssetIssuance::null()
+            },
+            ..Default::default()
+        };
         let tx = Transaction {
             version: 2,
             lock_time: elements::LockTime::ZERO,
@@ -548,32 +662,47 @@ mod tests {
                     previous_output: op,
                     ..Default::default()
                 },
-                TxIn {
-                    previous_output: OutPoint::new(Txid::from_byte_array([9; 32]), 3),
-                    ..Default::default()
-                },
+                issuing,
             ],
             output: vec![
-                explicit(other.clone(), 300_000_000),
+                explicit(other.clone(), gold, 300_000_000),
                 change,
                 theirs_blinded,
-                explicit(w.address(Some(0)).unwrap().address().script_pubkey(), 100),
-                TxOut::new_fee(99_900, gold),
+                explicit(
+                    w.address(Some(0)).unwrap().address().script_pubkey(),
+                    gold,
+                    100,
+                ),
+                TxOut::new_fee(100_000, gold),
+                TxOut::new_fee(200_000, gold),
+                TxOut::new_fee(7, AssetId::from_slice(&USDX).unwrap()),
             ],
         };
         let mut pset = PartiallySignedTransaction::from_tx(tx);
         pset.inputs_mut()[0].witness_utxo = Some(coin.clone());
-        pset.inputs_mut()[1].witness_utxo = Some(explicit(other, 5));
+        let i1 = &mut pset.inputs_mut()[1];
+        i1.witness_utxo = Some(explicit(other, gold, 5));
+        i1.issuance_value_rangeproof = change_proof;
+        i1.pegin_witness = Some(vec![vec![0xaa; 4], vec![0xbb; 2]]);
         pset
     }
 
-    /// Every witness of `pset`, and every PSET field the signature hash does not reach, set by `f`.
+    /// Every witness of `pset`, and every PSET field the signature hash does not reach, set by `f`:
+    /// script_sigs and script witnesses, issuance and peg-in witnesses, range, surjection and blind
+    /// proofs, explicit amounts beside commitments, output blinding keys, the non-witness coin data,
+    /// other inputs' coin data, partial signatures, unknown and proprietary fields.
     fn mutate(
         pset: &PartiallySignedTransaction,
         f: impl Fn(&mut Vec<u8>),
     ) -> PartiallySignedTransaction {
         let mut p = pset.clone();
-        for i in p.inputs_mut() {
+        let other_tx = Transaction {
+            version: 2,
+            lock_time: elements::LockTime::ZERO,
+            input: vec![],
+            output: vec![explicit(Script::from(vec![0x51]), gold(), 1)],
+        };
+        for (n, i) in p.inputs_mut().iter_mut().enumerate() {
             let mut b = i
                 .final_script_sig
                 .clone()
@@ -586,11 +715,58 @@ mod tests {
                 f(&mut v);
                 v
             }]);
-            i.issuance_value_rangeproof = None;
+            let mut rp = i
+                .issuance_value_rangeproof
+                .as_ref()
+                .map(|r| r.serialize())
+                .unwrap_or_default();
+            f(&mut rp);
+            i.issuance_value_rangeproof = RangeProof::from_slice(&rp).ok().map(Box::new);
             i.issuance_keys_rangeproof = None;
+            i.pegin_witness = Some(vec![{
+                let mut v = vec![0xcc; 3];
+                f(&mut v);
+                v
+            }]);
+            i.non_witness_utxo = Some(other_tx.clone());
             i.partial_sigs.clear();
+            let mut u = vec![9, 9];
+            f(&mut u);
+            i.unknown.insert(
+                raw::Key {
+                    type_value: 0xf0,
+                    key: u.clone(),
+                },
+                u.clone(),
+            );
+            i.proprietary.insert(
+                raw::ProprietaryKey {
+                    prefix: b"sg".to_vec(),
+                    subtype: 7,
+                    key: u.clone(),
+                },
+                u,
+            );
+            if n != 0 {
+                // Another party's coin data: neither shown nor hashed by the wallet's signature.
+                i.witness_utxo = Some(explicit(Script::from(vec![0x52]), gold(), 12_345));
+            }
         }
         for o in p.outputs_mut() {
+            o.blinding_key = Some(
+                "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
+                    .parse()
+                    .unwrap(),
+            );
+            let mut u = vec![8];
+            f(&mut u);
+            o.unknown.insert(
+                raw::Key {
+                    type_value: 0xf1,
+                    key: u.clone(),
+                },
+                u,
+            );
             if o.amount_comm.is_some() {
                 // An explicit amount beside a commitment, and proofs that open nothing or another way.
                 o.amount = Some(123_456);
@@ -616,26 +792,29 @@ mod tests {
         p
     }
 
-    /// The reading is the same with every witness removed or replaced, and with every PSET field
-    /// outside the signature hash changed: nothing in it, its digest included, comes from them.
+    /// The reading is the same with every witness and every PSET field outside the signature hash
+    /// removed or replaced (the list on [`mutate`]): nothing in it, its digest included, comes
+    /// from them.
     #[test]
     fn the_reading_is_the_same_whatever_the_witnesses() {
         let (w, op, coin) = funded();
         let pset = site_pset(&w, op, &coin);
         let reading = w.signing_scope(&pset, &[]).unwrap();
         // What it reads: the wallet's coin given, its explicit 100 received, its blinded change
-        // hidden and not counted.
-        let gold = AssetId::from_slice(&GOLD).unwrap();
+        // hidden and not counted, the other coin's issuance under a signature that covers it.
+        let gold = gold();
         assert_eq!(reading.balance.get(&gold), Some(&(100 - 1_000_000_000)));
         assert!(reading.outputs[1].hidden_to_wallet && !reading.outputs[1].mine);
         assert!(!reading.outputs[2].hidden_to_wallet && !reading.outputs[2].mine);
         assert!(reading.outputs[3].mine);
-        assert_eq!(reading.fee, Some((gold, 99_900)));
-        for (what, f) in [
-            (
-                "removed",
-                Box::new(|b: &mut Vec<u8>| b.clear()) as Box<dyn Fn(&mut Vec<u8>)>,
-            ),
+        assert_eq!(reading.issuances.len(), 1);
+        assert_eq!(
+            (reading.issuances[0].index, reading.issuances[0].amount),
+            (1, Some(50))
+        );
+        type Mutation = Box<dyn Fn(&mut Vec<u8>)>;
+        let mutations: [(&str, Mutation); 2] = [
+            ("removed", Box::new(|b: &mut Vec<u8>| b.clear())),
             (
                 "replaced",
                 Box::new(|b: &mut Vec<u8>| {
@@ -643,7 +822,8 @@ mod tests {
                     b.push(0x51)
                 }),
             ),
-        ] {
+        ];
+        for (what, f) in mutations {
             assert_eq!(
                 w.signing_scope(&mutate(&pset, f), &[]).unwrap(),
                 reading,
@@ -660,6 +840,70 @@ mod tests {
         assert_ne!(w.signing_scope(&other, &[]).unwrap().digest, reading.digest);
     }
 
+    /// Every fee output is read and totalled per asset; under a signature that covers one output,
+    /// only that output's fee, if it is one.
+    #[test]
+    fn every_fee_output_is_totalled_per_asset() {
+        let (w, op, coin) = funded();
+        let pset = site_pset(&w, op, &coin);
+        let r = w.signing_scope(&pset, &[]).unwrap();
+        assert!(r.covers_all_outputs);
+        let want: BTreeMap<AssetId, u64> =
+            [(gold(), 300_000), (AssetId::from_slice(&USDX).unwrap(), 7)]
+                .into_iter()
+                .collect();
+        assert_eq!(r.fees, want);
+        let mut p = pset.clone();
+        p.inputs_mut()[0].sighash_type = Some(PsbtSighashType::from_u32(0x83));
+        let r = w.signing_scope(&p, &[0x83]).unwrap();
+        assert!(!r.covers_all_outputs);
+        assert!(r.fees.is_empty(), "output 0 is no fee");
+        // A blinded output with no script is a fee the wallet cannot read: refused.
+        let mut p = pset.clone();
+        p.outputs_mut()[5].amount_comm = Some(PedersenCommitment::new_unblinded(
+            &EC,
+            200_000,
+            Generator::new_unblinded(&EC, gold().into_tag()),
+        ));
+        let e = w.signing_scope(&p, &[]).unwrap_err();
+        assert_eq!((e.code(), e.input()), ("fee-not-explicit", Some(5)));
+    }
+
+    /// Another input's issuance is stated only when every signature covers every input.
+    #[test]
+    fn an_issuance_is_shown_only_under_a_signature_that_covers_it() {
+        let (w, op, coin) = funded();
+        let pset = site_pset(&w, op, &coin);
+        let r = w.signing_scope(&pset, &[]).unwrap();
+        assert!(r.covers_all_inputs);
+        assert_eq!(r.issuances.len(), 1);
+        let mut p = pset.clone();
+        p.inputs_mut()[0].sighash_type = Some(PsbtSighashType::from_u32(0x81));
+        let r = w.signing_scope(&p, &[0x81]).unwrap();
+        assert!(!r.covers_all_inputs);
+        assert!(r.issuances.is_empty());
+    }
+
+    /// The signed input's sequence is read, and a relative lock is reported.
+    #[test]
+    fn a_relative_lock_is_read() {
+        let (w, op, coin) = funded();
+        let with = |version: u32, sequence: u32| {
+            let mut p = site_pset(&w, op, &coin);
+            p.global.tx_data.version = version;
+            p.inputs_mut()[0].sequence = Some(Sequence::from_consensus(sequence));
+            let r = w.signing_scope(&p, &[]).unwrap();
+            (r.signed[0].sequence, r.signed[0].relative_lock)
+        };
+        assert_eq!(
+            with(2, 0x0040_000a),
+            (0x0040_000a, Some(RelativeLock::Seconds(5120)))
+        );
+        assert_eq!(with(2, 10), (10, Some(RelativeLock::Blocks(10))));
+        assert_eq!(with(1, 10), (10, None), "version 1 has no relative locks");
+        assert_eq!(with(2, 0xffff_fffe), (0xffff_fffe, None));
+    }
+
     #[test]
     fn refusals_carry_codes() {
         let (w, op, coin) = funded();
@@ -670,7 +914,7 @@ mod tests {
         let r = w.signing_scope(&pset, &[]).unwrap_err();
         assert_eq!((r.code(), r.input()), ("witness-utxo-mismatch", Some(0)));
         let mut pset = site_pset(&w, op, &coin);
-        pset.inputs_mut()[0].sighash_type = Some(elements::pset::PsbtSighashType::from_u32(0x83));
+        pset.inputs_mut()[0].sighash_type = Some(PsbtSighashType::from_u32(0x83));
         let r = w.signing_scope(&pset, &[]).unwrap_err();
         assert_eq!((r.code(), r.sighash()), ("sighash-not-allowed", Some(0x83)));
         assert_eq!(
