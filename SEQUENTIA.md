@@ -213,10 +213,26 @@ Changes by file:
 - `src/wollet.rs`, `src/pset_create.rs`, `src/update.rs` (feature `sequentia`):
   explicit (non-confidential) outputs are first-class wallet funds: they count
   in balance, coin selection, and history; wallet inputs may be explicit;
-  change is sent unblinded unless the wallet holds any confidential UTXO
-  (Elements requires at least one blinded output to balance a blinded input,
-  and coin selection may pick one). Also
+  change is sent unblinded unless the transaction spends a confidential coin
+  (Elements requires at least one blinded output to balance a blinded input).
+  Also
   `Wollet::explicit_utxos()` and a valid zero anchor in the placeholder header.
+- `src/tx_builder.rs`: coin selection. For each asset a send takes only the
+  coins it needs, explicit before confidential and the larger first; for the
+  asset that pays the fee it weighs the transaction and takes the next coin
+  while the fee is not covered. Upstream spends every coin of the policy
+  asset in every send. `drain_lbtc_wallet` still spends every policy coin.
+  Change at or below 294 atoms of the policy asset (or their value in the fee
+  asset) is added to the fee rather than returned as dust, and the shortfall
+  `InsufficientFunds` reports includes the fee, so a send of the balance less
+  that shortfall (a Max) builds with no change output. A transaction that
+  spends a confidential coin whose blinding factors do not cancel, and would
+  otherwise have every output in the clear (a drain to an unconfidential
+  address, a Max), gets a blinded bare `OP_RETURN` of one atom of the fee's
+  asset, without which the node refuses it with `bad-txns-in-ne-out`; the
+  range proofs the kit makes prove at least one atom, where the node's own
+  wallet adds the same output at zero. `tests/sequentia_drain.rs` checks each
+  of these against a `sequentiad` (needs `SEQUENTIAD_EXEC`).
 - `src/update.rs`, `src/cache.rs`: `Wollet::apply_transaction()` (wasm
   `applyTransaction`) never makes spendable an output that a transaction the
   wallet holds, confirmed or not, already spends, and applying a transaction
