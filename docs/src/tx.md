@@ -27,6 +27,15 @@ LWK allows to construct complex transactions, here there are few examples
 * [Send all LBTC](sendall.md)
 * [Issuance](issuance.md), [reissuance](reissuance.md), [burn](burn.md)
 
+## How the Builder Chooses Coins
+Unless the caller lists the coins to spend (`TxBuilder::set_wallet_utxos()`) or drains the policy asset, the builder takes, for each asset the transaction moves, only the coins it needs: explicit coins before confidential ones, so that a transparent wallet stays transparent, and within each the larger first, so that a send spends as few coins as it can. For the asset that pays the fee, it takes coins until the amount is covered, weighs the transaction, and takes the next coin while the fee is not covered.
+
+Change goes back to the wallet in the clear unless the transaction spends a confidential coin. Change at or below 294 atoms of the policy asset (or their value in the fee asset) would be refused by a node as dust, so it is added to the fee and no change output is made.
+
+When the wallet does not hold enough, `finish()` fails with `Error::InsufficientFunds`, whose `missing_sats` is the shortfall with the fee included. A send of the whole balance less that shortfall is the largest the wallet can make (a "Max"): it has no change output, and the fee it pays is the shortfall.
+
+A transaction that spends a confidential coin needs a blinded output to carry that coin's blinding factors, unless they cancel (as for a coin that was the only blinded output of a transaction with explicit inputs). When every output would otherwise be in the clear, such as a drain to an unconfidential address or a Max whose change was folded into the fee, the builder adds a blinded bare `OP_RETURN` holding one atom of the fee's asset. Without it a node refuses the transaction with `bad-txns-in-ne-out`.
+
 ## Construct the Transaction (PSET)
 Once you set all the desired options to the `TxBuilder`.
 You can construct the transaction calling `TxBuilder::finish()`.
