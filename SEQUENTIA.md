@@ -253,10 +253,12 @@ Changes by file:
   (script, asset, amount, nonce) is refused (`InputNotAsRecorded`). An input on
   any script the wallet holds, the key's included, whose coin is not in its
   records yet is refused (`InputNotInRecords`: update and try again), and so is
-  any input the records do not hold that carries a key origin under the
-  wallet's master key, whatever script it is presented under, since the signer
-  signs by origin; the wallet's own builds put its origin only on coins it
-  holds. An output
+  any input the records do not hold that carries one of the wallet's keys in
+  its key origins, recognised by its fingerprint or by the key itself whatever
+  fingerprint is written beside it, under any script, since a signer signs by
+  origin; the wallet's own builds put its origin only on coins it holds. A
+  peg-in, and an issuance or reissuance with a hidden amount or token amount,
+  are refused whether or not the wallet holds the coin. An output
   to the wallet's script that it cannot open is refused too; explicit amounts
   are read as they are (`lwk_common::pset_balance_with`). A store of updates saved by a wallet
   without the key replays, update by update, into a wallet with it, and a store

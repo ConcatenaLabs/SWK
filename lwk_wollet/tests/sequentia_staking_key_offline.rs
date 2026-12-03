@@ -1030,3 +1030,119 @@ fn the_wallets_own_builds_are_read() {
         .unwrap_or_else(|e| panic!("the drain: {e}"));
     assert!(signer.sign(&mut drain).unwrap() > 0);
 }
+
+/// Every refusal the reading makes for an input whose coin the wallet does not
+/// hold holds for one whose coin it does: a peg-in, and an issuance or
+/// reissuance whose amount or token amount is hidden (a signature commits to
+/// them while the reading cannot say what they are). At a held descriptor coin
+/// and a held staking-key coin (refused, by the same refusal, and refused by
+/// the signing-approval reading too), and at a coin paid to the wallet's
+/// address but not scanned yet (refused); each with the key origins the wallet
+/// adds and without.
+#[test]
+fn every_refusal_holds_for_a_held_coin_as_for_an_unheld_one() {
+    use elements::confidential::{Value, ValueBlindingFactor};
+    use elements::secp256k1_zkp::{Generator, Secp256k1, Tweak, ZERO_TWEAK};
+
+    let (_, desc, key) = parts();
+    let mut wollet = keyed(&desc, &key);
+    let mut chain = Mock::at(1);
+    let a0 = wollet.address(Some(0)).unwrap().address().script_pubkey();
+    let a1 = wollet.address(Some(1)).unwrap().address().script_pubkey();
+    let held_desc = tx(vec![foreign(51)], vec![explicit(100_000, a0)]);
+    let held_key = tx(vec![foreign(52)], vec![explicit(100_000, key_script(&key))]);
+    chain.confirm(&held_desc, 2);
+    chain.confirm(&held_key, 3);
+    wollet
+        .apply_update(chain.full_scan(&wollet).unwrap().unwrap())
+        .unwrap();
+    let unheld = tx(vec![foreign(53)], vec![explicit(100_000, a1)]);
+
+    let secp = Secp256k1::new();
+    let hidden = Value::new_confidential(
+        &secp,
+        1_000_000,
+        Generator::new_unblinded(&secp, asset().into_tag()),
+        ValueBlindingFactor::from_slice(&[3; 32]).unwrap(),
+    )
+    .commitment()
+    .unwrap();
+    let issue = |i: &mut Input| {
+        i.issuance_asset_entropy = Some([0; 32]);
+        i.issuance_blinding_nonce = Some(ZERO_TWEAK);
+        i.issuance_value_amount = Some(1_000_000);
+    };
+    type Defect = Box<dyn Fn(&mut Input)>;
+    let defects: Vec<(&str, Defect, &str)> = vec![
+        (
+            "a peg-in",
+            Box::new(|i: &mut Input| i.previous_output_index |= 1 << 30),
+            "pegin",
+        ),
+        (
+            "an issuance with a hidden amount",
+            Box::new(move |i: &mut Input| {
+                issue(i);
+                i.issuance_value_comm = Some(hidden);
+            }),
+            "blinded issuance",
+        ),
+        (
+            "an issuance with a hidden token amount",
+            Box::new(move |i: &mut Input| {
+                issue(i);
+                i.issuance_inflation_keys = Some(1);
+                i.issuance_inflation_keys_comm = Some(hidden);
+            }),
+            "blinded issuance",
+        ),
+        (
+            "a reissuance with a hidden amount",
+            Box::new(move |i: &mut Input| {
+                issue(i);
+                i.issuance_blinding_nonce = Some(Tweak::from_slice(&[1; 32]).unwrap());
+                i.issuance_value_comm = Some(hidden);
+            }),
+            "blinded issuance",
+        ),
+    ];
+    let coins = [
+        ("a held descriptor coin", &held_desc, true),
+        ("a held staking-key coin", &held_key, true),
+        ("a coin paid to the wallet, not scanned yet", &unheld, false),
+    ];
+    let mut broken = vec![];
+    for (coin_name, paying, held) in coins {
+        for (defect_name, defect, words) in &defects {
+            for with_origins in [false, true] {
+                let mut pset = PartiallySignedTransaction::new_v2();
+                let mut input = Input::from_prevout(OutPoint::new(paying.txid(), 0));
+                input.witness_utxo = Some(paying.output[0].clone());
+                pset.add_input(input);
+                pset.add_output(Output::new_explicit(
+                    Script::from(vec![0x51]),
+                    99_000,
+                    asset(),
+                    None,
+                ));
+                pset.add_output(Output::new_explicit(Script::new(), 1_000, asset(), None));
+                if with_origins {
+                    wollet.add_details(&mut pset).unwrap();
+                }
+                defect(&mut pset.inputs_mut()[0]);
+                let what = format!("{coin_name}, {defect_name}, origins {with_origins}");
+                match wollet.get_details(&pset) {
+                    Ok(d) => broken.push(format!("{what}: read {:?}", d.balance.balances)),
+                    Err(e) if held && !e.to_string().contains(words) => {
+                        broken.push(format!("{what}: refused otherwise: {e}"))
+                    }
+                    Err(_) => {}
+                }
+                if held && wollet.signing_scope(&pset, &[]).is_ok() {
+                    broken.push(format!("{what}: the signing-approval reading took it"));
+                }
+            }
+        }
+    }
+    assert!(broken.is_empty(), "{broken:#?}");
+}

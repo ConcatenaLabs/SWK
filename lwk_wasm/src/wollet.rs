@@ -336,9 +336,12 @@ impl Wollet {
     /// an input on the wallet's address spends a coin not yet scanned ("a
     /// coin at your address ... is not in this wallet's records yet: update
     /// and try again": scan, then read again), with the same words when an
-    /// input the records do not hold carries a key origin under the wallet's
-    /// master key, whatever script it is presented under, and when an output to the
-    /// wallet's script is blinded to a key it cannot open.
+    /// input the records do not hold carries one of the wallet's keys (by its
+    /// fingerprint, or by the key itself whatever fingerprint is written
+    /// beside it) under any script; for a peg-in, and for an issuance or
+    /// reissuance with a hidden amount or token amount, held coin or not; and
+    /// when an output to the wallet's script is blinded to a key it cannot
+    /// open.
     #[wasm_bindgen(js_name = psetDetails)]
     pub fn pset_details(&self, pset: &Pset) -> Result<PsetDetails, Error> {
         let pset: PartiallySignedTransaction = pset.clone().into();

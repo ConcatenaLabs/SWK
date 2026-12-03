@@ -1460,8 +1460,11 @@ impl Wollet {
     /// script the wallet holds, its staking key's included, whose coin is not
     /// in its records (a payment it has not scanned yet) is refused
     /// ([`lwk_common::Error::InputNotInRecords`]: update and try again), and
-    /// so is any input the records do not hold that carries a key origin
-    /// under the wallet's master key, whatever script it is presented under.
+    /// so is any input the records do not hold that carries one of the
+    /// wallet's keys in its key origins, recognised by its fingerprint or by
+    /// the key itself whatever fingerprint is written beside it, under any
+    /// script. A peg-in, and an issuance or reissuance with a hidden amount or
+    /// token amount, are refused whether or not the wallet holds the coin.
     /// An output to the wallet's script that it cannot open (blinded to
     /// another key) is refused too. Explicit amounts are read as they are.
     pub fn get_details(&self, pset: &PartiallySignedTransaction) -> Result<PsetDetails, Error> {

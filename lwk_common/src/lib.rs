@@ -338,8 +338,9 @@ fn is_own_xonly_key(
     own
 }
 
-/// What refuses an input of the wallet's: a peg-in, and an issuance or reissuance whose amount or
-/// token amount is hidden (its reading would be unknown, while a signature commits to it).
+/// What refuses an input of the wallet's, whether or not the wallet holds its coin in its
+/// records: a peg-in, and an issuance or reissuance whose amount or token amount is hidden (its
+/// reading would be unknown, while a signature commits to it).
 fn input_refusal(idx: usize, input: &elements::pset::Input) -> Option<Error> {
     if input.is_pegin() {
         return Some(Error::InputPeginUnsupported { idx });
@@ -407,7 +408,8 @@ pub fn pset_balance_with_scripts(
 ///   secrets), by outpoint. It is consulted first, for every input, whatever script the PSET
 ///   presents: an input spending a coin the wallet holds is the wallet's, counted at the recorded
 ///   asset and amount, and a PSET that presents that coin differently from the stored output
-///   (its script, asset, amount or nonce) is refused ([`Error::InputNotAsRecorded`]).
+///   (its script, asset, amount or nonce) is refused ([`Error::InputNotAsRecorded`]). Every
+///   other refusal an input of the wallet's meets ([`input_refusal`]) holds for it as well.
 /// - `explicit_ok`: an explicit (unblinded) input or output of the wallet's is counted at its
 ///   explicit asset and amount, as on Sequentia, where explicit is the default; otherwise it is
 ///   an error, as on Liquid.
@@ -451,8 +453,8 @@ pub fn pset_balance_with(
                     {
                         return Err(Error::InputNotAsRecorded { idx, outpoint });
                     }
-                    if input.is_pegin() {
-                        return Err(Error::InputPeginUnsupported { idx });
+                    if let Some(refusal) = input_refusal(idx, input) {
+                        return Err(refusal);
                     }
                     *balances.entry(secrets.asset).or_default() -= secrets.value as i64;
                     continue;
