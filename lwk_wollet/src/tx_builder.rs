@@ -200,10 +200,48 @@ pub(crate) fn add_input_inner(
     Ok(idx)
 }
 
-/// Change at or below this many atoms of the policy asset (or their value in the fee asset) is
-/// paid as fee instead of being returned: the node refuses an output below its dust threshold,
-/// which for a wallet's change is well under this at the default relay policy.
-const DUST_FOLD: u64 = 294;
+/// The dust relay fee a node applies by default (`DUST_RELAY_TX_FEE` in the node's
+/// `policy/policy.h`), in atoms of the policy asset per 1,000 bytes.
+const DUST_RELAY_FEE: u64 = 100;
+
+/// Whether `script` is a witness program, as the node's `CScript::IsWitnessProgram` reads it: a
+/// version opcode (`OP_0`, `OP_1`..`OP_16`) and one push of 2 to 40 bytes making up the rest.
+fn is_witness_program(script: &Script) -> bool {
+    let b = script.as_bytes();
+    if b.len() < 4 || b.len() > 42 {
+        return false;
+    }
+    let version_ok = b[0] == 0x00 || (0x51..=0x60).contains(&b[0]);
+    version_ok && b[1] as usize + 2 == b.len()
+}
+
+/// The smallest explicit value an output to `script` may carry in the asset that pays the fee
+/// before a node refuses the transaction as `dust`, at the node's default dust relay fee: the
+/// node's `GetDustThreshold` (the output's serialized size, plus the size of the input that
+/// would spend it, priced at that fee and rounded up), converted into the fee asset at `rate`
+/// as the node's `ConvertValueToAmount` does when the fee is paid in another asset. The node
+/// checks only explicit outputs of the fee's asset; a confidential value and an output of any
+/// other asset are never dust to it.
+fn dust_threshold(script: &Script, rate: Option<u64>) -> u64 {
+    let out = TxOut {
+        asset: elements::confidential::Asset::Explicit(AssetId::default()),
+        value: Value::Explicit(0),
+        nonce: Nonce::Null,
+        script_pubkey: script.clone(),
+        witness: Default::default(),
+    };
+    let spend = if is_witness_program(script) {
+        32 + 4 + 1 + 107 / 4 + 4
+    } else {
+        32 + 4 + 1 + 107 + 4
+    };
+    let size = (elements::encode::serialize(&out).len() + spend) as u64;
+    let value = (size * DUST_RELAY_FEE).div_ceil(1000).max(1);
+    match rate {
+        Some(r) => (value as u128 * 100_000_000).div_ceil(r as u128) as u64,
+        None => value,
+    }
+}
 
 fn is_confidential(s: &TxOutSecrets) -> bool {
     s.asset_bf != AssetBlindingFactor::zero() || s.value_bf != ValueBlindingFactor::zero()
@@ -229,8 +267,9 @@ fn coins_in_spending_order(
     coins
 }
 
-/// Whether the inputs' blinding sums to zero: `sum(value*abf + vbf) == 0`, so that explicit
-/// outputs alone balance their commitments.
+/// Whether the inputs' blinding, `sum(value*abf + vbf)`, is zero: explicit outputs balance their
+/// commitments on their own only then.
+#[cfg(feature = "sequentia")]
 fn blinding_cancels(inp_txout_sec: &HashMap<usize, TxOutSecrets>) -> bool {
     let inputs: Vec<_> = inp_txout_sec
         .values()
@@ -240,24 +279,70 @@ fn blinding_cancels(inp_txout_sec: &HashMap<usize, TxOutSecrets>) -> bool {
         == ValueBlindingFactor::zero()
 }
 
+/// The output that carries the inputs' blinding when no other output is blinded: a bare
+/// `OP_RETURN` of value 0 in `asset`, its value and asset committed, as the Elements wallet
+/// makes it. Its value commitment takes the whole of the inputs' blinding, so the transaction
+/// balances. The range proof states the value openly (it proves exactly 0, the smallest proof
+/// there is), which the node accepts on an unspendable output and on no other. It has no
+/// nonce, so the node does not count it as a data output. Nothing is burned, and an observer
+/// learns nothing from it that the explicit outputs do not already show.
 #[cfg(feature = "sequentia")]
-/// A blinded bare `OP_RETURN` of one atom of `asset`: the output that carries the inputs'
-/// blinding when no other output is blinded. Nobody unblinds it, so its key is a fresh one.
-fn blinding_output(asset: AssetId) -> Output {
-    let sk = secp256k1_zkp::SecretKey::new(&mut thread_rng());
-    let pk = secp256k1_zkp::PublicKey::from_secret_key(&EC, &sk);
-    Output {
-        script_pubkey: lwk_common::burn_script(),
-        amount: Some(1),
-        asset: Some(asset),
-        blinding_key: Some(elements::bitcoin::PublicKey::new(pk)),
-        blinder_index: Some(0),
+fn carrier_output(
+    pset: &PartiallySignedTransaction,
+    asset: AssetId,
+    inp_txout_sec: &HashMap<usize, TxOutSecrets>,
+) -> Result<Output, Error> {
+    let mut rng = thread_rng();
+    let script = lwk_common::burn_script();
+    let surject_inputs = pset
+        .surjection_inputs(inp_txout_sec)
+        .map_err(|e| Error::Generic(format!("carrier output: {e}")))?;
+    let abf = AssetBlindingFactor::new(&mut rng);
+    let (asset_comm, surjection_proof) = elements::confidential::Asset::Explicit(asset)
+        .blind(&mut rng, &EC, abf, &surject_inputs)
+        .map_err(|e| Error::Generic(format!("carrier output: {e}")))?;
+    let generator = asset_comm
+        .commitment()
+        .ok_or_else(|| Error::Generic("carrier output: no asset commitment".into()))?;
+    let vbf = ValueBlindingFactor::last(
+        &EC,
+        0,
+        abf,
+        &inp_txout_sec
+            .values()
+            .map(|s| (s.value, s.asset_bf, s.value_bf))
+            .collect::<Vec<_>>(),
+        &[],
+    );
+    let value_comm = secp256k1_zkp::PedersenCommitment::new(&EC, 0, vbf.into_inner(), generator);
+    let rangeproof = RangeProof::new(
+        &EC,
+        0,
+        value_comm,
+        0,
+        vbf.into_inner(),
+        &[],
+        script.as_bytes(),
+        secp256k1_zkp::SecretKey::new(&mut rng),
+        -1,
+        0,
+        generator,
+    )?;
+    Ok(Output {
+        script_pubkey: script,
+        amount_comm: Some(value_comm),
+        asset_comm: Some(generator),
+        value_rangeproof: Some(Box::new(rangeproof)),
+        asset_surjection_proof: Some(Box::new(surjection_proof)),
         ..Default::default()
-    }
+    })
 }
 
-fn is_blinding_output(o: &Output) -> bool {
-    o.blinding_key.is_some() && o.script_pubkey == lwk_common::burn_script()
+/// Whether `o` is the output [`carrier_output`] makes.
+fn is_carrier_output(o: &Output) -> bool {
+    o.script_pubkey == lwk_common::burn_script()
+        && o.amount_comm.is_some()
+        && o.blinding_key.is_none()
 }
 
 /// The fee, priced in the policy asset, in atoms of fee asset `fa` at exchange rate `rate`,
@@ -275,43 +360,28 @@ fn fee_in_asset_units(fee: u64, fa: AssetId, rate: u64) -> Result<u64, Error> {
     Ok(q as u64 + 1)
 }
 
-/// Pay a change of `remainder` atoms, at or below the dust threshold, as fee instead: remove the
-/// change output at `idx` and return what the fee gains. When that output is the only blinded
-/// one and the inputs' blinding does not cancel, the transaction still needs a blinded output,
-/// so the change becomes the one-atom blinded `OP_RETURN` that carries it, and the fee gains the
-/// rest; this output is smaller than the change it replaces, so the fee still covers the size.
-fn fold_change(
+/// The amount a change output at `idx` returns, `remainder`, once the fee is known: nothing is
+/// left (no output), an explicit change the node would refuse as dust (paid as fee instead),
+/// or the change kept. A blinded change is kept whatever its size: the node never dust-checks
+/// a confidential value. Returns what the fee gains.
+fn settle_change(
     pset: &mut PartiallySignedTransaction,
     idx: usize,
     remainder: u64,
-    inp_txout_sec: &HashMap<usize, TxOutSecrets>,
+    rate: Option<u64>,
     fee_output_idx: &mut usize,
-) -> Result<u64, Error> {
-    let only_blinded = pset.outputs()[idx].blinding_key.is_some()
-        && pset
-            .outputs()
-            .iter()
-            .enumerate()
-            .all(|(i, o)| i == idx || o.blinding_key.is_none());
-    if only_blinded && !blinding_cancels(inp_txout_sec) {
-        if remainder == 0 {
-            let asset = pset.outputs()[idx].asset.unwrap_or_default();
-            return Err(Error::InsufficientFunds {
-                missing_sats: 1,
-                asset_id: asset,
-                is_token: false,
-            });
+) -> u64 {
+    let out = &pset.outputs()[idx];
+    let dust = out.blinding_key.is_none() && remainder < dust_threshold(&out.script_pubkey, rate);
+    if remainder == 0 || dust {
+        pset.remove_output(idx);
+        if idx < *fee_output_idx {
+            *fee_output_idx -= 1;
         }
-        let out = &mut pset.outputs_mut()[idx];
-        out.script_pubkey = lwk_common::burn_script();
-        out.amount = Some(1);
-        return Ok(remainder - 1);
+        return remainder;
     }
-    pset.remove_output(idx);
-    if idx < *fee_output_idx {
-        *fee_output_idx -= 1;
-    }
-    Ok(remainder)
+    pset.outputs_mut()[idx].amount = Some(remainder);
+    0
 }
 
 /// The most bytes [`TxBuilder::add_data_output`] carries: `OP_RETURN OP_PUSHDATA1 <len> <80 bytes>`
@@ -1421,15 +1491,15 @@ impl TxBuilder {
             // coins while the weighed fee is not covered. Spending every coin in every send
             // linked them all, made the transaction larger and its fee higher, left the whole
             // balance in one unconfirmed change, and, when one coin was confidential, made
-            // that change confidential too. An issuance needs an input to carry it, and with
-            // the fee in another asset an empty transaction needs one too.
+            // that change confidential too. A transaction with no input yet (an issuance, a
+            // send of nothing but the fee) needs one; an issuance is carried by whichever
+            // input comes first, so with the fee in another asset no policy coin joins it.
             let target = if fee_in_asset.is_some() {
                 satoshi_out
             } else {
                 satoshi_out + 2
             };
-            let needs_input =
-                !matches!(self.issuance_request, IssuanceRequest::None) || pset.n_inputs() == 0;
+            let needs_input = pset.n_inputs() == 0;
             let coins = coins_in_spending_order(&utxos, policy_asset);
             let mut taken = 0;
             while taken < coins.len()
@@ -1601,22 +1671,16 @@ impl TxBuilder {
         // fee output's asset is what the consensus reads as the tx's fee asset.
         let mut fee_change_idx: Option<usize> = None;
         let fee_output_asset = if let Some((fa, _)) = fee_in_asset {
-            // The fee asset's per-asset insufficiency check was deferred (the loop
-            // `continue`d), so guard the subtraction: sending more than is held would
-            // otherwise underflow. (The fee itself is checked after weighing, below.)
-            let x_change_temp = fee_asset_in.checked_sub(fee_asset_out).ok_or_else(|| {
-                Error::InsufficientFunds {
-                    missing_sats: fee_asset_out - fee_asset_in, // only reached when out > in
-                    asset_id: fa,
-                    is_token: false,
-                }
-            })?;
-            if x_change_temp > 0 {
-                let addressee =
-                    wollet.addressee_change(x_change_temp, fa, &mut last_unused_internal)?;
-                wollet.add_output(&mut pset, &addressee)?;
-                fee_change_idx = Some(pset.n_outputs() - 1);
-            }
+            // The fee asset's change is always weighed, as the policy asset's is when it
+            // pays the fee, even when the amount is more than the wallet holds: the shortfall
+            // reported then includes the fee, so the balance less that shortfall is the largest
+            // send the wallet can make, whatever asset pays the fee. Its amount is set once the
+            // fee is known, and the output dropped when nothing is left.
+            let x_change_temp = fee_asset_in.saturating_sub(fee_asset_out).max(1);
+            let addressee =
+                wollet.addressee_change(x_change_temp, fa, &mut last_unused_internal)?;
+            wollet.add_output(&mut pset, &addressee)?;
+            fee_change_idx = Some(pset.n_outputs() - 1);
             fa
         } else {
             policy_asset_id
@@ -1640,14 +1704,14 @@ impl TxBuilder {
         };
         let mut fee_output_idx = fee_output_idx;
         // The output added to carry the inputs' blinding, when no other output can.
-        let mut blinding_output_idx: Option<usize> = None;
+        let mut carrier_idx: Option<usize> = None;
 
         // Weigh the transaction and price its fee. While the fee is not covered, take the next
         // coin of the asset that pays it, and weigh again.
         let fee = loop {
             #[cfg(feature = "sequentia")]
             {
-                if let Some(i) = blinding_output_idx.take() {
+                if let Some(i) = carrier_idx.take() {
                     pset.remove_output(i);
                     fee_output_idx -= 1;
                 }
@@ -1672,49 +1736,29 @@ impl TxBuilder {
                 // coin that was the only blinded output of a transaction with explicit inputs,
                 // and for no other: not for what a swap pays, nor for a coin received beside a
                 // second blinded output, nor for change that carried such a coin's blinding on.
-                // A drain to an address in the clear, or a send whose change was folded into the
-                // fee, would be refused with `bad-txns-in-ne-out`. Give the blinding an output to
-                // go to: a blinded bare `OP_RETURN` of one atom of the fee's asset. (Elements' own
-                // wallet adds the same output with a value of zero; the range proofs made here
-                // prove a value of at least one atom.)
+                // A drain to an address in the clear would be refused with
+                // `bad-txns-in-ne-out`. Give the blinding an output to go to (carrier_output).
                 if !pset.outputs().iter().any(|o| o.blinding_key.is_some())
                     && !blinding_cancels(&inp_txout_sec)
                 {
-                    if pset
-                        .outputs()
-                        .iter()
-                        .any(|o| o.script_pubkey.is_op_return() && o.script_pubkey.len() > 1)
-                    {
-                        return Err(Error::Generic(
-                            "this transaction spends a confidential coin and has no blinded \
-                             output, so it needs a blinded output beside its data output, and a \
-                             node relays only one data output: spend explicit coins \
-                             (set_wallet_utxos), or send to a confidential address"
-                                .into(),
-                        ));
-                    }
-                    pset.insert_output(blinding_output(fee_output_asset), fee_output_idx);
-                    blinding_output_idx = Some(fee_output_idx);
+                    pset.insert_output(
+                        carrier_output(&pset, fee_output_asset, &inp_txout_sec)?,
+                        fee_output_idx,
+                    );
+                    carrier_idx = Some(fee_output_idx);
                     fee_output_idx += 1;
                 }
             }
-            let blinding_atom = blinding_output_idx.map_or(0, |_| 1);
 
             // Temporary amounts for weighing; the real ones are set once the fee is known.
             if fee_in_asset.is_some() {
                 if let Some(ci) = fee_change_idx {
-                    pset.outputs_mut()[ci].amount = Some(
-                        (fee_asset_in - fee_asset_out)
-                            .saturating_sub(blinding_atom)
-                            .max(1),
-                    );
+                    pset.outputs_mut()[ci].amount =
+                        Some(fee_asset_in.saturating_sub(fee_asset_out).max(1));
                 }
             } else if let Some(i) = policy_change_idx {
-                pset.outputs_mut()[i].amount = Some(
-                    satoshi_in
-                        .saturating_sub(satoshi_out + temp_fee + blinding_atom)
-                        .max(1),
-                );
+                pset.outputs_mut()[i].amount =
+                    Some(satoshi_in.saturating_sub(satoshi_out + temp_fee).max(1));
             }
 
             let weight = {
@@ -1744,12 +1788,13 @@ impl TxBuilder {
             };
             let fee = calculate_fee(weight, self.fee_rate);
 
+            // A drain needs something left to send; a change may come to nothing.
             let covered = match fee_in_asset {
                 Some((fa, rate)) => {
-                    fee_asset_in
-                        >= fee_asset_out + blinding_atom + fee_in_asset_units(fee, fa, rate)?
+                    fee_asset_in >= fee_asset_out + fee_in_asset_units(fee, fa, rate)?
                 }
-                None => satoshi_in > satoshi_out + blinding_atom + fee,
+                None if self.drain_to.is_some() => satoshi_in > satoshi_out + fee,
+                None => satoshi_in >= satoshi_out + fee,
             };
             if !covered && !fee_spare.is_empty() {
                 let coin = fee_spare.remove(0);
@@ -1769,76 +1814,78 @@ impl TxBuilder {
             }
             break fee;
         };
-        let blinding_atom = blinding_output_idx.map_or(0, |_| 1);
 
-        if let Some((fa, rate)) = fee_in_asset {
-            let mut fee_amount_x = fee_in_asset_units(fee, fa, rate)?;
-            if fee_asset_in < fee_asset_out + blinding_atom + fee_amount_x {
+        // The change outputs are settled now: dropped when nothing is left, paid as fee when
+        // explicit and below the node's dust threshold, kept otherwise. The change weighed but
+        // not made was larger than anything added below, so the fee still covers the size.
+        let fee_paid = if let Some((fa, rate)) = fee_in_asset {
+            let fee_amount_x = fee_in_asset_units(fee, fa, rate)?;
+            if fee_asset_in < fee_asset_out + fee_amount_x {
                 return Err(Error::InsufficientFunds {
-                    missing_sats: (fee_asset_out + blinding_atom + fee_amount_x) - fee_asset_in,
+                    missing_sats: (fee_asset_out + fee_amount_x) - fee_asset_in,
                     asset_id: fa,
                     is_token: false,
                 });
             }
-            let x_change = fee_asset_in - fee_asset_out - blinding_atom - fee_amount_x;
             // The policy side returns its full residual; the fee comes from the fee asset.
             if let Some(i) = policy_change_idx {
                 pset.outputs_mut()[i].amount = Some(satoshi_in - satoshi_out);
             }
-            // The fee-asset change carries the fee asset, so the node dust-checks it
-            // (policy.cpp). At/below the dust threshold (including 0) it would be rejected,
-            // so fold the residual into the fee and drop the change output instead.
-            let scale: u128 = 100_000_000;
-            let rate128 = rate as u128; // rate > 0 guaranteed above
-            let dust = (DUST_FOLD as u128 * scale).div_ceil(rate128); // = ConvertValueToAmount(DUST_FOLD, fa)
-            match fee_change_idx {
-                Some(ci) if (x_change as u128) > dust => {
-                    pset.outputs_mut()[ci].amount = Some(x_change);
-                }
-                Some(ci) => {
-                    fee_amount_x +=
-                        fold_change(&mut pset, ci, x_change, &inp_txout_sec, &mut fee_output_idx)?;
-                }
-                None => {}
-            }
-            pset.outputs_mut()[fee_output_idx].amount = Some(fee_amount_x);
-            // Guard against a value-less transaction — e.g. a CPFP child whose change is entirely
-            // consumed by the fee (the dust-fold above can drop the only value output). Refuse
-            // rather than silently burning the rescued amount to fee.
-            if !pset
-                .outputs()
-                .iter()
-                .any(|o| !o.script_pubkey.is_empty() && !is_blinding_output(o))
-            {
-                return Err(Error::Generic(
-                    "change too small to rescue at this fee rate — it would all go to fee; use Bump fee (RBF) instead".into(),
-                ));
-            }
+            let x_change = fee_asset_in - fee_asset_out - fee_amount_x;
+            let folded = match fee_change_idx {
+                Some(ci) => settle_change(&mut pset, ci, x_change, Some(rate), &mut fee_output_idx),
+                None => 0,
+            };
+            fee_amount_x + folded
         } else {
-            if satoshi_in <= (satoshi_out + blinding_atom + fee) {
+            let strict = self.drain_to.is_some();
+            if satoshi_in < satoshi_out + fee || (strict && satoshi_in == satoshi_out + fee) {
                 return Err(Error::InsufficientFunds {
-                    missing_sats: (satoshi_out + blinding_atom + fee + 1) - satoshi_in, // +1 to ensure we have more than just equal
+                    missing_sats: (satoshi_out + fee + u64::from(strict)) - satoshi_in,
                     asset_id: policy_asset_id,
                     is_token: false,
                 });
             }
-            let change = satoshi_in - satoshi_out - blinding_atom - fee;
-            let mut fee_paid = fee;
-            match policy_change_idx {
-                // Change back to the wallet at or below the dust threshold would be refused by
-                // the node as dust: it goes to the fee instead, and no change output is made.
-                // A send of the whole balance less the shortfall the builder reported (a
-                // wallet's Max) lands here, one atom over.
-                Some(i) if self.drain_to.is_none() && change <= DUST_FOLD => {
-                    fee_paid +=
-                        fold_change(&mut pset, i, change, &inp_txout_sec, &mut fee_output_idx)?;
+            let change = satoshi_in - satoshi_out - fee;
+            let folded = match policy_change_idx {
+                Some(i) if self.drain_to.is_none() => {
+                    settle_change(&mut pset, i, change, None, &mut fee_output_idx)
                 }
                 Some(i) => {
                     pset.outputs_mut()[i].amount = Some(change);
+                    0
                 }
-                None => {}
-            }
-            pset.outputs_mut()[fee_output_idx].amount = Some(fee_paid);
+                None => 0,
+            };
+            fee + folded
+        };
+        pset.outputs_mut()[fee_output_idx].amount = Some(fee_paid);
+
+        // A blinded change that came to nothing was dropped; when it was the only blinded output,
+        // the blinding it would have carried needs the carrier.
+        #[cfg(feature = "sequentia")]
+        if carrier_idx.is_none()
+            && !pset.outputs().iter().any(|o| o.blinding_key.is_some())
+            && !blinding_cancels(&inp_txout_sec)
+        {
+            pset.insert_output(
+                carrier_output(&pset, fee_output_asset, &inp_txout_sec)?,
+                fee_output_idx,
+            );
+            fee_output_idx += 1;
+        }
+        let _ = fee_output_idx;
+
+        // Guard against a value-less transaction — e.g. a CPFP child whose change is entirely
+        // consumed by the fee. Refuse rather than silently burning the rescued amount to fee.
+        if !pset
+            .outputs()
+            .iter()
+            .any(|o| !o.script_pubkey.is_empty() && !is_carrier_output(o))
+        {
+            return Err(Error::Generic(
+                "change too small to rescue at this fee rate — it would all go to fee; use Bump fee (RBF) instead".into(),
+            ));
         }
 
         // TODO inputs/outputs(except fee) randomization, not trivial because of blinder_index on inputs
@@ -2623,6 +2670,24 @@ mod data_output_tests {
             .add_data_output(&[0u8; 81], asset(FEE))
             .unwrap_err();
         assert!(e.to_string().contains("at most 80 bytes"), "{e}");
+    }
+
+    /// The dust figure for each kind of change script, as a node at its default dust relay fee
+    /// refuses one atom under it (measured against `sequentiad` in `tests/sequentia_drain.rs`).
+    #[test]
+    fn dust_threshold_matches_the_node() {
+        use elements::hex::FromHex;
+        let script = |h: &str| Script::from(Vec::<u8>::from_hex(h).unwrap());
+        let p2wpkh = script(&format!("0014{}", "11".repeat(20)));
+        let p2sh = script(&format!("a914{}87", "11".repeat(20)));
+        let p2tr = script(&format!("5120{}", "11".repeat(32)));
+        assert_eq!(super::dust_threshold(&p2wpkh, None), 14);
+        assert_eq!(super::dust_threshold(&p2sh, None), 22);
+        assert_eq!(super::dust_threshold(&p2tr, None), 15);
+        // In a fee asset worth 0.37 of the policy asset: ceil(14 / 0.37).
+        assert_eq!(super::dust_threshold(&p2wpkh, Some(37_000_000)), 38);
+        assert_eq!(super::dust_threshold(&p2sh, Some(37_000_000)), 60);
+        assert_eq!(super::dust_threshold(&p2tr, Some(37_000_000)), 41);
     }
 
     /// Explicit coins of `a`, one per value, to the wallet's first address.

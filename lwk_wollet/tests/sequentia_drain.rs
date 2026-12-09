@@ -1,21 +1,33 @@
-//! Sends of a whole balance, and the coins a send spends, against a real
-//! `sequentiad`.
+//! Sends of a whole balance, the coins a send spends, and the output that
+//! carries a confidential input's blinding, against a real `sequentiad`.
 //!
-//! Each test starts a proof-of-stake `sequentiad` on a fresh `elementsregtest`
-//! chain, funds two kit wallets from the genesis output, puts the node on its
-//! default relay policy, and has the node accept and mine what the kit builds:
+//! Each test starts a `sequentiad` on a fresh `elementsregtest` chain, funds
+//! two kit wallets from the genesis output, puts the node on its default relay
+//! policy (`-par=1`, so a refused block names its script or balance failure),
+//! and has the node judge what the kit builds, in its mempool and in a block
+//! of its own:
 //!
 //! - `drain_of_a_confidential_coin_balances`: a coin whose blinding factors do
-//!   not cancel (the change of a send that spent a coin received in the kit's
-//!   swap, and a coin received beside another blinded output) drained in full
-//!   to an address in the clear. Every output of such a drain is explicit, so
-//!   the transaction needs a blinded output to carry the inputs' blinding, or
-//!   the node refuses it with `bad-txns-in-ne-out`.
-//! - `max_send_leaves_no_dust`: the whole balance sent, paying the fee in the
-//!   same asset, with the amount lowered by the shortfall the builder reports.
-//!   The remainder of 1 atom is paid as fee; no change output is made.
-//! - `send_spends_only_the_coins_it_needs`: a small send from a wallet holding
-//!   several coins spends one, an explicit coin before a confidential one.
+//!   not cancel (what the kit's swap pays, change that carried such a coin's
+//!   blinding on, a coin received beside another blinded output) drained in
+//!   full to an address in the clear, which needs the carrier output.
+//! - `carrier_output_is_zero_and_small`: the carrier holds nothing, proves its
+//!   value openly in a proof of a few dozen bytes, has no nonce, and sits
+//!   beside a caller's data output.
+//! - `blinded_change_is_kept_whatever_its_size`: a blinded change is never
+//!   folded into the fee, with or without a data output beside it.
+//! - `dust_fold_is_the_nodes_figure`: for each kind of change address, with
+//!   the fee in the policy asset and in another asset, the node refuses an
+//!   explicit output one atom under the builder's dust figure and accepts one
+//!   at it; the builder folds a change one atom under and keeps one at it.
+//! - `max_send_leaves_no_dust` and `max_is_one_subtraction_for_any_fee_asset`:
+//!   the whole balance less the shortfall the builder reports builds at once,
+//!   and sends all of it but the fee, whatever asset pays the fee.
+//! - `send_spends_only_the_coins_it_needs` and `selection_is_deterministic`.
+//! - `issuance_takes_no_coin_it_does_not_need`: with the fee in another asset,
+//!   an issuance takes no coin of the policy asset.
+//! - `confidential_shapes_with_the_fee_in_another_asset` and
+//!   `fee_bump_replaces_the_original`.
 //!
 //! Needs `SEQUENTIAD_EXEC` (or `ELEMENTSD_EXEC`) pointing at a `sequentiad`.
 //! Ports come from `TEST_RUNNER_PORT_MIN` when it is set:
@@ -285,6 +297,10 @@ struct Kit {
 
 impl Kit {
     fn new(node: &Node, mnemonic: &str) -> Kit {
+        Kit::of_kind(node, mnemonic, Singlesig::Wpkh)
+    }
+
+    fn of_kind(node: &Node, mnemonic: &str, kind: Singlesig) -> Kit {
         let asset = AssetId::from_str(
             node.rpc("getsidechaininfo", json!([]))["pegged_asset"]
                 .as_str()
@@ -302,8 +318,7 @@ impl Kit {
         );
         let signer = SwSigner::new(mnemonic, false).unwrap();
         let desc =
-            lwk_common::singlesig_desc(&signer, Singlesig::Wpkh, DescriptorBlindingKey::Slip77)
-                .unwrap();
+            lwk_common::singlesig_desc(&signer, kind, DescriptorBlindingKey::Slip77).unwrap();
         let mut wollet = WolletBuilder::new(network, WolletDescriptor::from_str(&desc).unwrap())
             .build()
             .unwrap();
@@ -757,20 +772,31 @@ fn drain_of_a_confidential_coin_balances() {
     assert_eq!(a.balance(policy), 0);
 }
 
-/// The largest send of the policy asset a wallet can make, found as a wallet's
-/// Max finds it: ask for the whole balance and take off the shortfall the
-/// builder reports, again while it reports one. Returns the transaction, the
-/// number of shortfalls taken off, and whether the fee paid (plus the atom of
-/// a blinded `OP_RETURN`, when the remainder carries the inputs' blinding) is
-/// the shortfall taken off.
-fn max_send(kit: &Kit, to: &Address) -> (Transaction, usize, bool) {
-    let policy = kit.asset();
-    let balance = kit.balance(policy);
+/// The largest send of `asset` a wallet can make, found as a wallet's Max
+/// finds it: ask for the whole balance and take off the shortfall the builder
+/// reports, again while it reports one. The fee is paid in `fee.0` at exchange
+/// rate `fee.1` when given, else in the policy asset, at `rate` atoms per
+/// 1,000 vbytes. Returns the transaction, the number of shortfalls taken off,
+/// and whether what it sends and the fee it pays add up to the balance.
+fn max_of(
+    kit: &Kit,
+    to: &Address,
+    asset: AssetId,
+    fee: Option<(AssetId, u64)>,
+    rate: f32,
+) -> (Transaction, usize, bool) {
+    let balance = kit.balance(asset);
     let build = |amount: u64| {
-        kit.builder()
-            .add_explicit_recipient(to, amount, policy)
-            .unwrap()
-            .finish(&kit.wollet)
+        let b = kit
+            .builder()
+            .fee_rate(Some(rate))
+            .add_explicit_recipient(to, amount, asset)
+            .unwrap();
+        match fee {
+            Some((fa, r)) => b.fee_asset(fa, r),
+            None => b,
+        }
+        .finish(&kit.wollet)
     };
     let mut amount = balance;
     let mut tries = 0;
@@ -783,22 +809,18 @@ fn max_send(kit: &Kit, to: &Address) -> (Transaction, usize, bool) {
             other => break other.unwrap(),
         }
     };
-    let fee: u64 = pset
+    let paid: u64 = pset
         .outputs()
         .iter()
         .filter(|o| o.script_pubkey.is_empty())
         .map(|o| o.amount.unwrap())
         .sum();
-    let carrier: u64 = pset
-        .outputs()
-        .iter()
-        .filter(|o| o.script_pubkey.is_op_return() && o.blinding_key.is_some())
-        .map(|o| o.amount.unwrap())
-        .sum();
-    println!(
-        "max: balance {balance}, shortfalls taken off {tries}, sent {amount}, fee {fee}, blinded OP_RETURN {carrier}"
-    );
-    (kit.sign(pset), tries, fee + carrier == balance - amount)
+    println!("max: balance {balance}, shortfalls taken off {tries}, sent {amount}, fee {paid}");
+    (kit.sign(pset), tries, amount + paid == balance)
+}
+
+fn max_send(kit: &Kit, to: &Address) -> (Transaction, usize, bool) {
+    max_of(kit, to, kit.asset(), None, FLOOR_FEE_RATE)
 }
 
 #[test]
@@ -851,7 +873,7 @@ fn max_send_leaves_no_dust() {
     assert_eq!(
         tx.output.len(),
         3,
-        "payment, blinded OP_RETURN, fee: {}",
+        "payment, carrier, fee: {}",
         describe_outputs(&tx)
     );
     assert_eq!(tries, 1);
@@ -933,4 +955,610 @@ fn send_spends_only_the_coins_it_needs() {
         &tx,
         &mut [&mut a, &mut b],
     );
+}
+
+// ---------------------------------------------------------------------------
+// The carrier output, change, dust, Max for any fee asset, and issuance.
+
+/// The fee a transaction pays, and its asset.
+fn fee_of(tx: &Transaction) -> (u64, AssetId) {
+    let f = tx.output.iter().find(|o| o.is_fee()).unwrap();
+    (f.value.explicit().unwrap(), f.asset.explicit().unwrap())
+}
+
+/// The node's virtual size of `tx`.
+fn vsize(node: &Node, tx: &Transaction) -> u64 {
+    node.rpc("decoderawtransaction", json!([hex_of(tx)]))["vsize"]
+        .as_u64()
+        .unwrap()
+}
+
+/// The node's exchange rates: the policy asset at 1:1 and `extra` beside it.
+fn set_rates(node: &Node, policy: AssetId, extra: &[(AssetId, u64)]) {
+    let mut m = serde_json::Map::new();
+    m.insert(policy.to_string(), json!(COIN));
+    for (a, r) in extra {
+        m.insert(a.to_string(), json!(*r));
+    }
+    node.rpc("setfeeexchangerates", json!([Json::Object(m), false]));
+}
+
+/// Issue `amount` of a fresh asset to `kit`'s address `index` in the clear.
+fn issue_clear(node: &Node, kit: &mut Kit, amount: u64, index: u32) -> AssetId {
+    let policy = kit.asset();
+    let funding = kit
+        .coins(policy)
+        .into_iter()
+        .filter(|u| !is_confidential(u))
+        .max_by_key(|u| u.unblinded.value)
+        .unwrap();
+    let iss = kit.tx(kit
+        .builder()
+        .set_wallet_utxos(vec![funding.outpoint])
+        .issue_asset(amount, Some(kit.clear(index)), 0, None, None)
+        .unwrap());
+    mined(node, "issuance in the clear", &iss, &mut [&mut *kit]);
+    iss.input[0].issuance_ids().0
+}
+
+/// A confidential policy coin of `kit` whose blinding does not cancel: a
+/// payment from `from` beside a second blinded output.
+fn non_cancelling_coin(
+    node: &Node,
+    kit: &mut Kit,
+    from: &mut Kit,
+    value: u64,
+    idx: u32,
+) -> WalletTxOut {
+    let policy = kit.asset();
+    let two = from.tx(from
+        .builder()
+        .add_recipient(&kit.confidential(idx), value, policy)
+        .unwrap()
+        .add_recipient(&from.confidential(idx + 1), 7_000_000, policy)
+        .unwrap());
+    mined(
+        node,
+        "payment beside a second blinded output",
+        &two,
+        &mut [&mut *kit, &mut *from],
+    );
+    let c = kit
+        .coins(policy)
+        .into_iter()
+        .find(|u| u.outpoint.txid == two.txid())
+        .unwrap();
+    assert!(is_confidential(&c) && !blinding_cancels(&c));
+    c
+}
+
+/// The carrier outputs of `tx`: a bare `OP_RETURN` whose value is committed.
+fn carriers(tx: &Transaction) -> Vec<&TxOut> {
+    tx.output
+        .iter()
+        .filter(|o| o.script_pubkey.as_bytes() == [0x6a] && !o.value.is_explicit())
+        .collect()
+}
+
+#[test]
+fn carrier_output_is_zero_and_small() {
+    let (node, mut a, mut b) = setup("carrier", &[COIN]);
+    let policy = a.asset();
+
+    // A coin whose blinding cancels, drained: no carrier; the yardstick.
+    let to_self = a.tx(a
+        .builder()
+        .add_recipient(&a.confidential(5), 20_000_000, policy)
+        .unwrap());
+    mined(
+        &node,
+        "a coin whose blinding cancels",
+        &to_self,
+        &mut [&mut a],
+    );
+    let cancels = a
+        .coins(policy)
+        .into_iter()
+        .find(|u| u.outpoint.txid == to_self.txid() && is_confidential(u))
+        .unwrap();
+    let plain = drain(&a, vec![cancels.outpoint], &b.clear(1));
+    assert!(carriers(&plain).is_empty());
+    let plain_vsize = vsize(&node, &plain);
+    accepted(
+        &node,
+        "drain of a coin whose blinding cancels",
+        &plain,
+        &mut [&mut a, &mut b],
+    );
+
+    // A coin whose blinding does not cancel, drained: the carrier.
+    let c = non_cancelling_coin(&node, &mut a, &mut b, 30_000_000, 8);
+    let tx = drain(&a, vec![c.outpoint], &b.clear(2));
+    let carrier = carriers(&tx);
+    assert_eq!(carrier.len(), 1, "{}", describe_outputs(&tx));
+    let carrier = carrier[0];
+    let rangeproof = carrier
+        .witness
+        .rangeproof
+        .as_ref()
+        .unwrap()
+        .serialize()
+        .len();
+    let surjection = carrier
+        .witness
+        .surjection_proof
+        .as_ref()
+        .unwrap()
+        .serialize()
+        .len();
+    let tx_vsize = vsize(&node, &tx);
+    println!(
+        "carrier: range proof {rangeproof} B, surjection proof {surjection} B, nonce null {}; \
+         drain vsize {tx_vsize} against {plain_vsize} for a drain that needs none; fee {}",
+        carrier.nonce.is_null(),
+        fee_of(&tx).0
+    );
+    assert!(carrier.nonce.is_null(), "no nonce, so not a data output");
+    assert!(!carrier.asset.is_explicit());
+    assert!(
+        rangeproof < 100,
+        "the exact-value proof is small: {rangeproof} B"
+    );
+    // Nothing is burned: what the explicit outputs and the fee hold is the coin.
+    let explicit: u64 = tx.output.iter().filter_map(|o| o.value.explicit()).sum();
+    assert_eq!(explicit, c.unblinded.value);
+    // Recorded by run: the carrier adds about 10 vbytes and 10 atoms of fee at the floor rate.
+    assert!(
+        tx_vsize < plain_vsize + 120,
+        "{tx_vsize} against {plain_vsize}"
+    );
+    accepted(&node, "drain with the carrier", &tx, &mut [&mut a, &mut b]);
+
+    // Beside a caller's data output: one data output for the node, and the
+    // carrier, which it does not count as one.
+    let c = non_cancelling_coin(&node, &mut a, &mut b, 25_000_000, 30);
+    let tx = a.tx(a
+        .builder()
+        .set_wallet_utxos(vec![c.outpoint])
+        .drain_lbtc_wallet()
+        .drain_lbtc_to(b.clear(3))
+        .add_data_output(b"a note", policy)
+        .unwrap());
+    assert_eq!(carriers(&tx).len(), 1);
+    accepted(
+        &node,
+        "drain with the carrier and a data output",
+        &tx,
+        &mut [&mut a, &mut b],
+    );
+}
+
+#[test]
+fn blinded_change_is_kept_whatever_its_size() {
+    let (node, mut a, mut b) = setup("blindchange", &[COIN]);
+    let policy = a.asset();
+    for (i, with_data) in [false, true].into_iter().enumerate() {
+        let c = non_cancelling_coin(&node, &mut a, &mut b, 30_000_000, 10 + 4 * i as u32);
+        let build = |amount: u64| {
+            let bld = a
+                .builder()
+                .set_wallet_utxos(vec![c.outpoint])
+                .add_explicit_recipient(&b.clear(1), amount, policy)
+                .unwrap();
+            let bld = if with_data {
+                bld.add_data_output(b"a note", policy).unwrap()
+            } else {
+                bld
+            };
+            a.tx(bld)
+        };
+        // A send leaving 200 atoms: the change stays, blinded, at 200.
+        let probe = build(1_000_000);
+        let (f, _) = fee_of(&probe);
+        let tx = build(c.unblinded.value - f - 200);
+        assert_eq!(fee_of(&tx).0, f);
+        let blinded_change = tx
+            .output
+            .iter()
+            .filter(|o| !o.value.is_explicit() && !o.script_pubkey.is_op_return())
+            .count();
+        assert_eq!(blinded_change, 1, "{}", describe_outputs(&tx));
+        assert!(carriers(&tx).is_empty());
+        accepted(
+            &node,
+            &format!(
+                "a blinded change of 200{}",
+                if with_data {
+                    " beside a data output"
+                } else {
+                    ""
+                }
+            ),
+            &tx,
+            &mut [&mut a, &mut b],
+        );
+    }
+    // A Max beside a data output: nothing left, so no change; the carrier
+    // takes the blinding; the node relays it.
+    let c = non_cancelling_coin(&node, &mut a, &mut b, 30_000_000, 20);
+    let build = |amount: u64| {
+        a.builder()
+            .set_wallet_utxos(vec![c.outpoint])
+            .add_explicit_recipient(&b.clear(2), amount, policy)
+            .unwrap()
+            .add_data_output(b"a note", policy)
+            .unwrap()
+            .finish(&a.wollet)
+    };
+    let missing = match build(c.unblinded.value) {
+        Err(lwk_wollet::Error::InsufficientFunds { missing_sats, .. }) => missing_sats,
+        other => panic!("{other:?}"),
+    };
+    let tx = a.sign(build(c.unblinded.value - missing).unwrap());
+    assert_eq!(carriers(&tx).len(), 1, "{}", describe_outputs(&tx));
+    assert_eq!(
+        c.unblinded.value - missing + fee_of(&tx).0,
+        c.unblinded.value
+    );
+    accepted(
+        &node,
+        "a Max beside a data output",
+        &tx,
+        &mut [&mut a, &mut b],
+    );
+}
+
+/// The node's dust figure for an explicit output to `script`, at its default
+/// dust relay fee, in the policy asset; as `policy.cpp` computes it.
+fn node_dust_figure(script: &Script) -> u64 {
+    let out = explicit(AssetId::default(), 0, script.clone());
+    let witness = script.is_v0_p2wpkh() || script.is_v0_p2wsh() || script.is_v1_p2tr();
+    let spend = if witness { 67 } else { 148 };
+    ((serialize(&out).len() as u64 + spend) * 100).div_ceil(1000)
+}
+
+#[test]
+fn dust_fold_is_the_nodes_figure() {
+    let (node, mut a, b) = setup("dust", &[50 * COIN]);
+    let policy = a.asset();
+    let y = issue_clear(&node, &mut a, 50 * COIN, 3);
+    let rate = 37_000_000u64;
+    set_rates(&node, policy, &[(y, rate)]);
+    let mut figures = vec![];
+    for (n, kind) in [Singlesig::Wpkh, Singlesig::ShWpkh, Singlesig::Tr]
+        .into_iter()
+        .enumerate()
+    {
+        let mut k = Kit::of_kind(&node, MNEMONIC_B, kind);
+        let fund = a.tx(a
+            .builder()
+            .add_explicit_recipient(&k.clear(0), COIN, policy)
+            .unwrap()
+            .add_explicit_recipient(&k.clear(1), COIN, y)
+            .unwrap());
+        mined(&node, "funding", &fund, &mut [&mut a, &mut k]);
+        let own = k
+            .wollet
+            .change(Some(5))
+            .unwrap()
+            .address()
+            .to_unconfidential();
+        for fee_asset in [None, Some((y, rate))] {
+            let asset = fee_asset.map_or(policy, |(fa, _)| fa);
+            let figure = match fee_asset {
+                None => node_dust_figure(&own.script_pubkey()),
+                Some((_, r)) => (node_dust_figure(&own.script_pubkey()) * COIN).div_ceil(r),
+            };
+            let with_fee = |bld: TxBuilder| match fee_asset {
+                Some((fa, r)) => bld.fee_asset(fa, r),
+                None => bld,
+            };
+            // The node: one atom under refused as dust, at the figure accepted.
+            for (v, refused) in [(figure - 1, true), (figure, false)] {
+                let tx = k.tx(with_fee(
+                    k.builder().add_explicit_recipient(&own, v, asset).unwrap(),
+                ));
+                let verdict = node.mempool_verdict(&tx);
+                println!(
+                    "{kind:?} fee in {}: an output of {v}: {verdict:?}",
+                    if fee_asset.is_some() { "y" } else { "policy" }
+                );
+                assert_eq!(
+                    verdict.as_deref() == Some("\"dust\""),
+                    refused,
+                    "{kind:?} {v}"
+                );
+            }
+            // The builder: a change one atom under folded, at the figure kept.
+            let coin = k
+                .coins(asset)
+                .into_iter()
+                .max_by_key(|u| u.unblinded.value)
+                .unwrap();
+            let send = |amount: u64| {
+                k.tx(with_fee(
+                    k.builder()
+                        .set_wallet_utxos(vec![coin.outpoint])
+                        .add_explicit_recipient(&b.clear(1), amount, asset)
+                        .unwrap(),
+                ))
+            };
+            let (f, _) = fee_of(&send(COIN / 4));
+            for (v, kept) in [(figure - 1, false), (figure, true)] {
+                let tx = send(coin.unblinded.value - f - v);
+                let outputs = tx.output.len();
+                assert_eq!(
+                    outputs,
+                    if kept { 3 } else { 2 },
+                    "{kind:?} change {v}: {}",
+                    describe_outputs(&tx)
+                );
+                assert_eq!(fee_of(&tx).0, if kept { f } else { f + v });
+                assert_eq!(node.mempool_verdict(&tx), None, "{kind:?} change {v}");
+            }
+            figures.push((format!("{kind:?}"), fee_asset.is_some(), figure));
+        }
+        let _ = n;
+    }
+    println!("dust figures (kind, fee in another asset, atoms): {figures:?}");
+}
+
+#[test]
+fn max_is_one_subtraction_for_any_fee_asset() {
+    for rate in [100.0f32, 1000.0, 2500.0] {
+        let (node, mut a, mut b) = setup("maxrate", &[COIN, 2 * COIN]);
+        let policy = a.asset();
+        let (tx, tries, exact) = max_of(&a, &b.clear(1), policy, None, rate);
+        assert_eq!(tries, 1);
+        assert!(exact, "sent and fee are the balance");
+        accepted(
+            &node,
+            &format!("Max of the policy asset at {rate}"),
+            &tx,
+            &mut [&mut a, &mut b],
+        );
+    }
+    for r in [COIN, 37_000_000, 250_000_000] {
+        let (node, mut a, mut b) = setup("maxy", &[COIN, COIN]);
+        let policy = a.asset();
+        let y = issue_clear(&node, &mut a, 5_000_000, 4);
+        let split = a.tx(a
+            .builder()
+            .add_explicit_recipient(&a.clear(5), 2_000_000, y)
+            .unwrap());
+        mined(&node, "a second coin of y", &split, &mut [&mut a]);
+        set_rates(&node, policy, &[(y, r)]);
+        let (tx, tries, exact) = max_of(&a, &b.clear(1), y, Some((y, r)), FLOOR_FEE_RATE);
+        assert_eq!(tries, 1, "rate {r}");
+        assert!(exact, "rate {r}: sent and fee are the balance of y");
+        assert_eq!(fee_of(&tx).1, y);
+        accepted(
+            &node,
+            &format!("Max of y, its fee in y at rate {r}"),
+            &tx,
+            &mut [&mut a, &mut b],
+        );
+        assert_eq!(a.balance(y), 0);
+    }
+}
+
+#[test]
+fn issuance_takes_no_coin_it_does_not_need() {
+    let (node, mut a, mut b) = setup("issue", &[COIN, COIN]);
+    let policy = a.asset();
+    let y = issue_clear(&node, &mut a, 10 * COIN, 3);
+    set_rates(&node, policy, &[(y, COIN)]);
+    // A wallet holding both: the fee in y, no policy coin among the inputs.
+    let tx = a.tx(a
+        .builder()
+        .issue_asset(1000, Some(a.clear(6)), 0, None, None)
+        .unwrap()
+        .fee_asset(y, COIN));
+    let policy_inputs = tx
+        .input
+        .iter()
+        .filter(|i| {
+            a.coins(policy)
+                .iter()
+                .any(|u| u.outpoint == i.previous_output)
+        })
+        .count();
+    assert_eq!(policy_inputs, 0, "{} input(s)", tx.input.len());
+    accepted(&node, "an issuance with its fee in y", &tx, &mut [&mut a]);
+    // A wallet holding only y.
+    let mut k = Kit::of_kind(&node, MNEMONIC_B, Singlesig::ShWpkh);
+    let fund = a.tx(a
+        .builder()
+        .add_explicit_recipient(&k.clear(0), COIN, y)
+        .unwrap());
+    mined(
+        &node,
+        "y for a wallet holding nothing else",
+        &fund,
+        &mut [&mut a, &mut k],
+    );
+    assert_eq!(k.balance(policy), 0);
+    let tx = k.tx(k
+        .builder()
+        .issue_asset(1000, Some(k.clear(6)), 0, None, None)
+        .unwrap()
+        .fee_asset(y, COIN));
+    accepted(
+        &node,
+        "an issuance from a wallet holding only y",
+        &tx,
+        &mut [&mut k],
+    );
+    let _ = &mut b;
+}
+
+#[test]
+fn selection_is_deterministic() {
+    let (_node, a, b) = setup("select2", &[COIN, COIN, COIN, 2 * COIN]);
+    let policy = a.asset();
+    let inputs = |amount: u64| -> Vec<OutPoint> {
+        let p = a
+            .builder()
+            .add_explicit_recipient(&b.clear(1), amount, policy)
+            .unwrap()
+            .finish(&a.wollet)
+            .unwrap();
+        let mut v: Vec<_> = p
+            .inputs()
+            .iter()
+            .map(|i| OutPoint::new(i.previous_txid, i.previous_output_index))
+            .collect();
+        v.sort();
+        v
+    };
+    // Equal coins tie: the same pick every time.
+    for amount in [2 * COIN + COIN / 2, 3 * COIN + COIN / 2] {
+        let first = inputs(amount);
+        assert_eq!(first, inputs(amount));
+        println!("{amount}: {} input(s)", first.len());
+    }
+    assert_eq!(inputs(2 * COIN + COIN / 2).len(), 2);
+}
+
+#[test]
+fn confidential_shapes_with_the_fee_in_another_asset() {
+    let (node, mut a, mut b) = setup("shapes", &[50 * COIN, 50 * COIN]);
+    let policy = a.asset();
+    // A takes B's offer: A receives B's asset x, confidential.
+    let _ = swap(&node, &mut b, &mut a, 1000, 25_000_000, 6);
+    let x = a
+        .wollet
+        .balance()
+        .unwrap()
+        .keys()
+        .copied()
+        .find(|k| *k != policy)
+        .unwrap();
+    let xc = a.coins(x);
+    // All of x and all of a confidential policy coin, every output in the clear.
+    let p1 = non_cancelling_coin(&node, &mut a, &mut b, 20_000_000, 30);
+    let tx = a.tx(a
+        .builder()
+        .set_wallet_utxos(vec![xc[0].outpoint, p1.outpoint])
+        .add_explicit_recipient(&b.clear(20), xc[0].unblinded.value, x)
+        .unwrap()
+        .drain_lbtc_wallet()
+        .drain_lbtc_to(b.clear(21)));
+    assert_eq!(carriers(&tx).len(), 1);
+    accepted(
+        &node,
+        "x and a confidential policy coin, all to the clear",
+        &tx,
+        &mut [&mut a, &mut b],
+    );
+
+    // A drain of a non-cancelling policy coin, the fee in y.
+    let y = issue_clear(&node, &mut a, 10_000_000, 7);
+    set_rates(&node, policy, &[(y, 37_000_000)]);
+    let c = non_cancelling_coin(&node, &mut a, &mut b, 30_000_000, 8);
+    let ycoin = a.coins(y)[0].outpoint;
+    let tx = a.tx(a
+        .builder()
+        .set_wallet_utxos(vec![c.outpoint, ycoin])
+        .drain_lbtc_wallet()
+        .drain_lbtc_to(b.clear(22))
+        .fee_asset(y, 37_000_000));
+    accepted(
+        &node,
+        "drain of a non-cancelling policy coin, fee in y",
+        &tx,
+        &mut [&mut a, &mut b],
+    );
+
+    // The whole policy balance drained, the fee in y.
+    let _ = non_cancelling_coin(&node, &mut a, &mut b, 20_000_000, 10);
+    let tx = a.tx(a
+        .builder()
+        .drain_lbtc_wallet()
+        .drain_lbtc_to(b.clear(23))
+        .fee_asset(y, 37_000_000));
+    accepted(&node, "whole drain, fee in y", &tx, &mut [&mut a, &mut b]);
+    assert_eq!(a.balance(policy), 0);
+
+    // A drain of a non-cancelling policy coin, its fee in y from a y coin just
+    // above the fee: the small y change is blinded and kept as it is.
+    let c = non_cancelling_coin(&node, &mut a, &mut b, 30_000_000, 12);
+    let probe = a
+        .builder()
+        .set_wallet_utxos(vec![c.outpoint, a.coins(y)[0].outpoint])
+        .drain_lbtc_wallet()
+        .drain_lbtc_to(b.clear(3))
+        .fee_asset(y, 37_000_000)
+        .finish(&a.wollet)
+        .unwrap();
+    let fee_y: u64 = probe
+        .outputs()
+        .iter()
+        .filter(|o| o.script_pubkey.is_empty())
+        .map(|o| o.amount.unwrap())
+        .sum();
+    let small = a.tx(a
+        .builder()
+        .set_wallet_utxos(vec![a.coins(y)[0].outpoint])
+        .add_explicit_recipient(&a.clear(14), fee_y + 60, y)
+        .unwrap()
+        .fee_asset(y, 37_000_000));
+    mined(
+        &node,
+        "a y coin just above the drain's fee",
+        &small,
+        &mut [&mut a],
+    );
+    let cs = a
+        .coins(y)
+        .into_iter()
+        .find(|u| u.unblinded.value == fee_y + 60)
+        .unwrap();
+    let tx = a.tx(a
+        .builder()
+        .set_wallet_utxos(vec![c.outpoint, cs.outpoint])
+        .drain_lbtc_wallet()
+        .drain_lbtc_to(b.clear(4))
+        .fee_asset(y, 37_000_000));
+    println!("drain with a small y change: {}", describe_outputs(&tx));
+    accepted(
+        &node,
+        "drain with a small blinded y change",
+        &tx,
+        &mut [&mut a, &mut b],
+    );
+}
+
+#[test]
+fn fee_bump_replaces_the_original() {
+    let (node, mut a, b) = setup("bump", &[COIN, 2 * COIN, 3 * COIN]);
+    let policy = a.asset();
+    let tx = a.tx(a
+        .builder()
+        .add_explicit_recipient(&b.clear(1), COIN / 2, policy)
+        .unwrap());
+    let id = node.try_send(&tx).unwrap();
+    a.wollet.apply_transaction(tx.clone()).unwrap();
+    assert_eq!(tx.input.len(), 1);
+    let bumped = a.tx(a
+        .wollet
+        .bump_fee_of(id)
+        .unwrap()
+        .fee_rate(Some(300.0))
+        .disable_ct_discount());
+    assert!(fee_of(&bumped).0 > fee_of(&tx).0);
+    let new_id = node
+        .try_send(&bumped)
+        .expect("the bump replaces the original");
+    let pool = node.rpc("getrawmempool", json!([]));
+    assert!(pool
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|t| t == &json!(new_id.to_string())));
+    assert!(!pool
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|t| t == &json!(id.to_string())));
 }

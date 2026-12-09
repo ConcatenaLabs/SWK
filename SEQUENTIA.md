@@ -222,17 +222,21 @@ Changes by file:
   asset that pays the fee it weighs the transaction and takes the next coin
   while the fee is not covered. Upstream spends every coin of the policy
   asset in every send. `drain_lbtc_wallet` still spends every policy coin.
-  Change at or below 294 atoms of the policy asset (or their value in the fee
-  asset) is added to the fee rather than returned as dust, and the shortfall
-  `InsufficientFunds` reports includes the fee, so a send of the balance less
-  that shortfall (a Max) builds with no change output. A transaction that
-  spends a confidential coin whose blinding factors do not cancel, and would
-  otherwise have every output in the clear (a drain to an unconfidential
-  address, a Max), gets a blinded bare `OP_RETURN` of one atom of the fee's
-  asset, without which the node refuses it with `bad-txns-in-ne-out`; the
-  range proofs the kit makes prove at least one atom, where the node's own
-  wallet adds the same output at zero. `tests/sequentia_drain.rs` checks each
-  of these against a `sequentiad` (needs `SEQUENTIAD_EXEC`).
+  An issuance with its fee in another asset takes no policy coin. An explicit
+  change of the fee's asset below the node's own dust figure for that output
+  (its default dust relay fee on the output's size and the size of the input
+  that would spend it, converted at the fee asset's rate) is added to the fee;
+  a blinded change, and change in any other asset, are kept whatever their
+  size. The shortfall `InsufficientFunds` reports includes the fee whatever
+  asset pays it, so a send of the balance less that shortfall (a Max) sends
+  all of it but the fee. A transaction that spends a confidential coin whose
+  blinding factors do not cancel, with no blinded output (a drain to an
+  unconfidential address, a Max), gets a carrier output, without which the
+  node refuses it with `bad-txns-in-ne-out`: a bare `OP_RETURN` holding 0,
+  value and asset committed, no nonce (so not a data output), its range proof
+  an exact proof of 0, which the node accepts only on an unspendable output.
+  `tests/sequentia_drain.rs` checks each of these against a `sequentiad`
+  (needs `SEQUENTIAD_EXEC`).
 - `src/update.rs`, `src/cache.rs`: `Wollet::apply_transaction()` (wasm
   `applyTransaction`) never makes spendable an output that a transaction the
   wallet holds, confirmed or not, already spends, and applying a transaction

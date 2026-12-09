@@ -3,7 +3,7 @@ Sending all funds (also called "draining" the wallet) allows you to send all LBT
 
 When you drain a wallet, all available LBTC UTXOs are selected as inputs, and after deducting transaction fees, the remaining amount is sent to the destination address. Note that draining only affects LBTC (the policy asset).
 
-A drain to an address in the clear that spends a confidential coin whose blinding factors do not cancel carries one more output, a blinded bare `OP_RETURN` of one atom, because the transaction needs a blinded output to balance; see [transaction creation](tx.md#how-the-builder-chooses-coins).
+A drain to an address in the clear that spends a confidential coin whose blinding factors do not cancel carries one more output, a bare `OP_RETURN` holding 0 with its value committed, because the transaction needs a blinded output to balance; it burns nothing. See [transaction creation](tx.md#how-the-builder-chooses-coins).
 
 "Drain" is only available for the asset used to pay fees (LBTC) with. For LBTC it's hard to guess the right amount to send all funds: it's the sum of all LBTC inputs minus the fee, but you don't know the actual fee until you created the transaction. So we need a way specify the TxBuilder to send all LBTC.
 
