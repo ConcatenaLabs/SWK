@@ -42,6 +42,25 @@ pub use crate::encrypt::{
     encrypt_with_random_nonce, EncryptError,
 };
 pub use crate::error::Error;
+
+/// Whether every input's previous output is where computing a signature hash or finalizing reads
+/// it: for an input with no `witness_utxo`, the output at the input's index of its
+/// `non_witness_utxo`. Both read every input's previous output, whichever input they are for,
+/// with the raw index, flag bits included (the peg-in and issuance bits), and panic when it is
+/// past that transaction's outputs. [`Error::PreviousOutputMissing`] names the first such input.
+pub fn check_previous_outputs(pset: &PartiallySignedTransaction) -> Result<(), Error> {
+    for (input, i) in pset.inputs().iter().enumerate() {
+        if i.witness_utxo.is_none() {
+            if let Some(previous) = i.non_witness_utxo.as_ref() {
+                let index = i.previous_output_index;
+                if index as usize >= previous.output.len() {
+                    return Err(Error::PreviousOutputMissing { input, index });
+                }
+            }
+        }
+    }
+    Ok(())
+}
 pub use crate::keyorigin_xpub::{keyorigin_xpub_from_str, InvalidKeyOriginXpub};
 pub use crate::model::*;
 pub use crate::network::{ElementsParamsBuilder, Network};

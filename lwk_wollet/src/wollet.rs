@@ -1348,6 +1348,8 @@ impl Wollet {
 
     /// Finalize a PSET, extracting a broadcastable transaction
     pub fn finalize(&self, pset: &mut PartiallySignedTransaction) -> Result<Transaction, Error> {
+        // Finalizing reads every input's previous output, and panics on one that is missing.
+        lwk_common::check_previous_outputs(pset)?;
         // elements-miniscript does not finalize PSET inputs if they have signature with different
         // sighashes. To workaround this, if necessary we replace the sighash in the signatures
         // with the sighash set in the PSET input. Then we finalize the PSET and later we replace

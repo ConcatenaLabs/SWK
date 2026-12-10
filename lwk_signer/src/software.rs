@@ -68,22 +68,14 @@ pub enum SignError {
     PreviousOutputMissing { input: usize, index: u32 },
 }
 
-/// A signature hash reads the previous output of every input of the PSET, whichever input it is
-/// for: with no `witness_utxo`, the output at the input's index of its `non_witness_utxo`. The
-/// index is the raw one, flag bits included (the peg-in and issuance bits), as the hash
-/// computation reads it. Each must be there before any signature hash is computed.
+/// [`lwk_common::check_previous_outputs`], as this signer's error.
 fn check_previous_outputs(pset: &PartiallySignedTransaction) -> Result<(), SignError> {
-    for (i, input) in pset.inputs().iter().enumerate() {
-        if input.witness_utxo.is_none() {
-            if let Some(previous) = input.non_witness_utxo.as_ref() {
-                let index = input.previous_output_index;
-                if index as usize >= previous.output.len() {
-                    return Err(SignError::PreviousOutputMissing { input: i, index });
-                }
-            }
+    match lwk_common::check_previous_outputs(pset) {
+        Err(lwk_common::Error::PreviousOutputMissing { input, index }) => {
+            Err(SignError::PreviousOutputMissing { input, index })
         }
+        _ => Ok(()),
     }
-    Ok(())
 }
 
 /// Possible errors when creating a new software signer [`SwSigner`]

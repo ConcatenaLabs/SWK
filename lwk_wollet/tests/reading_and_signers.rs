@@ -399,7 +399,7 @@ fn every_signer_refuses_a_hash_type_that_covers_no_output() {
 /// `psetDetails`, `signingScope`, `signOwn` and `signScoped` take): nothing panics. The wallet's
 /// own reading refuses the PSET; the signing-approval reading and `own_inputs` name only the
 /// wallet's coin; every signer refuses to sign, since a signature hash reads every input's
-/// previous output.
+/// previous output, and so does finalizing.
 #[test]
 fn a_previous_output_past_the_transaction_reaches_no_signer() {
     let (signer, unfunded) = wallet();
@@ -469,9 +469,15 @@ fn a_previous_output_past_the_transaction_reaches_no_signer() {
         let scoped = missing(signer.sign_filtered(&mut q.clone(), Some(&only), None));
         let plain = missing(signer.sign(&mut p.clone()));
         let raw = missing(sign_with_seckey(s0, &mut p.clone()));
-        (reading, only, own, scoped, plain, raw)
+        let finalized = matches!(
+            w.finalize(&mut p.clone()),
+            Err(lwk_wollet::Error::PsetDetailsError(
+                lwk_common::Error::PreviousOutputMissing { input: 1, index: 5 }
+            ))
+        );
+        (reading, only, own, scoped, plain, raw, finalized)
     }));
-    let (reading, only, own, scoped, plain, raw) = outcome.expect("no panic");
+    let (reading, only, own, scoped, plain, raw, finalized) = outcome.expect("no panic");
     assert_eq!(
         reading,
         Reading::Refused,
@@ -486,4 +492,5 @@ fn a_previous_output_past_the_transaction_reaches_no_signer() {
     assert!(scoped, "the scoped signer (signScoped, signOwn) refuses");
     assert!(plain, "Signer.sign refuses");
     assert!(raw, "SecretKey.sign refuses");
+    assert!(finalized, "Wollet.finalize refuses");
 }

@@ -336,6 +336,8 @@ impl<S: Stream> Amp0<S> {
 
         // "finalize" the PSET for Green/AMP0
         let mut pset = amp0pset.pset().clone();
+        // Finalizing reads every input's previous output, and panics on one that is missing.
+        lwk_common::check_previous_outputs(&pset)?;
         let mut scripts = vec![];
 
         // Dummy signature to use a placeholder
