@@ -217,6 +217,12 @@ pub enum Error {
     #[error("Cannot use waterfalls scan with elip151 because it would reveal the blinding key to the server")]
     UsingWaterfallsWithElip151,
 
+    /// A history read page by page kept changing between its two readings, restart after
+    /// restart: the read gives up so as not to return a list that was never the history. The
+    /// scan it belonged to fails as a whole; scanning again later is the remedy.
+    #[error("the history of {what} kept changing while it was read: scan again")]
+    HistoryKeptChanging { what: String },
+
     #[error("Cannot encrypt")]
     CannotEncrypt,
 

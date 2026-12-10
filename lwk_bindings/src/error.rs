@@ -41,6 +41,11 @@ pub enum LwkError {
         status: u16,
         body: Option<String>,
     },
+
+    /// A history read page by page kept changing between its two readings, restart after
+    /// restart; the scan failed as a whole: scan again.
+    #[error("the history of {what} kept changing while it was read: scan again")]
+    HistoryKeptChanging { what: String },
 }
 
 impl From<lwk_wollet::Error> for LwkError {
@@ -48,6 +53,9 @@ impl From<lwk_wollet::Error> for LwkError {
         match value {
             lwk_wollet::Error::EsploraHttpError { url, status, body } => {
                 LwkError::EsploraHttpError { url, status, body }
+            }
+            lwk_wollet::Error::HistoryKeptChanging { what } => {
+                LwkError::HistoryKeptChanging { what }
             }
             other => LwkError::Generic {
                 msg: format!("{other:?}"),
