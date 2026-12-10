@@ -212,6 +212,8 @@ fn every_signer_signs_only_what_the_reading_covers() {
     let at50 = "m/84'/1'/0'/0/50";
     let k50 = key(&signer, at50);
     let s50 = signer.derive_xprv(&path(at50)).unwrap().private_key;
+    let at_other_account = "m/84'/1'/1'/0/0";
+    let k_other_account = key(&signer, at_other_account);
     let stranger = key(
         &SwSigner::new("zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo wrong", false).unwrap(),
         at0,
@@ -268,7 +270,12 @@ fn every_signer_signs_only_what_the_reading_covers() {
         ("the wallet's key under a foreign fingerprint, in a P2WSH of its P2PKH script code", pset(explicit(wsh(&p2pkh_code)), (k0, foreign, path(at0)), Some(p2pkh_code.clone()), None), s0, Reading::Refused, 0, 0),
         ("the wallet's key under a foreign fingerprint and another path, in its P2SH-P2WPKH", pset(explicit(Address::p2shwpkh(&k0, None, PARAMS).script_pubkey()), (k0, foreign, path("m/1")), None, Some(p2wpkh0.clone())), s0, Reading::Refused, 0, 1),
         ("someone else's key, in a script anyone can spend", pset(explicit(anyone.clone()), (stranger, foreign, path(at0)), None, None), s0, Reading::Nobody, 0, 0),
-        ("the wallet's fingerprint beside someone else's key, in a script anyone can spend", pset(explicit(anyone.clone()), (stranger, fp, path(at0)), None, None), s0, Reading::Refused, 0, 0),
+        // The wallet's fingerprint beside a key the written path does not derive: no signer of
+        // the wallet signs it, and the reading leaves it out.
+        ("the wallet's fingerprint beside someone else's key, in a script anyone can spend", pset(explicit(anyone.clone()), (stranger, fp, path(at0)), None, None), s0, Reading::Nobody, 0, 0),
+        // The wallet's fingerprint beside a key of the same seed outside the descriptor (another
+        // account): the software signer derives it and signs, so the reading refuses it.
+        ("the wallet's fingerprint beside a key of the same seed in another account, in a script anyone can spend", pset(explicit(anyone.clone()), (k_other_account, fp, path(at_other_account)), None, None), s0, Reading::Refused, 1, 0),
         ("a key of the wallet's not yet derived, under a foreign fingerprint and another path, in a script anyone can spend", pset(explicit(anyone.clone()), (k50, foreign, path("m/9/9/999")), None, None), s50, Reading::Nobody, 0, 0),
     ];
     let mut broken = vec![];
@@ -385,4 +392,98 @@ fn every_signer_refuses_a_hash_type_that_covers_no_output() {
         }
     }
     assert!(signed.is_empty(), "{signed:#?}");
+}
+
+/// A site's PSET with the wallet's held coin and another input whose previous output is given
+/// only as the whole previous transaction, with an index past its outputs (the path the bindings'
+/// `psetDetails`, `signingScope`, `signOwn` and `signScoped` take): nothing panics. The wallet's
+/// own reading refuses the PSET; the signing-approval reading and `own_inputs` name only the
+/// wallet's coin; every signer refuses to sign, since a signature hash reads every input's
+/// previous output.
+#[test]
+fn a_previous_output_past_the_transaction_reaches_no_signer() {
+    let (signer, unfunded) = wallet();
+    let at0 = "m/84'/1'/0'/0/0";
+    let k0 = key(&signer, at0);
+    let s0 = signer.derive_xprv(&path(at0)).unwrap().private_key;
+    let address = unfunded.address(Some(0)).unwrap().address().clone();
+    let spent = [TxOutSecrets::new(
+        asset(),
+        AssetBlindingFactor::zero(),
+        30_000,
+        ValueBlindingFactor::zero(),
+    )];
+    let secp = elements::secp256k1_zkp::Secp256k1::new();
+    let own_coin = TxOut::new_not_last_confidential(
+        &mut rand::thread_rng(),
+        &secp,
+        30_000,
+        address,
+        asset(),
+        &spent,
+    )
+    .unwrap()
+    .0;
+    let paying = elements::Transaction {
+        version: 2,
+        lock_time: elements::LockTime::ZERO,
+        input: vec![elements::TxIn {
+            previous_output: OutPoint::new(Txid::from_byte_array([47; 32]), 0),
+            ..Default::default()
+        }],
+        output: vec![own_coin.clone()],
+    };
+    let held = OutPoint::new(paying.txid(), 0);
+    let (_, w) = wallet_holding(Some(paying));
+    let fp = signer.fingerprint();
+
+    let other = elements::Transaction {
+        version: 2,
+        lock_time: elements::LockTime::ZERO,
+        input: vec![elements::TxIn::default()],
+        output: vec![explicit(Script::from(vec![0x51]))],
+    };
+    let mut p = pset_at(held, own_coin, (k0, fp, path(at0)), None, None);
+    let mut input = Input::from_prevout(OutPoint::new(other.txid(), 0));
+    input.previous_output_index = 5;
+    input.non_witness_utxo = Some(other);
+    p.add_input(input);
+
+    let missing = |r: Result<u32, lwk_signer::SignError>| {
+        matches!(
+            r,
+            Err(lwk_signer::SignError::PreviousOutputMissing { input: 1, index: 5 })
+        )
+    };
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let reading = read(&w, &p);
+        // The other parts of the bindings' details, read on their own.
+        let _ = lwk_common::pset_signatures(&p);
+        let _ = lwk_common::pset_issuances(&p);
+        let scope = w.signing_scope(&p, &[]).expect("the approval reading");
+        let only: Vec<usize> = scope.signed.iter().map(|c| c.index).collect();
+        let own = w.own_inputs(&p).expect("own inputs");
+        let mut q = p.clone();
+        lwk_wollet::strip_key_origins(&mut q);
+        w.add_details(&mut q).unwrap();
+        let scoped = missing(signer.sign_filtered(&mut q.clone(), Some(&only), None));
+        let plain = missing(signer.sign(&mut p.clone()));
+        let raw = missing(sign_with_seckey(s0, &mut p.clone()));
+        (reading, only, own, scoped, plain, raw)
+    }));
+    let (reading, only, own, scoped, plain, raw) = outcome.expect("no panic");
+    assert_eq!(
+        reading,
+        Reading::Refused,
+        "the wallet's reading: no previous output"
+    );
+    assert_eq!(
+        only,
+        vec![0],
+        "the approval reading names only the wallet's coin"
+    );
+    assert_eq!(own, vec![0], "own_inputs names only the wallet's coin");
+    assert!(scoped, "the scoped signer (signScoped, signOwn) refuses");
+    assert!(plain, "Signer.sign refuses");
+    assert!(raw, "SecretKey.sign refuses");
 }

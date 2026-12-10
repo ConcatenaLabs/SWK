@@ -12,13 +12,18 @@ This is done with `Wollet::get_details()`, which returns:
 If the `Signer` fingerprint is included in the missing signatures,
 then a `Signer` with that fingerprint expected to sign.
 
-An input that carries one of the wallet's keys (by its fingerprint, or by the key itself
-whatever fingerprint is written beside it) on a script that is not the wallet's is refused:
-a signer of the wallet would sign it, so it is not shown as someone else's.
+An input that carries one of the wallet's keys on a script that is not the wallet's is refused:
+a signer of the wallet would sign it, so it is not shown as someone else's. The key is the
+wallet's when the key itself is one the wallet knows, whatever fingerprint is written beside it,
+or when the wallet's fingerprint is written beside it and the written path does not derive a
+different key from the wallet's descriptor. A path outside the descriptor's derivation (another
+account of the same seed) cannot be checked, and the fingerprint is enough there.
 
-The raw-secret signer (`sign_with_seckey`, `SecretKey.sign` in the bindings) signs only an input
-whose presented script commits to its key, and refuses the hash types the software signer refuses
-(`none` in any combination, and `single` with no output at its index).
+The raw-secret signer (`sign_with_seckey`, `SecretKey.sign` in the bindings) knows no wallet. It
+signs every input whose presented script commits to its key (its P2WPKH or P2SH-P2WPKH, or a P2WSH
+or P2SH script that holds it), segwit and wrapped-segwit inputs only, and refuses the hash types
+the software signer refuses (`none` in any combination, and `single` with no output at its index).
+Use it only on a transaction you built, or after the wallet's reading named that input.
 
 ### What the reading cannot know
 
@@ -44,7 +49,7 @@ than with `Signer.sign` or `SecretKey.sign`. Which call does that depends on the
   built by anyone else.
 * Rust: `Wollet::own_inputs` or `Wollet::signing_scope` names the inputs, and
   `SwSigner::sign_filtered` signs only those.
-* Python, Kotlin and Swift: no scoped signer yet.
+* Python, Kotlin, Swift and Go: no scoped signer yet.
 
 The balance can be shown to the user or validated against the `Signer` expectations.
 

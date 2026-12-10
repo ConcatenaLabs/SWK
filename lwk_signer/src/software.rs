@@ -60,6 +60,30 @@ pub enum SignError {
     /// ([`lwk_common::sighash_refusal`]; [`lwk_common::SighashRefusal::code`] names which)
     #[error("{0}")]
     SighashRefused(lwk_common::SighashRefusal),
+
+    /// An input of the PSET gives its previous output only as the whole previous transaction,
+    /// and its output index (flag bits included) is past that transaction's outputs: no signature
+    /// hash can be computed, for any input
+    #[error("input {input}: the previous transaction given has no output {index}")]
+    PreviousOutputMissing { input: usize, index: u32 },
+}
+
+/// A signature hash reads the previous output of every input of the PSET, whichever input it is
+/// for: with no `witness_utxo`, the output at the input's index of its `non_witness_utxo`. The
+/// index is the raw one, flag bits included (the peg-in and issuance bits), as the hash
+/// computation reads it. Each must be there before any signature hash is computed.
+fn check_previous_outputs(pset: &PartiallySignedTransaction) -> Result<(), SignError> {
+    for (i, input) in pset.inputs().iter().enumerate() {
+        if input.witness_utxo.is_none() {
+            if let Some(previous) = input.non_witness_utxo.as_ref() {
+                let index = input.previous_output_index;
+                if index as usize >= previous.output.len() {
+                    return Err(SignError::PreviousOutputMissing { input: i, index });
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Possible errors when creating a new software signer [`SwSigner`]
@@ -427,6 +451,7 @@ impl SwSigner {
                 }
             }
             let msg = if mine {
+                check_previous_outputs(pset)?;
                 Some(pset.sighash_msg(i, &mut sighash_cache, None, genesis_hash)?)
             } else {
                 None
@@ -600,10 +625,15 @@ fn script_binds_key(
 }
 
 /// Sign a PSET with a given secret key: every input whose key origins list the key's public key
-/// and whose script commits to that key ([`script_binds_key`]). An input under any other script
-/// is left unsigned, whatever its key origins say: a wallet's reading of the PSET
-/// (`lwk_common::pset_balance`) reads an input carrying the wallet's key only on the wallet's own
-/// script, and refuses it on any other, so what this signs is what that reading covers.
+/// and whose script commits to that key ([`script_binds_key`]): its P2WPKH or P2SH-P2WPKH, or a
+/// P2WSH or P2SH script that holds the key. Segwit and wrapped-segwit inputs only: a listed key
+/// under bare P2PKH or P2PK is left unsigned. An input under any other script is left unsigned,
+/// whatever its key origins say.
+///
+/// This signer knows no wallet: it signs every input whose script commits to its key, including
+/// one a wallet's reading leaves out (a key at an index the wallet never derived, written beside
+/// another fingerprint and path). Use it only on a transaction you built, or after the wallet's
+/// reading named that input.
 ///
 /// The kit's hash-type rule applies as it does to [`Signer::sign`] ([`lwk_common::sighash_refusal`]
 /// with no list of allowed types): `none` in any combination, and `single` on an input with no
@@ -632,11 +662,20 @@ pub fn sign_with_seckey(
     let mut sighash_cache = SighashCache::new(&tx);
     let mut signature_added = 0;
     let genesis_hash = elements_miniscript::elements::BlockHash::all_zeros();
+    // A signature hash only for the inputs this signs, each checked to have its previous output.
     let mut messages = vec![];
-    for i in 0..pset.inputs().len() {
-        let msg = pset
-            .sighash_msg(i, &mut sighash_cache, None, genesis_hash)?
-            .to_secp_msg();
+    for (i, input) in pset.inputs().iter().enumerate() {
+        let signs = script_binds_key(input, &signing_pk)
+            && input.bip32_derivation.contains_key(&signing_pk);
+        let msg = if signs {
+            check_previous_outputs(pset)?;
+            Some(
+                pset.sighash_msg(i, &mut sighash_cache, None, genesis_hash)?
+                    .to_secp_msg(),
+            )
+        } else {
+            None
+        };
         messages.push(msg);
     }
 
@@ -645,9 +684,9 @@ pub fn sign_with_seckey(
             .sighash_type
             .map(|h| h.ecdsa_hash_ty().unwrap_or(EcdsaSighashType::All))
             .unwrap_or(EcdsaSighashType::All);
-        if !script_binds_key(input, &signing_pk) {
+        let Some(msg) = msg else {
             continue;
-        }
+        };
         for pk in input.bip32_derivation.keys() {
             if pk == &signing_pk {
                 let sig = secp.sign_ecdsa_low_r(&msg, &seckey);
@@ -1113,5 +1152,77 @@ mod tests {
         // ANCHOR_END: test_bip85_derivation
 
         Ok(())
+    }
+
+    /// An input whose previous output is given only as the whole previous transaction, with an
+    /// index past that transaction's outputs, or with the peg-in or issuance flag bit set in its
+    /// index: no signer panics on it; each returns, signing nothing.
+    #[test]
+    fn no_signer_panics_on_a_previous_output_index_past_the_transaction() {
+        use elements_miniscript::elements::{
+            confidential, pset::Input, pset::Output, AssetId, OutPoint, Script, Transaction, TxIn,
+            TxOut,
+        };
+        let signer = SwSigner::new(
+            "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
+            false,
+        )
+        .unwrap();
+        let path: DerivationPath = "m/84'/1'/0'/0/0".parse().unwrap();
+        let xprv = signer.derive_xprv(&path).unwrap();
+        let secp = Secp256k1::new();
+        let pk = bitcoin::PublicKey::new(xprv.private_key.public_key(&secp));
+        let asset = AssetId::from_slice(&[1; 32]).unwrap();
+        let script = elements_miniscript::elements::Address::p2wpkh(
+            &pk,
+            None,
+            &elements_miniscript::elements::AddressParams::ELEMENTS,
+        )
+        .script_pubkey();
+        let previous = Transaction {
+            version: 2,
+            lock_time: elements_miniscript::elements::LockTime::ZERO,
+            input: vec![TxIn::default()],
+            output: vec![TxOut {
+                asset: confidential::Asset::Explicit(asset),
+                value: confidential::Value::Explicit(10_000),
+                nonce: confidential::Nonce::Null,
+                script_pubkey: script,
+                witness: Default::default(),
+            }],
+        };
+        let mut panicked = vec![];
+        for (what, index) in [
+            ("an index past the outputs", 5u32),
+            ("the peg-in flag", 1 << 30),
+            ("the issuance flag", 1 << 31),
+        ] {
+            let mut pset = PartiallySignedTransaction::new_v2();
+            let mut input = Input::from_prevout(OutPoint::new(previous.txid(), 0));
+            input.previous_output_index = index;
+            input.non_witness_utxo = Some(previous.clone());
+            input
+                .bip32_derivation
+                .insert(pk, (signer.fingerprint(), path.clone()));
+            pset.add_input(input);
+            pset.add_output(Output::new_explicit(Script::new(), 10_000, asset, None));
+            let mut a = pset.clone();
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = sign_with_seckey(xprv.private_key, &mut a);
+            }))
+            .is_err()
+            {
+                panicked.push(format!("sign_with_seckey, {what}"));
+            }
+            let mut b = pset.clone();
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = signer.sign(&mut b);
+            }))
+            .is_err()
+            {
+                panicked.push(format!("SwSigner::sign, {what}"));
+            }
+        }
+        assert!(panicked.is_empty(), "{panicked:#?}");
     }
 }
