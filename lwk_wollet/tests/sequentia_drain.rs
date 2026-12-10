@@ -1130,10 +1130,7 @@ fn carrier_output_is_zero_and_small() {
     );
     assert!(carrier.nonce.is_null(), "no nonce, so not a data output");
     assert!(!carrier.asset.is_explicit());
-    assert!(
-        rangeproof < 100,
-        "the exact-value proof is small: {rangeproof} B"
-    );
+    assert_eq!(rangeproof, 65, "the exact-value proof of 0");
     // Nothing is burned: what the explicit outputs and the fee hold is the coin.
     let explicit: u64 = tx.output.iter().filter_map(|o| o.value.explicit()).sum();
     assert_eq!(explicit, c.unblinded.value);
@@ -2343,7 +2340,9 @@ fn the_fee_is_on_the_full_size() {
             .is_some_and(|v| v.contains("min relay fee not met")),
         "{verdict:?}"
     );
+    assert_eq!(fee_of(&discounted).0, 24, "the discounted size's fee");
     let full = drain(&a, vec![c.outpoint], &b.clear(1));
+    assert_eq!(fee_of(&full).0, 30, "the full size's fee at the floor rate");
     println!(
         "the same drain on the full size: fee {}, vsize {}",
         fee_of(&full).0,
@@ -2390,5 +2389,5 @@ fn the_fee_is_on_the_full_size() {
             );
         }
     }
-    assert!(fees[0] < fees[1], "{fees:?}");
+    assert_eq!(fees, vec![516, 2748], "discounted, then full size");
 }

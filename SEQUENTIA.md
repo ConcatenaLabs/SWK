@@ -238,9 +238,10 @@ Changes by file:
   committed, no nonce (so not a data output), its range proof an exact proof
   of 0, which the node accepts only on an unspendable output.
   A send spends every coin of the paying asset only when it is the Max.
-  Under the `sequentia` feature the fee is the rate on the full size (no
-  discount for confidential outputs, which no Sequentia chain accepts;
-  `enable_ct_discount` remains for a chain that does).
+  The fee is the rate on the size the network's nodes count: the full size on
+  Sequentia's networks, a regtest and custom chains, the discounted size
+  for confidential outputs only on Liquid and Liquid testnet, whatever the
+  build's features; `enable_ct_discount` and `disable_ct_discount` override it.
   `lwk_common::is_blinding_carrier` recognises the carrier (script `6a`, no
   nonce, a range proof of exactly 0); the history and the PSET
   details do not count it as a burn or a recipient, and `bump_fee_of` passes

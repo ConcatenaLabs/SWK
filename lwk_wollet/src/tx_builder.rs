@@ -624,9 +624,10 @@ impl TxBuilder {
             network,
             recipients: vec![],
             fee_rate: 100.0,
-            // A Sequentia node counts every byte of a confidential output: no Sequentia chain
-            // accepts the discount for confidential transactions.
-            ct_discount: !cfg!(feature = "sequentia"),
+            // Only the Liquid chains' nodes accept the discount for confidential transactions
+            // (`accept_discount_ct`). Every other network's node, Sequentia's, a regtest's or a
+            // custom chain's, counts every byte of a confidential output's proofs.
+            ct_discount: matches!(network, Network::Liquid | Network::TestnetLiquid),
             issuance_request: IssuanceRequest::None,
             drain_lbtc: false,
             drain_to: None,
@@ -860,18 +861,18 @@ impl TxBuilder {
 
     /// Use ELIP200 discounted fees for Confidential Transactions
     ///
-    /// Only a chain whose nodes accept the discount (`accept_discount_ct`: the Liquid chains)
-    /// relays a transaction sized this way; no Sequentia chain does, and there a confidential
+    /// Only a chain whose nodes accept the discount (`accept_discount_ct`) relays a transaction
+    /// sized this way: Liquid and Liquid testnet, where it is the default. On any other network
+    /// (Sequentia's, a regtest, a custom chain) the default is the full size, and a confidential
     /// transaction sized with the discount is refused for its fee (`min relay fee not met`).
-    /// Under the `sequentia` feature the builder weighs the full size by default.
     pub fn enable_ct_discount(mut self) -> Self {
         self.ct_discount = true;
         self
     }
 
     /// Do not use ELIP200 discounted fees for Confidential Transactions: weigh the full size,
-    /// as a node that does not accept the discount counts it. The default under the
-    /// `sequentia` feature.
+    /// as a node that does not accept the discount counts it. The default on every network but
+    /// Liquid and Liquid testnet.
     pub fn disable_ct_discount(mut self) -> Self {
         self.ct_discount = false;
         self
@@ -2448,6 +2449,23 @@ mod tests {
     use elements::encode::Decodable;
 
     use super::*;
+
+    /// The default sizing follows the network: the discount only where the nodes accept it.
+    #[test]
+    fn sizing_follows_the_network() {
+        use crate::Network;
+        let discount =
+            |n: Network| format!("{:?}", TxBuilder::new(n)).contains("ct_discount: true");
+        assert!(discount(Network::Liquid));
+        assert!(discount(Network::TestnetLiquid));
+        assert!(!discount(Network::sequentia_testnet()));
+        assert!(!discount(Network::default_regtest()));
+        // The caller's switch overrides it either way.
+        let b = TxBuilder::new(Network::sequentia_testnet()).enable_ct_discount();
+        assert!(format!("{b:?}").contains("ct_discount: true"));
+        let b = TxBuilder::new(Network::Liquid).disable_ct_discount();
+        assert!(format!("{b:?}").contains("ct_discount: false"));
+    }
     use crate::{
         clients::LastUnused, update::default_blockheader, DownloadTxResult, WolletBuilder,
     };
@@ -2805,16 +2823,6 @@ mod data_output_tests {
         assert_eq!(super::dust_threshold(&p2wpkh, Some(37_000_000)), 38);
         assert_eq!(super::dust_threshold(&p2sh, Some(37_000_000)), 60);
         assert_eq!(super::dust_threshold(&p2tr, Some(37_000_000)), 41);
-    }
-
-    /// A builder weighs the full size by default: no Sequentia chain accepts the discount for
-    /// confidential transactions.
-    #[cfg(feature = "sequentia")]
-    #[test]
-    fn full_size_by_default() {
-        let b = TxBuilder::new(crate::Network::default_regtest());
-        assert!(format!("{b:?}").contains("ct_discount: false"));
-        assert!(format!("{:?}", b.enable_ct_discount()).contains("ct_discount: true"));
     }
 
     /// Explicit coins of `a`, one per value, to the wallet's first address.

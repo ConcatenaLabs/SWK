@@ -1584,7 +1584,8 @@ fn test_ct_discount() {
     let recipient = format!(" --recipient {address}:{sats}");
     let policy_asset_id = env.elementsd_policy_asset().to_string();
 
-    // Default (with CT discount)
+    // Default on regtest: the full size, as a regtest node, which does not accept the CT
+    // discount, counts it (the discount applies by default on Liquid and Liquid testnet only)
     let r = sh(&format!("{cli} wallet send -w w1 {recipient}"));
     let pset = get_str(&r, "pset");
     complete(&cli, "w1", pset, signers);
@@ -1599,7 +1600,8 @@ fn test_ct_discount() {
         .as_u64()
         .unwrap();
 
-    assert_eq!(fee_default, 26);
+    // The discounted size priced this send at 26.
+    assert!(fee_default > 26, "{fee_default}");
 
     sh(&format!("{cli} server stop"));
     t.join().unwrap();
