@@ -227,7 +227,8 @@ mod tests {
         for (name, pset, index) in shapes() {
             expected.push_str(&format!("{name}|{index}|{pset}\n"));
         }
-        let file = include_str!("../test_data/previous_output_missing.txt");
+        // A checkout may turn the file's line endings into CRLF (Windows).
+        let file = include_str!("../test_data/previous_output_missing.txt").replace("\r\n", "\n");
         assert_eq!(
             file, expected,
             "EXPECTED-FILE-START\n{expected}EXPECTED-FILE-END"
