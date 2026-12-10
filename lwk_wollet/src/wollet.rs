@@ -908,6 +908,9 @@ impl Wollet {
             if txout.script_pubkey.is_empty() {
                 continue; // the explicit fee output
             }
+            if lwk_common::is_blinding_carrier(txout) {
+                continue; // it carries the blinding; the builder adds one again when needed
+            }
             if matches!(wtx.outputs.get(i), Some(Some(o)) if o.ext_int == Chain::Internal) {
                 continue; // our own change — the builder regenerates it
             }
@@ -1516,7 +1519,11 @@ fn tx_type(
         .any(|i| !i.asset_issuance.is_null() && i.asset_issuance.asset_blinding_nonce != ZERO_TWEAK)
     {
         "reissuance".to_string()
-    } else if tx.output.iter().any(|o| o.script_pubkey == burn_script) {
+    } else if tx
+        .output
+        .iter()
+        .any(|o| o.script_pubkey == burn_script && !lwk_common::is_blinding_carrier(o))
+    {
         "burn".to_string()
     } else if balance.len() == 1 && balance.get(policy_asset) == Some(&(fee as i64)) {
         "redeposit".to_string()

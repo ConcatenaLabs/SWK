@@ -26,10 +26,11 @@ on top of the upstream history, listed precisely in [SEQUENTIA.md](SEQUENTIA.md)
 - **Transparent-by-default handling**: Sequentia flips the Elements/Liquid
   default, so unblinded (explicit) outputs are ordinary wallet funds. Behind the
   `sequentia` cargo feature, explicit outputs participate in balance, coin
-  selection, and history, and change is sent unblinded unless the wallet holds
-  a confidential UTXO (Elements requires a blinded output to balance a blinded
-  input, and coin selection may pick one). Confidential transactions remain
-  available, opt-in.
+  selection, and history. Coin selection takes explicit coins before
+  confidential ones and only as many as a send needs, and change is sent
+  unblinded unless the transaction spends a confidential coin (Elements
+  requires a blinded output to balance a blinded input). Confidential
+  transactions remain available, opt-in.
 - **The dual-chain kit**: every standard Sequentia wallet is also a Bitcoin
   (testnet4) wallet, from one seed. Behind the `btc` cargo features, SWK ships a
   Bitcoin parent-chain wallet (BIP84 P2WPKH: scan, balance, send, fee estimates)
@@ -38,6 +39,9 @@ on top of the upstream history, listed precisely in [SEQUENTIA.md](SEQUENTIA.md)
 - **Open-fee-market support**: fees can be paid in any accepted asset.
   `TxBuilder::fee_asset(asset, rate)` selects the fee asset, and RBF/CPFP rescue
   primitives (`bump_fee_of`, `replace_tx_of`, `cpfp_of`) work with any-asset fees.
+  On a Sequentia network the fee is the fee rate on the transaction's full size,
+  confidential outputs' proofs included, as its nodes count it; the discount for
+  confidential transactions applies by default only on Liquid and Liquid testnet.
 - **Staking**: `sequentia_stake_script` / `TxBuilder::add_stake_output` build the
   CSV-locked bonding output used to stake Sequence tokens for block production
   (the only place the Sequence token is special), and `sequentia_stake_records`

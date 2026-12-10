@@ -193,6 +193,11 @@ name = "sequentia_sizes"
 path = "tests/sequentia_sizes.rs"
 required-features = ["sequentia"]
 
+[[test]]
+name = "sequentia_drain"
+path = "tests/sequentia_drain.rs"
+required-features = ["sequentia"]
+
 [[example]]
 name = "list_transactions"
 
