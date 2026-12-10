@@ -116,7 +116,9 @@ impl EsploraClientBuilder {
         self
     }
 
-    /// Set a timeout in seconds for requests
+    /// Set a timeout in seconds for requests: natively the client applies it to every request
+    /// it sends; in a browser each request is given it on its own, and 60 seconds apply when
+    /// none is set.
     pub fn timeout(mut self, timeout: u8) -> Self {
         self.timeout = Some(timeout);
         self

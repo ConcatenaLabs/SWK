@@ -77,6 +77,12 @@ pub struct EsploraClient {
     /// The cached token for authenticated services, it will be Some only when
     /// the token provider is `TokenProvider::Blockstream`
     token: Mutex<Option<String>>,
+
+    /// The builder's timeout in seconds. Natively the client applies it to every request; in a
+    /// browser, where the client has none, each request is given it (or
+    /// [`DEFAULT_WASM_REQUEST_TIMEOUT_SECS`]) on its own ([`Self::bounded`]).
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    timeout: Option<u8>,
 }
 
 impl EsploraClient {
@@ -91,7 +97,7 @@ impl EsploraClient {
 
     pub(crate) async fn last_block_hash(&mut self) -> Result<elements::BlockHash, crate::Error> {
         let response = self.get_with_retry(&self.tip_hash_url).await?;
-        Ok(BlockHash::from_str(&response.text().await?)?)
+        Ok(BlockHash::from_str(&read_text(response).await?)?)
     }
 
     /// Async version of [`crate::blocking::BlockchainBackend::tip()`]
@@ -104,7 +110,7 @@ impl EsploraClient {
     async fn header(&mut self, last_block_hash: BlockHash) -> Result<elements::BlockHeader, Error> {
         let header_url = format!("{}/block/{}/header", self.base_url, last_block_hash);
         let response = self.get_with_retry(&header_url).await?;
-        let header_bytes = Vec::<u8>::from_hex(&response.text().await?)?;
+        let header_bytes = Vec::<u8>::from_hex(&read_text(response).await?)?;
 
         let header = elements::BlockHeader::consensus_decode(&header_bytes[..])?;
         Ok(header)
@@ -119,7 +125,7 @@ impl EsploraClient {
 
         let tx_hex = tx.serialize().to_hex();
         let response = self.post_with_retry(&self.broadcast_url, &tx_hex).await?;
-        let text = response.text().await?;
+        let text = read_text(response).await?;
         let txid = elements::Txid::from_str(&text).map_err(|e| {
             crate::Error::Generic(format!(
                 "Failed to parse response to txid. Response: {text}, Error: {e}"
@@ -132,7 +138,7 @@ impl EsploraClient {
     pub async fn get_transaction(&self, txid: Txid) -> Result<elements::Transaction, Error> {
         let tx_url = format!("{}/tx/{}/raw", self.base_url, txid);
         let response = self.get_with_retry(&tx_url).await?;
-        let tx = elements::Transaction::consensus_decode(&response.bytes().await?[..])?;
+        let tx = elements::Transaction::consensus_decode(&read_body(response).await?[..])?;
 
         Ok(tx)
     }
@@ -165,13 +171,13 @@ impl EsploraClient {
                     None => {
                         let block_height = format!("{}/block-height/{}", self.base_url, height);
                         let response = self.get_with_retry(&block_height).await?;
-                        BlockHash::from_str(&response.text().await?)?
+                        BlockHash::from_str(&read_text(response).await?)?
                     }
                 };
 
                 let block_header = format!("{}/block/{}/header", self.base_url, block_hash);
                 let response = self.get_with_retry(&block_header).await?;
-                let header_bytes = Vec::<u8>::from_hex(&response.text().await?)?;
+                let header_bytes = Vec::<u8>::from_hex(&read_text(response).await?)?;
 
                 let header = elements::BlockHeader::consensus_decode(&header_bytes[..])?;
 
@@ -352,16 +358,16 @@ impl EsploraClient {
             Err(e) => return Err(e),
         };
         if response.status() != StatusCode::OK {
-            return Err(Error::Generic(response.text().await?));
+            return Err(Error::Generic(read_text(response).await?));
         }
-        let status: TxStatus = serde_json::from_str(&response.text().await?)?;
+        let status: TxStatus = serde_json::from_str(&read_text(response).await?)?;
         Ok(status.confirmed)
     }
 
     async fn get_esplora_txs(&self, url: &str) -> Result<Vec<EsploraTx>, Error> {
         let response = self.get_fresh_with_retry(url).await?;
         // TODO going through string and then json is not as efficient as it could be but we prioritize debugging for now
-        let text = response.text().await?;
+        let text = read_text(response).await?;
         match serde_json::from_str(&text) {
             Ok(e) => Ok(e),
             Err(e) => {
@@ -388,7 +394,7 @@ impl EsploraClient {
             );
             let response = self.get_fresh_with_retry(&url).await?;
             let status = response.status().as_u16();
-            let body = response.text().await?;
+            let body = read_text(response).await?;
 
             if status != 200 {
                 return Err(Error::Generic(body));
@@ -445,11 +451,13 @@ impl EsploraClient {
     ///   reorganised away, on both servers and through the descriptor and batch requests
     ///   (162,323 pairs of block events); and every pair of single removals or insertions at any
     ///   position (36,900 schedules).
-    /// - Three block events can lose one: with confirmed `[1, 2, 3, 4, 5]` and unconfirmed
-    ///   `[50]`, the newest block reorganised away (5 back in the mempool) after request 1, 50
-    ///   mined after request 2, its block reorganised away after request 3, the list read is
-    ///   `[1, 2, 50, 3, 4]`, with 5 missing; of 283,920 such triples, 3 lose an entry and 7 list
-    ///   one twice.
+    /// - Three block events can lose an entry that moves between a block and the mempool: with
+    ///   confirmed `[1, 2, 3, 4, 5]` and unconfirmed `[50]`, the newest block reorganised away
+    ///   after request 1 (5 back in the mempool), 5 mined again after request 2, and its block
+    ///   reorganised away again after request 3, the list read is `[1, 2, 50, 3, 4]`: 5, confirmed
+    ///   at the start and in the mempool at the end, is missing
+    ///   (`three_block_events_can_lose_an_entry`). Of 283,920 such triples, 3 lose an entry and 7
+    ///   list one twice; none loses an entry confirmed throughout.
     /// - With removals and insertions at any position: three changes can when an entry leaves
     ///   and comes back (remove the first entry after request 1, put it back after request 2,
     ///   remove it after request 3: `[1, 2, 4, 5]`, with 3 missing), and four with entries that
@@ -485,7 +493,7 @@ impl EsploraClient {
         );
         let response = self.get_fresh_with_retry(&url).await?;
         let status = response.status().as_u16();
-        let body = response.text().await?;
+        let body = read_text(response).await?;
 
         if status != 200 {
             return Err(Error::Generic(body));
@@ -746,7 +754,7 @@ impl EsploraClient {
                 let url = format!("{}/v1/server_recipient", self.base_url);
                 let response = self.get_with_retry(&url).await?;
                 let status = response.status().as_u16();
-                let body = response.text().await?;
+                let body = read_text(response).await?;
                 if status != 200 {
                     return Err(Error::Generic(body));
                 }
@@ -872,7 +880,7 @@ impl EsploraClient {
             let response = self.get_fresh_with_retry(&full_url).await?;
 
             let status = response.status();
-            let body = response.text().await?;
+            let body = read_text(response).await?;
 
             if status != StatusCode::OK {
                 if status == StatusCode::UNPROCESSABLE_ENTITY && retry_count < MAX_RETRIES {
@@ -1026,7 +1034,7 @@ impl EsploraClient {
 
         let response = self.get_with_retry(&url).await?;
         let status = response.status();
-        let body = response.text().await?;
+        let body = read_text(response).await?;
 
         if status != StatusCode::OK {
             return Err(Error::Generic(body));
@@ -1146,6 +1154,27 @@ impl EsploraClient {
 
     const MAX_HTTP_RETRIES: u32 = 6;
 
+    /// A request bounded in time. Natively the client's own timeout (the builder's, when it sets
+    /// one) applies and this changes nothing. In a browser the client has no timeout of its own,
+    /// and a fetch has none either: a server that never finishes its answer would hold the
+    /// request for ever. So each request is given the builder's timeout, or
+    /// [`DEFAULT_WASM_REQUEST_TIMEOUT_SECS`]; past it the fetch is aborted and the request fails
+    /// with a timeout error. The bound covers reading the answer as well as waiting for it.
+    fn bounded(&self, builder: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let secs = self
+                .timeout
+                .map(u64::from)
+                .unwrap_or(DEFAULT_WASM_REQUEST_TIMEOUT_SECS);
+            builder.timeout(std::time::Duration::from_secs(secs))
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            builder
+        }
+    }
+
     async fn get_with_retry(&self, url: &str) -> Result<Response, Error> {
         self.get_with_retry_as(url, false).await
     }
@@ -1157,7 +1186,8 @@ impl EsploraClient {
     /// client and the server to revalidate before answering, and that a cache may ignore. In the
     /// browser what counts is the fetch cache mode `no-store`, which is not a request header (so
     /// it asks for no CORS preflight): the browser neither answers from its own cache nor stores
-    /// the answer, and sends `Cache-Control: no-cache` and `Pragma: no-cache` itself.
+    /// the answer, and by the Fetch standard sends `Cache-Control: no-cache` and
+    /// `Pragma: no-cache` itself.
     async fn get_fresh_with_retry(&self, url: &str) -> Result<Response, Error> {
         self.get_with_retry_as(url, true).await
     }
@@ -1169,7 +1199,7 @@ impl EsploraClient {
         while num_attempts < Self::MAX_HTTP_RETRIES {
             self.requests
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let builder = self.client.get(url);
+            let builder = self.bounded(self.client.get(url));
             let builder = if fresh { no_cache(builder) } else { builder };
             let builder = match &self.token_provider {
                 TokenProvider::None => builder,
@@ -1254,7 +1284,7 @@ impl EsploraClient {
         while num_attempts < Self::MAX_HTTP_RETRIES {
             self.requests
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let builder = self.client.post(url).body(body.to_owned());
+            let builder = self.bounded(self.client.post(url).body(body.to_owned()));
             let builder = match &self.token_provider {
                 TokenProvider::None => builder,
                 TokenProvider::Static(token) => {
@@ -1378,6 +1408,7 @@ impl EsploraClientBuilder {
             network: self.network,
             concurrency: self.concurrency.unwrap_or(1),
             requests: AtomicUsize::new(0),
+            timeout: self.timeout,
             waterfalls_encrypted_descriptors: HashMap::new(),
             token_provider: self.token_provider,
             #[cfg(not(target_arch = "wasm32"))]
@@ -1459,9 +1490,8 @@ const HISTORY_RESTART_PAUSE_MS: u64 = 1;
 const MAX_ESPLORA_PAGES: usize = 100_000;
 
 /// Waits before restart `attempt` (from 1) of a history read page by page: 250, 500, 1,000 and
-/// 2,000 ms, natively and in a browser page. It uses the client's own timer, which in the wasm
-/// build needs a `window`: in a browser worker it has none, the wait fails, and the restarts run
-/// back to back (SWK #113).
+/// 2,000 ms. Natively on the runtime's timer; in the wasm build on the JavaScript global scope's
+/// `setTimeout`, which a page, a web worker, an extension's service worker and node all have.
 async fn pause_before_restart(attempt: usize) {
     let ms = HISTORY_RESTART_PAUSE_MS << (attempt.saturating_sub(1).min(16));
     let _ = async_sleep(ms).await;
@@ -1645,13 +1675,63 @@ fn encrypt(plaintext: &str, recipient: Recipient) -> Result<String, Error> {
     Ok(result)
 }
 
+/// The most bytes the client reads of one answer, natively: 128 MiB. The largest honest answers
+/// are an Esplora address's first answer (up to 50 unconfirmed and 25 confirmed transactions, in
+/// full) and a Waterfalls descriptor page (up to 1,000 addresses of up to 100 confirmed entries
+/// each with the server's defaults, about 17 MB). The largest first answer measured on the
+/// testnet is 3.3 MB: 29 transactions, one of 2,755 inputs and 2.2 MB of JSON. The cap is 39
+/// times that, and 7.5 times the Waterfalls page. A larger answer is refused
+/// ([`Error::ResponseTooLarge`]) before more is read. In a browser the answer is read whole, with
+/// no cap: reqwest reads a body in pieces there only with its `stream` feature, which adds
+/// `wasm-streams` to the wasm package (SWK #116); the request's time bound
+/// ([`EsploraClient::bounded`]) still ends a body that never finishes.
+#[cfg(not(test))]
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+const MAX_ANSWER_BYTES: usize = 128 * 1024 * 1024;
+/// In tests, which send endless answers, the cap is 1 MiB.
+#[cfg(test)]
+const MAX_ANSWER_BYTES: usize = 1024 * 1024;
+
+/// The time bound on one request in a browser when the builder sets no timeout, in seconds.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+pub const DEFAULT_WASM_REQUEST_TIMEOUT_SECS: u64 = 60;
+
+/// An answer's body, natively at most [`MAX_ANSWER_BYTES`], read piece by piece and refused as
+/// soon as it goes past.
+#[cfg(not(target_arch = "wasm32"))]
+async fn read_body(mut response: Response) -> Result<Vec<u8>, Error> {
+    let url = response.url().to_string();
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        if body.len() + chunk.len() > MAX_ANSWER_BYTES {
+            return Err(Error::ResponseTooLarge {
+                url,
+                limit: MAX_ANSWER_BYTES,
+            });
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
+/// An answer's body, in a browser read whole (see [`MAX_ANSWER_BYTES`]).
+#[cfg(target_arch = "wasm32")]
+async fn read_body(response: Response) -> Result<Vec<u8>, Error> {
+    Ok(response.bytes().await?.to_vec())
+}
+
+/// An answer's body as text ([`read_body`]), invalid UTF-8 replaced.
+async fn read_text(response: Response) -> Result<String, Error> {
+    Ok(String::from_utf8_lossy(&read_body(response).await?).into_owned())
+}
+
 /// Builds an [`Error`] describing an unsuccessful HTTP response, including the
 /// status code and (a bounded prefix of) the response body so failures like an
 /// authenticated backend returning `402 Insufficient credits` are reported
 /// clearly rather than as a downstream JSON parsing error.
 async fn error_for_status(url: &str, response: Response) -> Error {
     let status = response.status().as_u16();
-    let body = response.text().await.unwrap_or_default();
+    let body = read_text(response).await.unwrap_or_default();
     let snippet: String = body.trim().chars().take(500).collect();
     Error::EsploraHttpError {
         url: url.to_string(),
@@ -1923,6 +2003,61 @@ mod tests {
             }
         });
         format!("http://{addr}")
+    }
+
+    /// A server that never stops sending: chunked, a page of JSON whose array never closes.
+    /// The client reads at most `MAX_ANSWER_BYTES` of it and fails with an error of its own,
+    /// rather than holding everything the server sends.
+    #[tokio::test]
+    async fn an_answer_that_never_ends_is_refused_at_the_cap() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let sent = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = sent.clone();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = sock.read(&mut buf).await;
+            let head = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n";
+            if sock.write_all(head.as_bytes()).await.is_err() {
+                return;
+            }
+            let piece = format!("{{\"txid\":\"{}\"}},", "0".repeat(64));
+            let chunk = format!("{:x}\r\n{}\r\n", piece.len() * 100, piece.repeat(100));
+            let _ = sock.write_all(b"5\r\n[{},{\r\n").await;
+            loop {
+                if sock.write_all(chunk.as_bytes()).await.is_err() {
+                    return;
+                }
+                counted.fetch_add(piece.len() * 100, std::sync::atomic::Ordering::Relaxed);
+            }
+        });
+        let client = EsploraClient::new(Network::Liquid, &format!("http://{addr}"));
+        let key = elements::bitcoin::PublicKey::from_str(
+            "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+        )
+        .unwrap();
+        let address = elements::Address::p2wpkh(&key, None, &elements::AddressParams::LIQUID);
+        let err = client
+            .get_address_history_esplora(&address)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, crate::Error::ResponseTooLarge { limit, .. } if limit == super::MAX_ANSWER_BYTES),
+            "{err:?}"
+        );
+        // The client dropped the connection: the server's writes fail and the count stops.
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let then = sent.load(std::sync::atomic::Ordering::Relaxed);
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let now = sent.load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(
+            then, now,
+            "the server is still sending: the client did not stop reading"
+        );
     }
 
     // A local esplora that answers by request path, from `pages` (path -> JSON body); 404 otherwise.
@@ -3119,6 +3254,68 @@ mod tests {
             .unwrap();
         assert!(ids(&got).contains(&50), "{:?}", ids(&got));
         assert_eq!(ids(&got), vec![1, 2, 50, 3]);
+    }
+
+    /// The stated limit of three block events, pinned: history c[1, 2, 3, 4, 5] m[50], two a
+    /// page. The newest block is reorganised away after request 1 (5 back in the mempool), 5 is
+    /// mined again after request 2, and its block is reorganised away again after request 3. The
+    /// two readings agree and the list lacks 5, an entry confirmed at the start and in the
+    /// mempool at the end. No entry confirmed throughout is lost.
+    #[tokio::test]
+    async fn three_block_events_can_lose_an_entry() {
+        use std::cell::RefCell;
+        // (confirmed, mempool, requests answered)
+        let state = RefCell::new((vec![1u64, 2, 3, 4, 5], vec![50u64], 0usize));
+        let entry = |id: u64, height: i32| crate::clients::History {
+            txid: elements::Txid::from_str(&format!("{id:064x}")).unwrap(),
+            height,
+            block_hash: None,
+            block_timestamp: None,
+            v: 0,
+        };
+        let fetch = |page: u16| {
+            let mut st = state.borrow_mut();
+            let page = page as usize;
+            let mut entries: Vec<crate::clients::History> =
+                st.0.iter()
+                    .skip(page * 2)
+                    .take(2)
+                    .map(|id| entry(*id, 7))
+                    .collect();
+            if page == 0 {
+                entries.extend(st.1.iter().map(|id| entry(*id, 0)));
+            }
+            let more = st.0.len() > page * 2 + 2;
+            st.2 += 1;
+            match st.2 {
+                // the newest block reorganised away: 5 back in the mempool
+                1 | 3 => {
+                    let back = st.0.pop().unwrap();
+                    st.1.push(back);
+                }
+                // 5 mined again
+                2 => {
+                    let at = st.1.iter().position(|id| *id == 5).unwrap();
+                    let mined = st.1.remove(at);
+                    st.0.push(mined);
+                }
+                _ => {}
+            }
+            std::future::ready(Ok((entries, more)))
+        };
+        let got = super::agreed_paged_history(&fetch, &|_| std::future::ready(()), "addr")
+            .await
+            .unwrap();
+        assert_eq!(
+            ids(&got),
+            vec![1, 2, 50, 3, 4],
+            "the stated limit: 5 is lost"
+        );
+        assert_eq!(
+            state.borrow().1,
+            vec![50, 5],
+            "5 is in the mempool at the end"
+        );
     }
 
     /// An Esplora answer of unconfirmed transactions before the confirmed ones, `confirmed` the

@@ -1,20 +1,27 @@
 // based on https://users.rust-lang.org/t/rust-wasm-async-sleeping-for-100-milli-seconds-goes-up-to-1-minute/81177
 use crate::Error;
 
-/// Sleep asynchronously for the given number of milliseconds on WASM targets.
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen::prelude::wasm_bindgen]
+extern "C" {
+    /// The JavaScript global scope's `setTimeout`: there in a page, a web worker, an
+    /// extension's service worker and node alike (a page's `window` is not).
+    #[wasm_bindgen(js_name = setTimeout, catch)]
+    fn set_timeout(
+        handler: &js_sys::Function,
+        millis: i32,
+    ) -> Result<wasm_bindgen::JsValue, wasm_bindgen::JsValue>;
+}
+
+/// Sleep asynchronously for the given number of milliseconds on WASM targets, on the global
+/// scope's timer.
 #[cfg(target_arch = "wasm32")]
 pub async fn async_sleep(millis: u64) -> Result<(), Error> {
+    let millis = i32::try_from(millis).unwrap_or(i32::MAX);
     let mut cb = |resolve: js_sys::Function, reject: js_sys::Function| {
-        let result = web_sys::window()
-            .ok_or(Error::AsyncSleepMissingWindow)
-            .and_then(|window| {
-                window
-                    .set_timeout_with_callback_and_timeout_and_arguments_0(&resolve, millis as i32)
-                    .map_err(|err| Error::AsyncSleepFailed(format!("{err:?}")))
-            });
-
-        if let Err(err) = result {
-            let _ = reject.call1(&js_sys::Object::new().into(), &err.to_string().into());
+        if let Err(err) = set_timeout(&resolve, millis) {
+            let message = Error::AsyncSleepFailed(format!("{err:?}")).to_string();
+            let _ = reject.call1(&js_sys::Object::new().into(), &message.into());
         }
     };
     let p = js_sys::Promise::new(&mut cb);

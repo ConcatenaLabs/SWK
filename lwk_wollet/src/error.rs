@@ -223,6 +223,10 @@ pub enum Error {
     #[error("the history of {what} kept changing while it was read: scan again")]
     HistoryKeptChanging { what: String },
 
+    /// An answer from the server was larger than the client reads of one answer
+    #[error("the answer from {url} is larger than {limit} bytes: refused")]
+    ResponseTooLarge { url: String, limit: usize },
+
     #[error("Cannot encrypt")]
     CannotEncrypt,
 
@@ -301,9 +305,6 @@ pub enum Error {
         "Wollet and client are incompatible: they must be both 'utxo_only' or both non-'utxo_only'"
     )]
     UtxoOnlyIncompatible,
-
-    #[error("Cannot access browser window for async sleep")]
-    AsyncSleepMissingWindow,
 
     #[error("Async sleep failed: {0}")]
     AsyncSleepFailed(String),
