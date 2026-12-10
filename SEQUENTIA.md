@@ -237,7 +237,12 @@ Changes by file:
   `bad-txns-in-ne-out`: a bare `OP_RETURN` holding 0, value and asset
   committed, no nonce (so not a data output), its range proof an exact proof
   of 0, which the node accepts only on an unspendable output.
-  `lwk_common::is_blinding_carrier` recognises it; the history and the PSET
+  A send spends every coin of the paying asset only when it is the Max.
+  Under the `sequentia` feature the fee is the rate on the full size (no
+  discount for confidential outputs, which no Sequentia chain accepts;
+  `enable_ct_discount` remains for a chain that does).
+  `lwk_common::is_blinding_carrier` recognises the carrier (script `6a`, no
+  nonce, a range proof of exactly 0); the history and the PSET
   details do not count it as a burn or a recipient, and `bump_fee_of` passes
   over it. `tests/sequentia_drain.rs` checks each of these against a
   `sequentiad` (needs `SEQUENTIAD_EXEC`).

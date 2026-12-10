@@ -387,8 +387,14 @@ enum Settled {
     /// The inputs do not cover the outputs and the fee: this many atoms of the paying asset
     /// are missing, measured on the transaction without a change.
     Short(u64),
-    /// The finished transaction, its amounts set; whether it keeps a change of the paying asset.
-    Built(PartiallySignedTransaction, bool),
+    /// The finished transaction, its amounts set.
+    Built {
+        pset: PartiallySignedTransaction,
+        /// What is left of the paying asset in the transaction without a change, after its
+        /// fee `F0`: the change it may keep, or what goes to the fee. Exactly 0 for a send of
+        /// the balance less the shortfall reported.
+        remainder: u64,
+    },
 }
 
 /// The change of the asset that pays the fee. Its rule, whole:
@@ -523,7 +529,10 @@ impl ChangeRule<'_> {
                     b.outputs_mut()[ci].amount = Some(c);
                     let n = b.n_outputs();
                     b.outputs_mut()[n - 1].amount = Some(f1);
-                    return Ok(Settled::Built(b, true));
+                    return Ok(Settled::Built {
+                        pset: b,
+                        remainder: r,
+                    });
                 }
             }
         }
@@ -534,7 +543,10 @@ impl ChangeRule<'_> {
         } else {
             a.outputs_mut()[n - 1].amount = Some(f0 + r);
         }
-        Ok(Settled::Built(a, false))
+        Ok(Settled::Built {
+            pset: a,
+            remainder: r,
+        })
     }
 }
 
@@ -581,8 +593,9 @@ pub struct TxBuilder {
 
     add_input_rangeproofs: bool,
 
-    /// Sequentia: pay the tx fee in this non-policy asset, at the node's published
-    /// rate (atoms-of-asset per reference unit, scaled by 1e8). None = fee in policy.
+    /// Sequentia: the asset that pays the fee, any accepted asset, the policy asset included,
+    /// and its rate as the node publishes it (atoms-of-asset per reference unit, scaled by
+    /// 1e8). None = the policy asset at 1:1.
     #[cfg(feature = "sequentia")]
     fee_asset: Option<(AssetId, u64)>,
 
@@ -611,7 +624,9 @@ impl TxBuilder {
             network,
             recipients: vec![],
             fee_rate: 100.0,
-            ct_discount: true,
+            // A Sequentia node counts every byte of a confidential output: no Sequentia chain
+            // accepts the discount for confidential transactions.
+            ct_discount: !cfg!(feature = "sequentia"),
             issuance_request: IssuanceRequest::None,
             drain_lbtc: false,
             drain_to: None,
@@ -845,14 +860,18 @@ impl TxBuilder {
 
     /// Use ELIP200 discounted fees for Confidential Transactions
     ///
-    /// Note: if ELIP200 was not activated by miners and nodes relaying transactions, using
-    /// this feature might cause the transaction to be rejected.
+    /// Only a chain whose nodes accept the discount (`accept_discount_ct`: the Liquid chains)
+    /// relays a transaction sized this way; no Sequentia chain does, and there a confidential
+    /// transaction sized with the discount is refused for its fee (`min relay fee not met`).
+    /// Under the `sequentia` feature the builder weighs the full size by default.
     pub fn enable_ct_discount(mut self) -> Self {
         self.ct_discount = true;
         self
     }
 
-    /// Do not use ELIP200 discounted fees for Confidential Transactions
+    /// Do not use ELIP200 discounted fees for Confidential Transactions: weigh the full size,
+    /// as a node that does not accept the discount counts it. The default under the
+    /// `sequentia` feature.
     pub fn disable_ct_discount(mut self) -> Self {
         self.ct_discount = false;
         self
@@ -1936,23 +1955,20 @@ impl TxBuilder {
                     )?;
                     pay_in += coin.unblinded.value;
                 }
-                Settled::Built(p, kept) => break (p, kept),
+                Settled::Built { pset: p, .. } => break p,
             }
         };
 
-        // A send that would leave nothing to return if it spent every remaining coin of the
-        // asset paying the fee spends them all: that is a send of the whole balance less the
-        // fee, and a coin it left behind would be worth less than it costs to spend. A send
-        // with change never qualifies, and coins worth more than a whole transaction's fee are
-        // never considered.
+        // A send of the balance less the shortfall reported (a Max) spends every coin of the
+        // paying asset: with all of them it leaves exactly nothing, and a coin it left behind
+        // would be worth less than adding it costs. Only that send qualifies. Any other send
+        // keeps the coins it chose: a remainder it would give to the fee or return as change
+        // never pays for a coin the payment does not need, nor reveals one. Coins worth more
+        // than a whole transaction's fee are never considered.
         if !fee_spare.is_empty() {
             let spare: u64 = fee_spare.iter().map(|u| u.unblinded.value).sum();
             let cap_weight = 4 * (1000 * fee_spare.len() + 2000);
-            let cap = rule.fee_in_paying_asset(cap_weight)?
-                + rule.change_idx.map_or(0, |ci| {
-                    dust_threshold(&pset.outputs()[ci].script_pubkey, rule.pay_rate)
-                });
-            if spare <= cap {
+            if spare <= rule.fee_in_paying_asset(cap_weight)? {
                 let mut all = pset.clone();
                 let mut all_sec = inp_txout_sec.clone();
                 let mut all_weight = inp_weight;
@@ -1965,16 +1981,17 @@ impl TxBuilder {
                         self.add_input_rangeproofs,
                     )?;
                 }
-                if let Settled::Built(p, false) =
-                    rule.settle(&all, &all_sec, all_weight, pay_in + spare)?
+                if let Settled::Built {
+                    pset: p,
+                    remainder: 0,
+                } = rule.settle(&all, &all_sec, all_weight, pay_in + spare)?
                 {
-                    settled = (p, false);
+                    settled = p;
                     inp_txout_sec = all_sec;
                 }
             }
         }
-        let (built, _kept_change) = settled;
-        pset = built;
+        pset = settled;
 
         // Guard against a value-less transaction — e.g. a CPFP child whose change is entirely
         // consumed by the fee. Refuse rather than silently burning the rescued amount to fee.
@@ -2788,6 +2805,16 @@ mod data_output_tests {
         assert_eq!(super::dust_threshold(&p2wpkh, Some(37_000_000)), 38);
         assert_eq!(super::dust_threshold(&p2sh, Some(37_000_000)), 60);
         assert_eq!(super::dust_threshold(&p2tr, Some(37_000_000)), 41);
+    }
+
+    /// A builder weighs the full size by default: no Sequentia chain accepts the discount for
+    /// confidential transactions.
+    #[cfg(feature = "sequentia")]
+    #[test]
+    fn full_size_by_default() {
+        let b = TxBuilder::new(crate::Network::default_regtest());
+        assert!(format!("{b:?}").contains("ct_discount: false"));
+        assert!(format!("{:?}", b.enable_ct_discount()).contains("ct_discount: true"));
     }
 
     /// Explicit coins of `a`, one per value, to the wallet's first address.

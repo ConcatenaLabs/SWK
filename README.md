@@ -39,6 +39,8 @@ on top of the upstream history, listed precisely in [SEQUENTIA.md](SEQUENTIA.md)
 - **Open-fee-market support**: fees can be paid in any accepted asset.
   `TxBuilder::fee_asset(asset, rate)` selects the fee asset, and RBF/CPFP rescue
   primitives (`bump_fee_of`, `replace_tx_of`, `cpfp_of`) work with any-asset fees.
+  The fee is the fee rate on the transaction's full size, confidential outputs'
+  proofs included, as a Sequentia node counts it.
 - **Staking**: `sequentia_stake_script` / `TxBuilder::add_stake_output` build the
   CSV-locked bonding output used to stake Sequence tokens for block production
   (the only place the Sequence token is special), and `sequentia_stake_records`

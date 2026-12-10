@@ -22,6 +22,10 @@
 //!   `max_over_confidential_coins_pays_the_no_change_fee`.
 //! - `policy_rate_prices_the_dust_figure`: the policy asset priced away from 1:1.
 //! - `history_and_bump_read_the_carrier`, `carrier_beside_data_and_burns`.
+//! - `only_the_max_spends_every_coin`: an ordinary send keeps the coins it
+//!   chose, its change or its remainder, beside a small or a confidential coin.
+//! - `the_fee_is_on_the_full_size`: every case here builds with the default
+//!   sizing; a transaction sized with the confidential discount is refused.
 //! - `dust_fold_is_the_nodes_figure`: for each kind of change address, with
 //!   the fee in the policy asset and in another asset, the node refuses an
 //!   explicit output one atom under the builder's dust figure and accepts one
@@ -350,13 +354,10 @@ impl Kit {
         self.confidential(index).to_unconfidential()
     }
 
-    /// A builder at the floor fee rate, sizing a transaction as a Sequentia
-    /// node does: no chain of its accepts the discount for confidential
-    /// transactions.
+    /// A builder at the floor fee rate, as a wallet makes one: its default
+    /// sizing is what every case here proves.
     fn builder(&self) -> TxBuilder {
-        TxBuilder::new(self.network)
-            .fee_rate(Some(FLOOR_FEE_RATE))
-            .disable_ct_discount()
+        TxBuilder::new(self.network).fee_rate(Some(FLOOR_FEE_RATE))
     }
 
     fn sign(&self, mut pset: elements::pset::PartiallySignedTransaction) -> Transaction {
@@ -1569,12 +1570,7 @@ fn fee_bump_replaces_the_original() {
     let id = node.try_send(&tx).unwrap();
     a.wollet.apply_transaction(tx.clone()).unwrap();
     assert_eq!(tx.input.len(), 1);
-    let bumped = a.tx(a
-        .wollet
-        .bump_fee_of(id)
-        .unwrap()
-        .fee_rate(Some(300.0))
-        .disable_ct_discount());
+    let bumped = a.tx(a.wollet.bump_fee_of(id).unwrap().fee_rate(Some(300.0)));
     assert!(fee_of(&bumped).0 > fee_of(&tx).0);
     let new_id = node
         .try_send(&bumped)
@@ -2000,12 +1996,7 @@ fn history_and_bump_read_the_carrier() {
     let tx = drain(&a, vec![c.outpoint], &b.clear(3));
     let id = node.try_send(&tx).unwrap();
     a.wollet.apply_transaction(tx.clone()).unwrap();
-    let bumped = a.tx(a
-        .wollet
-        .bump_fee_of(id)
-        .unwrap()
-        .fee_rate(Some(300.0))
-        .disable_ct_discount());
+    let bumped = a.tx(a.wollet.bump_fee_of(id).unwrap().fee_rate(Some(300.0)));
     println!("bumped drain: {}", describe_outputs(&bumped));
     assert!(fee_of(&bumped).0 > fee_of(&tx).0);
     let new_id = node.try_send(&bumped).expect("the bump replaces the drain");
@@ -2021,7 +2012,6 @@ fn history_and_bump_read_the_carrier() {
         .replace_tx_of(id)
         .unwrap()
         .fee_rate(Some(300.0))
-        .disable_ct_discount()
         .drain_lbtc_wallet()
         .drain_lbtc_to(b.clear(5)));
     let new_id = node
@@ -2142,4 +2132,263 @@ fn max_and_issuance_at_more_rates() {
         &beside,
         &mut [&mut a, &mut b],
     );
+}
+
+// ---------------------------------------------------------------------------
+// Only the Max spends every coin; the fee is on the full size.
+
+/// The paying asset's change outputs of `tx` back to `kit`, with their values
+/// when explicit.
+fn changes_to(kit: &Kit, tx: &Transaction) -> usize {
+    tx.output
+        .iter()
+        .filter(|o| {
+            !o.script_pubkey.is_empty()
+                && !o.script_pubkey.is_op_return()
+                && (0..40).any(|i| {
+                    kit.wollet
+                        .change(Some(i))
+                        .unwrap()
+                        .address()
+                        .script_pubkey()
+                        == o.script_pubkey
+                })
+        })
+        .count()
+}
+
+#[test]
+fn only_the_max_spends_every_coin() {
+    // (coins in the clear, a confidential coin, fee rate, changes the send leaves on its own coin)
+    let cases: Vec<(&str, Vec<u64>, Option<u64>, f32, Vec<u64>)> = vec![
+        (
+            "1e8 and a confidential 5, at 100",
+            vec![COIN],
+            Some(5),
+            100.0,
+            vec![14, 30, 60, 100, 120],
+        ),
+        (
+            "1e8 and an explicit 100, at 2,500",
+            vec![COIN, 100],
+            None,
+            2500.0,
+            vec![14, 40, 80],
+        ),
+        (
+            "1e8 and a confidential 1,000, at 2,000",
+            vec![COIN],
+            Some(1000),
+            2000.0,
+            vec![14, 500, 1000],
+        ),
+    ];
+    for (label, coins, small_conf, rate, changes) in cases {
+        let (node, mut a, mut b) = setup("onlymax", &coins);
+        let p = a.asset();
+        if let Some(v) = small_conf {
+            non_cancelling_coin(&node, &mut a, &mut b, v, 8);
+        }
+        let big = a
+            .coins(p)
+            .into_iter()
+            .max_by_key(|u| u.unblinded.value)
+            .unwrap();
+        let to = b.clear(1);
+        let given = |amount: u64| {
+            a.tx(a
+                .builder()
+                .fee_rate(Some(rate))
+                .set_wallet_utxos(vec![big.outpoint])
+                .add_explicit_recipient(&to, amount, p)
+                .unwrap())
+        };
+        let chosen = |amount: u64| {
+            a.tx(a
+                .builder()
+                .fee_rate(Some(rate))
+                .add_explicit_recipient(&to, amount, p)
+                .unwrap())
+        };
+        let (f1, _) = fee_of(&given(COIN / 2));
+        let mut last = None;
+        for c in changes {
+            let amount = big.unblinded.value - f1 - c;
+            let tx = chosen(amount);
+            println!(
+                "{label}: a send leaving {c} on its coin: {} input(s), {}",
+                tx.input.len(),
+                describe_outputs(&tx)
+            );
+            assert_eq!(
+                tx.input.len(),
+                1,
+                "{label}: the send keeps the coin it chose"
+            );
+            assert_eq!(changes_to(&a, &tx), 1, "{label}: the change of {c} is kept");
+            assert_eq!(fee_of(&tx).0, f1);
+            last = Some(tx);
+        }
+        judged(
+            &node,
+            &format!("{label}: a send with its change"),
+            &last.unwrap(),
+            &mut [&mut a, &mut b],
+        );
+    }
+
+    // A send that keeps no change still takes no coin it does not need.
+    let (node, mut a, mut b) = setup("onlymax2", &[COIN]);
+    let p = a.asset();
+    let small = non_cancelling_coin(&node, &mut a, &mut b, 1000, 8);
+    let big = a
+        .coins(p)
+        .into_iter()
+        .max_by_key(|u| u.unblinded.value)
+        .unwrap();
+    let to = b.clear(1);
+    let rate = 2000.0f32;
+    let f0 = {
+        let r = a
+            .builder()
+            .fee_rate(Some(rate))
+            .set_wallet_utxos(vec![big.outpoint])
+            .add_explicit_recipient(&to, big.unblinded.value, p)
+            .unwrap()
+            .finish(&a.wollet);
+        match r {
+            Err(lwk_wollet::Error::InsufficientFunds { missing_sats, .. }) => missing_sats,
+            other => panic!("{other:?}"),
+        }
+    };
+    let tx = a.tx(a
+        .builder()
+        .fee_rate(Some(rate))
+        .add_explicit_recipient(&to, big.unblinded.value - f0 - 10, p)
+        .unwrap());
+    println!(
+        "a send leaving 10, no change: {} input(s), {}",
+        tx.input.len(),
+        describe_outputs(&tx)
+    );
+    assert!(
+        tx.input.iter().all(|i| i.previous_output != small.outpoint),
+        "the 1,000 coin stays"
+    );
+    assert_eq!(fee_of(&tx).0, f0 + 10);
+    judged(
+        &node,
+        "a send leaving 10 beside a confidential 1,000",
+        &tx,
+        &mut [&mut a, &mut b],
+    );
+
+    // Beside a confidential coin of 5: the Max, Max - 1 and Max + 1.
+    let (node, mut a, mut b) = setup("onlymax3", &[COIN]);
+    let p = a.asset();
+    let small = non_cancelling_coin(&node, &mut a, &mut b, 5, 8);
+    let to = b.clear(1);
+    let (max_tx, tries, exact) = max_send(&a, &to);
+    let max = max_tx
+        .output
+        .iter()
+        .filter_map(|o| o.value.explicit())
+        .max()
+        .unwrap();
+    assert!(tries == 1 && exact && max_tx.input.len() == 2);
+    for (what, amount) in [("Max - 1", max - 1), ("Max + 1", max + 1)] {
+        let tx = a.tx(a.builder().add_explicit_recipient(&to, amount, p).unwrap());
+        let spends_small = tx.input.iter().any(|i| i.previous_output == small.outpoint);
+        println!(
+            "{what} beside a confidential 5: {} input(s), spends the 5 {spends_small}, change {}, fee {}, {}; mempool {:?}",
+            tx.input.len(),
+            changes_to(&a, &tx),
+            fee_of(&tx).0,
+            describe_outputs(&tx),
+            node.mempool_verdict(&tx)
+        );
+        assert!(!spends_small, "{what} keeps the coins it chose");
+        assert_eq!(node.mempool_verdict(&tx), None);
+    }
+    judged(
+        &node,
+        "the Max beside a confidential 5",
+        &max_tx,
+        &mut [&mut a, &mut b],
+    );
+}
+
+#[test]
+fn the_fee_is_on_the_full_size() {
+    let (node, mut a, mut b) = setup("fullsize", &[COIN, COIN]);
+    let p = a.asset();
+    // A drain with the carrier, and a send to a confidential address, sized with
+    // the discount for confidential outputs: refused for their fee.
+    let c = non_cancelling_coin(&node, &mut a, &mut b, 25_000_000, 8);
+    let discounted = a.tx(a
+        .builder()
+        .enable_ct_discount()
+        .set_wallet_utxos(vec![c.outpoint])
+        .drain_lbtc_wallet()
+        .drain_lbtc_to(b.clear(1)));
+    let verdict = node.mempool_verdict(&discounted);
+    println!(
+        "a drain with the carrier, discounted: fee {}, vsize {}, {verdict:?}",
+        fee_of(&discounted).0,
+        vsize(&node, &discounted)
+    );
+    assert!(
+        verdict
+            .as_deref()
+            .is_some_and(|v| v.contains("min relay fee not met")),
+        "{verdict:?}"
+    );
+    let full = drain(&a, vec![c.outpoint], &b.clear(1));
+    println!(
+        "the same drain on the full size: fee {}, vsize {}",
+        fee_of(&full).0,
+        vsize(&node, &full)
+    );
+    judged(
+        &node,
+        "a drain with the carrier on the full size",
+        &full,
+        &mut [&mut a, &mut b],
+    );
+
+    // One confidential output, at the wallets' 2,000 atoms per 1,000 vbytes: the
+    // fee on the full size, against what the discounted size priced it at (which
+    // the node takes at this rate only because it is above the floor).
+    let mut fees = vec![];
+    for discount in [true, false] {
+        let mut bl = a
+            .builder()
+            .fee_rate(Some(2000.0))
+            .add_recipient(&b.confidential(5), 1_000_000, p)
+            .unwrap();
+        if discount {
+            bl = bl.enable_ct_discount();
+        }
+        let tx = a.tx(bl);
+        let verdict = node.mempool_verdict(&tx);
+        println!(
+            "one confidential output at 2,000/kvB, {}: fee {}, vsize {}, {verdict:?}",
+            if discount { "discounted" } else { "full size" },
+            fee_of(&tx).0,
+            vsize(&node, &tx)
+        );
+        fees.push(fee_of(&tx).0);
+        if !discount {
+            assert_eq!(verdict, None);
+            // The full size, priced at the rate.
+            assert!(fee_of(&tx).0 >= vsize(&node, &tx) * 2);
+            judged(
+                &node,
+                "one confidential output at 2,000/kvB",
+                &tx,
+                &mut [&mut a, &mut b],
+            );
+        }
+    }
+    assert!(fees[0] < fees[1], "{fees:?}");
 }
