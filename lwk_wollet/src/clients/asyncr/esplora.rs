@@ -229,8 +229,8 @@ impl EsploraClient {
 
     /// Sequentia: one address's whole history, following esplora's paging.
     ///
-    /// `/address/:address/txs` answers the mempool transactions and the newest
-    /// `ESPLORA_CHAIN_PAGE` confirmed ones; older confirmed ones come from
+    /// `/address/:address/txs` answers up to 50 mempool transactions (the server's cap) and the
+    /// newest `ESPLORA_CHAIN_PAGE` confirmed ones; older confirmed ones come from
     /// `/address/:address/txs/chain/:last_seen_txid`, a page at a time. Reading only the first
     /// page left an address with a longer history short of its older transactions, and the wallet
     /// short of the coins they paid.
@@ -240,17 +240,16 @@ impl EsploraClient {
     /// in the first answer, before its confirmed part. The key itself can go: a block
     /// reorganised away takes its transactions out of the confirmed history, and the server then
     /// answers the page after one of them as empty, which reads as the end. So a history longer
-    /// than one page is read twice, completely, and accepted only when the two readings agree on
-    /// their confirmed entries page by page ([`same_confirmed_pages`]); the unconfirmed entries
-    /// are taken from the later reading and never cause a restart. Each reading that followed a
-    /// key also ends by asking whether the last key is still confirmed. A difference, or a key
-    /// no longer confirmed, starts the reading again from the start after a short pause that
-    /// doubles each time, at most [`MAX_HISTORY_RESTARTS`] times, then
+    /// than one page is read twice, completely, and accepted only when the second reading
+    /// contains the first ([`second_contains_first`]); the list is the second reading. Each
+    /// reading that followed a key also ends by asking whether the last key is still confirmed.
+    /// Anything else, or a key no longer confirmed, starts the reading again from the start after
+    /// a pause ([`pause_before_restart`]), up to [`MAX_HISTORY_RESTARTS`] readings in all, then
     /// [`Error::HistoryKeptChanging`]; the scan then fails as a whole, and the remedy is to scan
     /// again. A reading stops with an error at [`MAX_ESPLORA_PAGES`] pages, or at a full page that
     /// brings nothing new. Every request asks not to be answered from a cache
-    /// ([`Self::get_fresh_with_retry`]). What two readings catch, and what they do not, is
-    /// measured on the Waterfalls pager ([`Self::get_address_history_waterfalls`]).
+    /// ([`Self::get_fresh_with_retry`]). What two readings catch, and what they do not, is stated
+    /// on the Waterfalls pager ([`Self::get_address_history_waterfalls`]).
     ///
     /// Cost of one double reading: 1 request for up to 24 confirmed transactions; 6 for 25 or
     /// 26, 8 for 50 or 51, 10 for 80 (the pages, then the key's status, twice); as much again
@@ -275,7 +274,7 @@ impl EsploraClient {
             else {
                 continue;
             };
-            if same_confirmed_pages(&first, &second) {
+            if second_contains_first(&first, &second) {
                 return Ok(second.concat());
             }
         }
@@ -387,7 +386,7 @@ impl EsploraClient {
                     .collect::<Vec<_>>()
                     .join(",")
             );
-            let response = self.get_with_retry(&url).await?;
+            let response = self.get_fresh_with_retry(&url).await?;
             let status = response.status().as_u16();
             let body = response.text().await?;
 
@@ -428,27 +427,34 @@ impl EsploraClient {
     /// the server gives no cursor that stays valid while entries come and go: an entry removed or
     /// added between two requests shifts every later page, which skips an entry or repeats one.
     /// So a history longer than one page is read twice, completely, and accepted only when the
-    /// two readings agree on their confirmed entries page by page ([`same_confirmed_pages`]);
-    /// the unconfirmed entries, which the server appends to page 0 only, are taken from the
-    /// later reading and never cause a restart. A difference starts the reading again from page
-    /// 0 after a short pause that doubles each time, at most [`MAX_HISTORY_RESTARTS`] times, then
+    /// second reading contains the first, entry for entry and page for page, adding only
+    /// unconfirmed entries the first did not have (`second_contains_first`); the list is the
+    /// second reading. An entry of the first missing from the second (confirmed or not), or with
+    /// another height or on another page, starts the reading again from page 0 after a pause
+    /// (`pause_before_restart`), up to `MAX_HISTORY_RESTARTS` readings in all, then
     /// [`Error::HistoryKeptChanging`]; the scan then fails as a whole, and the remedy is to scan
-    /// again. Every page request asks not to be answered from a cache
-    /// ([`Self::get_fresh_with_retry`]).
+    /// again. Unconfirmed entries that only arrive cost no restart; one replaced between the
+    /// readings costs one, and replacements at every request end in that error. Every page
+    /// request asks not to be answered from a cache (`Self::get_fresh_with_retry`).
     ///
-    /// What the tests measure, on a history of five entries served two a page, each change
-    /// removing one entry or inserting one at any position, between requests:
+    /// What the tests measure, on small histories served two a page, with changes between
+    /// requests:
     ///
-    /// - No single change and no pair of changes yields a list the history never was (every
-    ///   pair, each change after any of the first 24 requests: 36,900 schedules).
-    /// - Three changes can, when an entry leaves and comes back: remove the first entry after
-    ///   request 1, put it back after request 2, remove it after request 3, and the list read is
-    ///   [1, 2, 4, 5], with 3 missing.
-    /// - Four changes can with entries that never come back: insert an entry at position 1 after
-    ///   request 1, remove it after request 2, insert another there after request 4, remove it
-    ///   after request 5, and the list read is [1, 2, 2, 3, 5], with 4 missing.
-    /// - Three changes with entries that never come back list an entry twice in 36 of 1,546,980
-    ///   schedules (each change after any of the first 18 requests), and leave none out.
+    /// - No single change and no pair of changes loses an entry the history held throughout or
+    ///   yields a list it never was: confirmed and unconfirmed entries, blocks mined and
+    ///   reorganised away, on both servers and through the descriptor and batch requests
+    ///   (162,323 pairs of block events); and every pair of single removals or insertions at any
+    ///   position (36,900 schedules).
+    /// - Three block events can lose one: with confirmed `[1, 2, 3, 4, 5]` and unconfirmed
+    ///   `[50]`, the newest block reorganised away (5 back in the mempool) after request 1, 50
+    ///   mined after request 2, its block reorganised away after request 3, the list read is
+    ///   `[1, 2, 50, 3, 4]`, with 5 missing; of 283,920 such triples, 3 lose an entry and 7 list
+    ///   one twice.
+    /// - With removals and insertions at any position: three changes can when an entry leaves
+    ///   and comes back (remove the first entry after request 1, put it back after request 2,
+    ///   remove it after request 3: `[1, 2, 4, 5]`, with 3 missing), and four with entries that
+    ///   never come back (`[1, 2, 2, 3, 5]`, with 4 missing); three changes with entries that
+    ///   never come back list an entry twice in 36 of 1,546,980 schedules, and leave none out.
     ///
     /// A missing entry is absent from the wallet's view until the next scan reads it; a doubled
     /// one changes nothing, the scan's maps hold each transaction once.
@@ -794,10 +800,11 @@ impl EsploraClient {
         self.get_or_encrypt_descriptor(&base_desc).await
     }
 
-    /// The descriptor's history, read again whole, after a pause, when the two readings of an
-    /// address's paged history differ ([`Self::get_address_history_waterfalls`]), at most
-    /// [`MAX_HISTORY_RESTARTS`] times, then [`Error::HistoryKeptChanging`]: one address whose
-    /// history keeps changing fails the whole scan, and the remedy is to scan again.
+    /// The descriptor's history, read again whole, after a pause, when the second reading of an
+    /// address's paged history does not contain the first
+    /// ([`Self::get_address_history_waterfalls`]), up to [`MAX_HISTORY_RESTARTS`] readings in
+    /// all, then [`Error::HistoryKeptChanging`]: one address whose history keeps changing fails
+    /// the whole scan, and the remedy is to scan again.
     pub(crate) async fn get_history_waterfalls<S: WolletState>(
         &mut self,
         descriptor: &WolletDescriptor,
@@ -880,6 +887,14 @@ impl EsploraClient {
             }
 
             let waterfalls_result: WaterfallsResult = serde_json::from_str(&body)?;
+            // An address this answer says has more is read whole later, and merged from that
+            // reading alone: its first page here is not merged.
+            let follows: HashSet<String> = waterfalls_result
+                .has_more
+                .clone()
+                .unwrap_or_default()
+                .into_iter()
+                .collect();
             if let Some(addresses) = &waterfalls_result.has_more {
                 has_more.extend(addresses.iter().cloned());
             }
@@ -920,9 +935,11 @@ impl EsploraClient {
                         data.scripts
                             .insert(script.clone(), (chain, child, blinding_pubkey));
                     }
+                    let mut read_whole_later = false;
                     if let Some(address) =
                         Address::from_script(&script, None, self.network.address_params())
                     {
+                        read_whole_later = follows.contains(&address.to_string());
                         first_pages.insert(address.to_string(), script_history.clone());
                         scripts_by_address.insert(
                             address.to_string(),
@@ -930,8 +947,10 @@ impl EsploraClient {
                         );
                     }
 
-                    for tx_seen in script_history {
-                        merge_waterfalls_history(&mut data, tx_seen);
+                    if !read_whole_later {
+                        for tx_seen in script_history {
+                            merge_waterfalls_history(&mut data, tx_seen);
+                        }
                     }
                 }
             }
@@ -970,11 +989,10 @@ impl EsploraClient {
             };
             data.scripts.insert(script, (chain, child, blinding_pubkey));
             let first = first_pages.remove(&address).unwrap_or_default();
-            let skip = first.len();
             let Some(history) = self.agreed_pages_from(&address, first).await? else {
                 return Ok(None);
             };
-            for tx_seen in history.iter().skip(skip) {
+            for tx_seen in history.iter() {
                 if self.utxo_only {
                     data.unspent.push(waterfalls_outpoint(tx_seen)?);
                 }
@@ -1423,8 +1441,8 @@ pub struct LastUsedIndexResponse {
     pub tip: Option<BlockHash>,
 }
 
-/// How many times a history read page by page starts again because the history moved while it
-/// was read, before the read fails.
+/// How many double readings a history read page by page makes before it fails because the
+/// history kept moving: the first and up to four restarts.
 const MAX_HISTORY_RESTARTS: usize = 5;
 
 /// The pause before the first restart of a history read page by page; each later one doubles it
@@ -1440,9 +1458,10 @@ const HISTORY_RESTART_PAUSE_MS: u64 = 1;
 /// that keeps answering full pages can make the client ask for and hold.
 const MAX_ESPLORA_PAGES: usize = 100_000;
 
-/// Waits before restart `attempt` (from 1) of a history read page by page. The wait uses the
-/// client's own timer; where it has none (a browser worker without a window) the read restarts
-/// at once.
+/// Waits before restart `attempt` (from 1) of a history read page by page: 250, 500, 1,000 and
+/// 2,000 ms, natively and in a browser page. It uses the client's own timer, which in the wasm
+/// build needs a `window`: in a browser worker it has none, the wait fails, and the restarts run
+/// back to back (SWK #113).
 async fn pause_before_restart(attempt: usize) {
     let ms = HISTORY_RESTART_PAUSE_MS << (attempt.saturating_sub(1).min(16));
     let _ = async_sleep(ms).await;
@@ -1494,8 +1513,9 @@ where
     Ok(pages)
 }
 
-/// A history served in pages, accepted only when two complete readings of it agree page by
-/// page: the list, or `None` when they differ. A history of one page is read once.
+/// A history served in pages, accepted only when a second complete reading contains the first
+/// ([`second_contains_first`]): the second reading, or `None`. A history of one page is read
+/// once.
 async fn agreed_pages<F, Fut>(
     fetch: &F,
     first: Option<Vec<History>>,
@@ -1510,12 +1530,12 @@ where
         return Ok(Some(one.concat()));
     }
     let two = read_pages(fetch, None, what).await?;
-    Ok(same_confirmed_pages(&one, &two).then(|| two.concat()))
+    Ok(second_contains_first(&one, &two).then(|| two.concat()))
 }
 
-/// [`agreed_pages`], read again from the start while the two readings differ, after a pause
-/// (`pause`, given the restart's number from 1), at most [`MAX_HISTORY_RESTARTS`] times, then
-/// [`Error::HistoryKeptChanging`].
+/// [`agreed_pages`], read again from the start while the second reading does not contain the
+/// first, after a pause (`pause`, given the restart's number from 1), up to
+/// [`MAX_HISTORY_RESTARTS`] readings in all, then [`Error::HistoryKeptChanging`].
 async fn agreed_paged_history<F, Fut, P, PFut>(
     fetch: &F,
     pause: &P,
@@ -1538,19 +1558,29 @@ where
     Err(history_moved(what))
 }
 
-/// Whether two readings of a paged history give the same confirmed entries, page by page.
-/// Unconfirmed entries are left out of the comparison: both servers page by the confirmed
-/// history alone and give the unconfirmed entries only with the first page (Waterfalls appends
-/// them to page 0; Esplora puts them before the confirmed part of its first answer), so their
-/// coming and going moves no confirmed entry across a page.
-fn same_confirmed_pages(a: &[Vec<History>], b: &[Vec<History>]) -> bool {
+/// Whether the second reading of a paged history contains the first, entry for entry and page
+/// for page, adding only unconfirmed entries the first did not have: the same number of pages;
+/// on each page the same confirmed entries in the same order, and every unconfirmed entry of the
+/// first, unchanged; and every other entry of the second unconfirmed and absent from the whole
+/// first reading. An entry of the first missing from the second (confirmed or not), or with
+/// another height or on another page, fails it; new arrivals in the mempool do not.
+fn second_contains_first(first: &[Vec<History>], second: &[Vec<History>]) -> bool {
+    let key = |h: &History| (h.txid, h.height, h.block_hash, h.v);
     let confirmed = |page: &Vec<History>| -> Vec<History> {
         page.iter().filter(|h| h.height > 0).cloned().collect()
     };
-    a.len() == b.len()
-        && a.iter()
-            .zip(b)
-            .all(|(x, y)| same_page(&confirmed(x), &confirmed(y)))
+    let in_first: HashSet<Txid> = first.iter().flatten().map(|h| h.txid).collect();
+    first.len() == second.len()
+        && first.iter().zip(second).all(|(a, b)| {
+            let kept: HashSet<_> = a.iter().map(key).collect();
+            same_page(&confirmed(a), &confirmed(b))
+                && a.iter()
+                    .filter(|h| h.height <= 0)
+                    .all(|h| b.iter().any(|g| key(g) == key(h)))
+                && b.iter()
+                    .filter(|g| !kept.contains(&key(g)))
+                    .all(|g| g.height <= 0 && !in_first.contains(&g.txid))
+        })
 }
 
 /// Whether two readings of one page list the same entries.
@@ -2978,12 +3008,10 @@ mod tests {
         assert_eq!(got, Some(vec![1, 2, 3, 4]), "the stated limit: 5 is lost");
     }
 
-    /// A Waterfalls history of seven confirmed entries (four pages) whose page 0 also carries
-    /// an unconfirmed entry that is different at every request, as the server appends its
-    /// mempool there: it is read in one double reading (eight requests), with the unconfirmed
-    /// entry of the later reading.
-    #[tokio::test]
-    async fn unconfirmed_churn_on_page_zero_costs_no_restart() {
+    /// A Waterfalls history of seven confirmed entries (four pages) whose page 0 carries the
+    /// unconfirmed entries the server appends there, read with `unconfirmed(request)` giving the
+    /// unconfirmed ids page 0 shows at that request: the list and the number of requests.
+    async fn read_with_unconfirmed(unconfirmed: &dyn Fn(u64) -> Vec<u64>) -> (Vec<u64>, u64) {
         use std::cell::Cell;
         let confirmed: Vec<u64> = (1..=7).collect();
         let asked = Cell::new(0u64);
@@ -3004,7 +3032,7 @@ mod tests {
                 .map(|id| entry(*id, 7))
                 .collect();
             if page == 0 {
-                entries.push(entry(1000 + asked.get(), 0));
+                entries.extend(unconfirmed(asked.get()).into_iter().map(|id| entry(id, 0)));
             }
             let more = confirmed.len() > page * 2 + 2;
             std::future::ready(Ok((entries, more)))
@@ -3012,8 +3040,85 @@ mod tests {
         let history = super::agreed_paged_history(&fetch, &|_| std::future::ready(()), "addr")
             .await
             .unwrap();
-        assert_eq!(asked.get(), 8, "one double reading of four pages");
-        assert_eq!(ids(&history), vec![1, 2, 1005, 3, 4, 5, 6, 7]);
+        (ids(&history), asked.get())
+    }
+
+    /// Unconfirmed entries that only arrive (one more at every request) cost no restart: one
+    /// double reading of four pages, eight requests, with the later reading's entries.
+    #[tokio::test]
+    async fn unconfirmed_arrivals_on_page_zero_cost_no_restart() {
+        let (got, asked) =
+            read_with_unconfirmed(&|request| (1001..=1000 + request).collect()).await;
+        assert_eq!(asked, 8, "one double reading of four pages");
+        assert_eq!(got, vec![1, 2, 1001, 1002, 1003, 1004, 1005, 3, 4, 5, 6, 7]);
+    }
+
+    /// An unconfirmed entry replaced by another between the readings (the first gone from the
+    /// second) costs one restart, then the readings agree: sixteen requests.
+    #[tokio::test]
+    async fn an_unconfirmed_replacement_costs_one_restart() {
+        let (got, asked) = read_with_unconfirmed(&|request| {
+            if request < 5 {
+                vec![1001]
+            } else {
+                vec![2001]
+            }
+        })
+        .await;
+        assert_eq!(asked, 16, "one restart, then one double reading");
+        assert_eq!(got, vec![1, 2, 2001, 3, 4, 5, 6, 7]);
+    }
+
+    /// An entry confirmed between the two readings whose block is then reorganised away (back
+    /// in the mempool) after the second reading's first page: the second reading lacks it on any
+    /// page and does not contain the first, so the history is read again, and the list keeps the
+    /// entry. History c[1, 2, 3] m[50], two a page.
+    #[tokio::test]
+    async fn a_confirmation_then_its_reorganisation_keeps_the_entry() {
+        use std::cell::RefCell;
+        // (confirmed, mempool, requests answered)
+        let state = RefCell::new((vec![1u64, 2, 3], vec![50u64], 0usize));
+        let entry = |id: u64, height: i32| crate::clients::History {
+            txid: elements::Txid::from_str(&format!("{id:064x}")).unwrap(),
+            height,
+            block_hash: None,
+            block_timestamp: None,
+            v: 0,
+        };
+        let fetch = |page: u16| {
+            let mut st = state.borrow_mut();
+            let page = page as usize;
+            let mut entries: Vec<crate::clients::History> =
+                st.0.iter()
+                    .skip(page * 2)
+                    .take(2)
+                    .map(|id| entry(*id, 7))
+                    .collect();
+            if page == 0 {
+                entries.extend(st.1.iter().map(|id| entry(*id, 0)));
+            }
+            let more = st.0.len() > page * 2 + 2;
+            st.2 += 1;
+            match st.2 {
+                // 50 confirmed after request 2
+                2 => {
+                    let mined = st.1.remove(0);
+                    st.0.push(mined);
+                }
+                // its block reorganised away after request 3
+                3 => {
+                    let back = st.0.pop().unwrap();
+                    st.1.push(back);
+                }
+                _ => {}
+            }
+            std::future::ready(Ok((entries, more)))
+        };
+        let got = super::agreed_paged_history(&fetch, &|_| std::future::ready(()), "addr")
+            .await
+            .unwrap();
+        assert!(ids(&got).contains(&50), "{:?}", ids(&got));
+        assert_eq!(ids(&got), vec![1, 2, 50, 3]);
     }
 
     /// An Esplora answer of unconfirmed transactions before the confirmed ones, `confirmed` the
@@ -3052,7 +3157,7 @@ mod tests {
         answers.insert(
             format!("/address/{busy_address}/txs"),
             (900..910)
-                .map(|u| esplora_txs_with_unconfirmed(&[u], 0..25))
+                .map(|last| esplora_txs_with_unconfirmed(&(900..=last).collect::<Vec<_>>(), 0..25))
                 .collect::<Vec<_>>(),
         );
         answers.insert(
@@ -3072,14 +3177,48 @@ mod tests {
             .get_scripts_history(&[&busy, &quiet])
             .await
             .unwrap();
-        assert_eq!(histories[0].len(), 29);
+        assert_eq!(histories[0].len(), 30);
         let busy_ids = ids(&histories[0]);
         assert!(
-            busy_ids.contains(&901),
-            "the later reading's unconfirmed entry"
+            busy_ids.contains(&900) && busy_ids.contains(&901),
+            "the later reading's unconfirmed entries"
         );
-        assert!(!busy_ids.contains(&900));
         assert_eq!(histories[1].len(), 3);
+    }
+
+    /// An Esplora unconfirmed transaction replaced by another between the readings costs one
+    /// restart, then the readings agree on the replacement.
+    #[tokio::test]
+    async fn an_esplora_unconfirmed_replacement_costs_one_restart() {
+        let script =
+            elements::Script::from_str("001414fe45f2c2a2b7c00d0940d694a3b6af6c9bf165").unwrap();
+        let address =
+            elements::Address::from_script(&script, None, Network::Liquid.address_params())
+                .unwrap();
+        let mut answers = std::collections::HashMap::new();
+        answers.insert(
+            format!("/address/{address}/txs"),
+            vec![
+                esplora_txs_with_unconfirmed(&[900], 0..25),
+                esplora_txs_with_unconfirmed(&[901], 0..25),
+            ],
+        );
+        answers.insert(
+            format!("/address/{address}/txs/chain/{:064x}", 24),
+            vec![esplora_txs(25..28)],
+        );
+        answers.insert(
+            format!("/tx/{:064x}/status", 24),
+            vec![r#"{"confirmed":true}"#.to_string()],
+        );
+        let base = changing_esplora(27290, answers).await;
+        let histories = EsploraClient::new(Network::Liquid, &base)
+            .get_scripts_history(&[&script])
+            .await
+            .unwrap();
+        let got = ids(&histories[0]);
+        assert_eq!(got.len(), 29);
+        assert!(got.contains(&901) && !got.contains(&900));
     }
 
     /// A confirmed change between the two readings still restarts: the first reading has the
@@ -3156,13 +3295,32 @@ mod tests {
         )
         .unwrap()
         .to_string();
-        let (base, _) =
-            moving_waterfalls_for(27286, address, vec![1, 2, 3, 4, 5], vec![], None, None).await;
+        let log = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
+        let (base, _) = moving_waterfalls_for(
+            27286,
+            address,
+            vec![1, 2, 3, 4, 5],
+            vec![],
+            None,
+            Some(log.clone()),
+        )
+        .await;
         let histories = waterfalls_client(&base)
             .get_scripts_history(&[&script])
             .await
             .unwrap();
         assert_eq!(ids(&histories[0]), vec![1, 2, 3, 4, 5]);
+        // The batch request, like the address pages after it, asks not to be answered from a
+        // cache: a cached answer saying nothing follows would cut the history short.
+        let seen = log.lock().unwrap();
+        assert!(
+            seen.iter().any(|r| !r.contains("page=")),
+            "the batch request"
+        );
+        assert!(
+            seen.iter().all(|r| r.contains("cache-control: no-cache")),
+            "{seen:#?}"
+        );
     }
 
     /// An Esplora server that answers the next page with the same full page: the reading ends
@@ -3279,6 +3437,121 @@ mod tests {
         assert!(
             seen.iter().all(|r| r.contains("cache-control: no-cache")),
             "{seen:#?}"
+        );
+    }
+
+    /// A descriptor scan whose address has a long history and one unconfirmed entry on page 0
+    /// of the descriptor's answer, gone before the address is read again: every confirmed entry
+    /// is in the scan's data, and the gone entry is not. History c[1..5] m[50], two a page; 50
+    /// leaves after request 1 (the descriptor's answer).
+    #[tokio::test]
+    async fn a_descriptor_scan_keeps_every_confirmed_entry_when_page_zero_changes() {
+        use std::sync::{Arc, Mutex};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let desc: crate::WolletDescriptor = "ct(slip77(ac53739ddde9fdf6bba3dbc51e989b09aa8c9cdce7b7d7eddd49cec86ddf71f7),elwpkh([93970d14/84'/1'/0']tpubDC3BrFCCjXq4jAceV8k6UACxDDJCFb1eb7R7BiKYUGZdNagEhNfJoYtUrRdci9JFs1meiGGModvmNm8PrqkrEjJ6mpt6gA1DRNU8vu7GqXH/<0;1>/*))#u0y4axgs".parse().unwrap();
+        let wollet = crate::WolletBuilder::new(Network::default_regtest(), desc.clone())
+            .build()
+            .unwrap();
+        let address = wollet
+            .address(Some(0))
+            .unwrap()
+            .address()
+            .to_unconfidential()
+            .to_string();
+        let singles: Vec<String> = desc
+            .bitcoin_descriptor_without_key_origin()
+            .unwrap()
+            .parse::<elements_miniscript::Descriptor<elements_miniscript::DescriptorPublicKey>>()
+            .unwrap()
+            .into_single_descriptors()
+            .unwrap()
+            .iter()
+            .map(|d| d.to_string())
+            .collect();
+        // (confirmed, mempool, requests answered)
+        let state = Arc::new(Mutex::new((vec![1u64, 2, 3, 4, 5], vec![50u64], 0usize)));
+        let listener = TcpListener::bind(("127.0.0.1", 27291)).await.unwrap();
+        let served = state.clone();
+        let server = tokio::spawn(async move {
+            loop {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let page: usize = req
+                    .split("page=")
+                    .nth(1)
+                    .and_then(|r| r.split(|c: char| !c.is_ascii_digit()).next())
+                    .and_then(|d| d.parse().ok())
+                    .unwrap_or(0);
+                let body = {
+                    let mut st = served.lock().unwrap();
+                    let line = |id: &u64, height: i32| {
+                        format!(
+                            r#"{{"txid":"{id:064x}","height":{height},"block_hash":null,"block_timestamp":null,"v":0}}"#
+                        )
+                    };
+                    let descriptor = req.contains("descriptor=");
+                    let p = if descriptor { 0 } else { page };
+                    let mut entries: Vec<String> =
+                        st.0.iter()
+                            .skip(p * 2)
+                            .take(2)
+                            .map(|id| line(id, 7))
+                            .collect();
+                    if p == 0 {
+                        entries.extend(st.1.iter().map(|id| line(id, 0)));
+                    }
+                    let has_more = if st.0.len() > p * 2 + 2 {
+                        format!(r#"["{address}"]"#)
+                    } else {
+                        "null".to_string()
+                    };
+                    let body = if descriptor {
+                        format!(
+                            r#"{{"txs_seen":{{"{}":[[{}]],"{}":[[]]}},"page":0,"tip":null,"has_more":{has_more}}}"#,
+                            singles[0],
+                            entries.join(","),
+                            singles[1]
+                        )
+                    } else {
+                        format!(
+                            r#"{{"txs_seen":{{"addresses":[[{}]]}},"page":{page},"tip":null,"has_more":{has_more}}}"#,
+                            entries.join(",")
+                        )
+                    };
+                    st.2 += 1;
+                    if st.2 == 1 {
+                        st.1.clear();
+                    }
+                    body
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+        let mut client = waterfalls_client("http://127.0.0.1:27291");
+        client.avoid_encryption();
+        let data = client
+            .get_history_waterfalls(&desc, &wollet, 0)
+            .await
+            .unwrap();
+        server.abort();
+        let mut got: Vec<u64> = data
+            .txid_height
+            .keys()
+            .map(|t| u64::from_str_radix(&t.to_string()[48..], 16).unwrap())
+            .collect();
+        got.sort();
+        assert_eq!(
+            got,
+            vec![1, 2, 3, 4, 5],
+            "every confirmed entry, and not the gone one"
         );
     }
 }

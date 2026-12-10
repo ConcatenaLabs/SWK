@@ -26,6 +26,13 @@ This might not fit every use cases.
 In case you have large sequences of consecutive unused addresses you can use
 `EsploraClient::full_scan_to_index()`.
 
+### Long histories
+An Esplora or Waterfalls server answers an address's history in pages, and the history can change between two page requests: a transaction arrives, a block is mined or reorganised away. So the client reads a history longer than one page twice. It keeps the second reading when it contains the first, entry for entry and page for page, with only unconfirmed transactions added; otherwise it reads again, after a pause of 250 ms that doubles each time (in a browser worker, which has no timer, at once). After five readings that disagree (the first and four restarts) the scan fails with `HistoryKeptChanging` and applies nothing; scan again.
+
+What this guarantees, as measured on small histories with changes between requests: no single change and no pair of changes loses a transaction the address held throughout. Three block events between the requests of one scan can (for instance a block reorganised away, a transaction mined, and its block reorganised away in turn): the scan then misses a transaction until the next scan reads it. Transactions only arriving in the mempool cost no restart; an address whose unconfirmed transactions are replaced at every request ends in `HistoryKeptChanging`.
+
+Reading twice costs one request for a history of one page, and about twice the pages for a longer one.
+
 ## Apply the Update
 `EsploraClient::full_scan()` fetches, parses, (locally) unblind and serialized the fetched data in returned value, an `Update`.
 The `Update` can be applied to the `Wollet` using `Wollet::apply_update()`.
