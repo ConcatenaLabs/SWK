@@ -735,6 +735,12 @@ impl TxBuilder {
         if address.blinding_pubkey.is_some() {
             return Err(Error::NotExplicitAddress);
         }
+        // Consensus refuses an explicit 0 on any script that can be spent; an address's script
+        // always can. A zero-value output belongs on an unspendable script, which a data output
+        // (`add_data_output`) makes.
+        if satoshi == 0 && !address.script_pubkey().is_provably_unspendable() {
+            return Err(Error::InvalidAmount);
+        }
         self.recipients.push(Recipient {
             satoshi,
             script_pubkey: address.script_pubkey(),

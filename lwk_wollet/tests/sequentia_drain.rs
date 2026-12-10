@@ -2535,9 +2535,10 @@ fn a_wide_proof_never_panics() {
 
 #[test]
 fn the_test_fee_rate_is_on_the_full_size() {
-    let (_node, a, b) = setup("testrate", &[COIN]);
+    let (node, a, b) = setup("testrate", &[COIN]);
     let p = a.asset();
-    let send = |discount: bool| {
+    // Measured on the finalized PSET, whose size is the node's.
+    let finalized = |discount: bool| {
         let bl = a
             .builder()
             .add_recipient(&b.confidential(1), 1_000_000, p)
@@ -2547,11 +2548,18 @@ fn the_test_fee_rate_is_on_the_full_size() {
         } else {
             bl
         };
-        bl.finish(&a.wollet).unwrap()
+        let mut pset = bl.finish(&a.wollet).unwrap();
+        a.signer.sign(&mut pset).unwrap();
+        let tx = a.wollet.finalize(&mut pset).unwrap();
+        (pset, tx)
     };
-    let full = lwk_test_util::compute_fee_rate(&send(false));
-    let discounted = lwk_test_util::compute_fee_rate_with_discount_ct(&send(true));
-    println!("fee rate of a confidential send: full size {full}, discounted {discounted}");
+    let (full_pset, full_tx) = finalized(false);
+    let (disc_pset, _) = finalized(true);
+    let full = lwk_test_util::compute_fee_rate(&full_pset);
+    let discounted = lwk_test_util::compute_fee_rate_with_discount_ct(&disc_pset);
+    let node_rate = 1000.0 * fee_of(&full_tx).0 as f32 / vsize(&node, &full_tx) as f32;
+    println!("fee rate of a confidential send: full size {full} (the node's {node_rate}), discounted {discounted}");
+    assert_eq!(full, node_rate, "the helper reads the node's figure");
     lwk_test_util::assert_fee_rate(full, Some(FLOOR_FEE_RATE));
     lwk_test_util::assert_fee_rate(discounted, Some(FLOOR_FEE_RATE));
 }
@@ -2635,4 +2643,110 @@ fn a_send_of_nothing_of_the_paying_asset_keeps_its_change() {
         &tx,
         &mut [&mut e],
     );
+}
+
+// ---------------------------------------------------------------------------
+// A Max typed by hand, and a zero recipient.
+
+#[test]
+fn a_send_equal_to_the_max_empties_the_asset() {
+    let rate = 2000.0f32;
+    let small = 140u64;
+    let sent = 1000u64;
+    let (node, mut a, _b) = setup("maxbyhand", &[50 * COIN, 50 * COIN]);
+    let p = a.asset();
+    let y = issue_clear(&node, &mut a, 10 * COIN, 3);
+    let to = a.clear(30);
+    let wallet = |node: &Node, a: &mut Kit, mnemonic: &str, explicit: u64| -> Kit {
+        let mut k = Kit::new(node, mnemonic);
+        let fund = a.tx(a
+            .builder()
+            .add_explicit_recipient(&k.clear(0), explicit, p)
+            .unwrap()
+            .add_explicit_recipient(&k.clear(1), COIN, y)
+            .unwrap());
+        mined(node, "funding", &fund, &mut [&mut *a, &mut k]);
+        non_cancelling_coin(node, &mut k, a, small, 8);
+        k
+    };
+    let send = |k: &Kit, amount: u64| {
+        k.builder()
+            .fee_rate(Some(rate))
+            .add_explicit_recipient(&to, amount, p)
+            .unwrap()
+            .add_explicit_recipient(&to, COIN, y)
+            .unwrap()
+    };
+    // The fee of this send from all three coins, read as the shortfall of a
+    // wallet of the same shape that holds too little.
+    let d = wallet(&node, &mut a, MNEMONIC_D, sent + 100);
+    let coins: Vec<OutPoint> = d
+        .wollet
+        .utxos()
+        .unwrap()
+        .iter()
+        .map(|u| u.outpoint)
+        .collect();
+    let missing = match send(&d, sent).set_wallet_utxos(coins).finish(&d.wollet) {
+        Err(lwk_wollet::Error::InsufficientFunds { missing_sats, .. }) => missing_sats,
+        other => panic!("{other:?}"),
+    };
+    let f0_all = missing + 100 + small;
+    // A wallet whose policy balance is exactly that amount plus that fee.
+    let mut e = wallet(&node, &mut a, MNEMONIC_C, sent + f0_all - small);
+    let s = e
+        .coins(p)
+        .into_iter()
+        .find(|u| u.unblinded.value == small)
+        .unwrap();
+    let policy_change = |tx: &Transaction, amount: u64| {
+        tx.output
+            .iter()
+            .filter(|o| o.asset.explicit() == Some(p) && !o.script_pubkey.is_empty())
+            .filter_map(|o| o.value.explicit())
+            .filter(|v| *v != amount)
+            .count()
+    };
+    // At exactly the balance less the all-coins fee: the Max. It spends the
+    // small coin and pays the whole remainder as fee.
+    let max = e.tx(send(&e, sent));
+    println!(
+        "{sent} of the policy asset and all of y, F0(all) {f0_all}: {}",
+        describe_outputs(&max)
+    );
+    assert!(
+        max.input.iter().any(|i| i.previous_output == s.outpoint),
+        "the Max spends the small coin"
+    );
+    assert_eq!(policy_change(&max, sent), 0);
+    assert_eq!(fee_of(&max).0, f0_all);
+    // One atom less: the small coin and the change stay.
+    let less = e.tx(send(&e, sent - 1));
+    println!("one atom less: {}", describe_outputs(&less));
+    assert!(
+        less.input.iter().all(|i| i.previous_output != s.outpoint),
+        "one atom less keeps the coin"
+    );
+    assert_eq!(policy_change(&less, sent - 1), 1, "and its change");
+    assert!(fee_of(&less).0 < f0_all);
+    judged(&node, "the Max typed by hand", &max, &mut [&mut e]);
+}
+
+#[test]
+fn a_zero_explicit_recipient_is_refused() {
+    let (_node, a, b) = setup("zero", &[COIN]);
+    let p = a.asset();
+    let r = a.builder().add_explicit_recipient(&b.clear(1), 0, p);
+    assert!(matches!(r, Err(lwk_wollet::Error::InvalidAmount)), "{r:?}");
+    // A zero-value data output, on an unspendable script, is still allowed.
+    let tx = a.tx(a
+        .builder()
+        .add_explicit_recipient(&b.clear(1), 1000, p)
+        .unwrap()
+        .add_data_output(b"a note", p)
+        .unwrap());
+    assert!(tx
+        .output
+        .iter()
+        .any(|o| o.script_pubkey.is_op_return() && o.value.explicit() == Some(0)));
 }
