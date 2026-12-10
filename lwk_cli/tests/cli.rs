@@ -1600,8 +1600,9 @@ fn test_ct_discount() {
         .as_u64()
         .unwrap();
 
-    // The discounted size priced this send at 26.
-    assert!(fee_default > 26, "{fee_default}");
+    // The same send as `ct_discount` in lwk_wollet's e2e tests: 250 on the full size, 26 with
+    // the discount.
+    assert_eq!(fee_default, 250);
 
     sh(&format!("{cli} server stop"));
     t.join().unwrap();
