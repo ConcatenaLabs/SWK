@@ -1376,7 +1376,7 @@ fn ct_discount() {
     let details = wallet.wollet.get_details(&pset).unwrap();
     let fee_with_discount = details.balance.fees_in(&policy_asset);
     wallet.send(&mut pset);
-    assert_fee_rate(compute_fee_rate(&pset), None);
+    assert_fee_rate(compute_fee_rate_with_discount_ct(&pset), None);
 
     // Confirm the transactions
     env.elementsd_generate(1);
@@ -1392,7 +1392,8 @@ fn ct_discount() {
     assert_eq!(fee_no_discount, 250);
     assert_eq!(fee_with_discount, 26);
 
-    // Default has CT discount enabled
+    // The default on regtest is the full size: a regtest node does not accept the CT discount
+    // (it is the default only on Liquid and Liquid testnet)
     let mut pset = wallet
         .tx_builder()
         .add_lbtc_recipient(&node_address, 1_000)
@@ -1403,7 +1404,7 @@ fn ct_discount() {
     wallet.sign(&signer, &mut pset);
     let details = wallet.wollet.get_details(&pset).unwrap();
     let fee_default = details.balance.fees_in(&policy_asset);
-    assert_eq!(fee_with_discount, fee_default);
+    assert_eq!(fee_no_discount, fee_default);
 }
 
 #[test]
@@ -2612,7 +2613,7 @@ fn test_update_transaction() {
     let net = w.wollet.apply_transaction(tx.clone()).unwrap();
     assert_eq!(
         format!("{net:?}"),
-        "SignedBalance({5ac9f65c0efcc4775e0baec4ec03abdde22473cd3cf33c0419ca290e0751b225: -1026})"
+        "SignedBalance({5ac9f65c0efcc4775e0baec4ec03abdde22473cd3cf33c0419ca290e0751b225: -1250})"
     );
 
     let txs = w.wollet.transactions().unwrap();
@@ -2661,7 +2662,7 @@ fn test_update_transaction() {
     let net = w.wollet.apply_transaction(tx.clone()).unwrap();
     assert_eq!(
         format!("{net:?}"),
-        "SignedBalance({5ac9f65c0efcc4775e0baec4ec03abdde22473cd3cf33c0419ca290e0751b225: -1026})"
+        "SignedBalance({5ac9f65c0efcc4775e0baec4ec03abdde22473cd3cf33c0419ca290e0751b225: -1250})"
     );
 
     let txs = w.wollet.transactions().unwrap();

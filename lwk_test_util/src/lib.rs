@@ -82,7 +82,19 @@ pub fn compute_fee_rate_without_discount_ct(pset: &PartiallySignedTransaction) -
     1000.0 * (fee_satoshi as f32 / vsize as f32)
 }
 
+/// The fee rate of `pset` on its full size, as a node that does not accept the discount for
+/// confidential transactions counts it: the builder's default on every network but Liquid and
+/// Liquid testnet. It is the node's figure only for a finalized PSET: an unsigned or
+/// unfinalized one has no signatures yet, so its size is smaller and the rate it gives higher.
 pub fn compute_fee_rate(pset: &PartiallySignedTransaction) -> f32 {
+    let vsize = pset.extract_tx().unwrap().vsize();
+    let fee_satoshi = pset.outputs().last().unwrap().amount.unwrap();
+    1000.0 * (fee_satoshi as f32 / vsize as f32)
+}
+
+/// The fee rate of `pset` on its discounted size, for a transaction built with
+/// `enable_ct_discount()`; like [`compute_fee_rate`], the node's figure only once finalized.
+pub fn compute_fee_rate_with_discount_ct(pset: &PartiallySignedTransaction) -> f32 {
     let vsize = pset.extract_tx().unwrap().discount_vsize();
     let fee_satoshi = pset.outputs().last().unwrap().amount.unwrap();
     1000.0 * (fee_satoshi as f32 / vsize as f32)
