@@ -22,8 +22,12 @@
 //!   `max_over_confidential_coins_pays_the_no_change_fee`.
 //! - `policy_rate_prices_the_dust_figure`: the policy asset priced away from 1:1.
 //! - `history_and_bump_read_the_carrier`, `carrier_beside_data_and_burns`.
-//! - `only_the_max_spends_every_coin`: an ordinary send keeps the coins it
-//!   chose, its change or its remainder, beside a small or a confidential coin.
+//! - `only_the_max_spends_every_coin` and `a_send_of_nothing_of_the_paying_asset_keeps_its_change`:
+//!   an ordinary send keeps the coins it chose, its change or its remainder,
+//!   beside a small or a confidential coin, even when its fee coins and a small
+//!   one add up to the fee of spending them all.
+//! - `a_pruned_update_keeps_the_carrier`, `a_wide_proof_never_panics` and
+//!   `the_test_fee_rate_is_on_the_full_size`.
 //! - `the_fee_is_on_the_full_size`: every case here builds with the default
 //!   sizing; a transaction sized with the confidential discount is refused.
 //! - `dust_fold_is_the_nodes_figure`: for each kind of change address, with
@@ -81,6 +85,9 @@ const MNEMONIC_A: &str =
     "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
 const MNEMONIC_B: &str =
     "legal winner thank year wave sausage worth useful legal winner thank yellow";
+const MNEMONIC_C: &str =
+    "letter advice cage absurd amount doctor acoustic avoid letter advice cage above";
+const MNEMONIC_D: &str = "zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo wrong";
 
 /// One `sequentiad` on a fresh proof-of-stake `elementsregtest` chain,
 /// stopped and its data deleted on drop.
@@ -2390,4 +2397,242 @@ fn the_fee_is_on_the_full_size() {
         }
     }
     assert_eq!(fees, vec![516, 2748], "discounted, then full size");
+}
+
+// ---------------------------------------------------------------------------
+// A pruned update, a wide proof on chain, the test helper's rate, and a send of
+// nothing of the paying asset.
+
+/// An update carrying `tx`, unconfirmed, as a scan of a blockchain backend would.
+fn update_with(kit: &Kit, tx: &Transaction) -> Update {
+    Update {
+        version: 4,
+        wollet_status: kit.wollet.status(),
+        new_txs: DownloadTxResult {
+            txs: vec![(tx.txid(), tx.clone())],
+            unblinds: vec![],
+        },
+        txid_height_new: vec![(tx.txid(), None)],
+        txid_height_delete: vec![],
+        timestamps: vec![],
+        scripts_with_blinding_pubkey: vec![],
+        tip: BlockHeader {
+            version: 0,
+            prev_blockhash: BlockHash::all_zeros(),
+            merkle_root: TxMerkleNode::all_zeros(),
+            time: 0,
+            height: 0,
+            ext: BlockExtData::default(),
+            bitcoin_anchor: Some((0, BlockHash::all_zeros())),
+        },
+        unspent: vec![],
+        last_unused: LastUnused::default(),
+    }
+}
+
+#[test]
+fn a_pruned_update_keeps_the_carrier() {
+    let (node, mut a, mut b) = setup("prune", &[COIN, COIN, COIN]);
+    for (k, how) in [
+        "as downloaded",
+        "after Update::prune",
+        "after Update::prune_witnesses",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let c = non_cancelling_coin(&node, &mut a, &mut b, 25_000_000, 8 + 4 * k as u32);
+        let tx = drain(&a, vec![c.outpoint], &b.clear(1 + k as u32));
+        let id = node.try_send(&tx).unwrap();
+        let mut u = update_with(&a, &tx);
+        match k {
+            1 => u.prune(&a.wollet),
+            2 => u.prune_witnesses(),
+            _ => {}
+        }
+        let kept = u.new_txs.txs[0]
+            .1
+            .output
+            .iter()
+            .any(lwk_common::is_blinding_carrier);
+        a.wollet.apply_update(u).unwrap();
+        let typed = a.wollet.transaction(&id).unwrap().unwrap().type_;
+        println!("a drain with the carrier {how}: carrier recognised {kept}, type {typed}");
+        assert!(kept, "{how}: the carrier keeps its range proof");
+        assert_eq!(typed, "outgoing", "{how}");
+        let bumped = a.tx(a.wollet.bump_fee_of(id).unwrap().fee_rate(Some(300.0)));
+        let new_id = node.try_send(&bumped).expect("the bump replaces the drain");
+        assert!(node.produce().contains(&new_id), "{how}: the bump is mined");
+        a.wollet.apply_transaction(bumped).unwrap();
+    }
+}
+
+#[test]
+fn a_wide_proof_never_panics() {
+    use elements::secp256k1_zkp::{Generator, PedersenCommitment, RangeProof, SecretKey, Tweak};
+    let (node, mut a, b) = setup("wide", &[COIN]);
+    let p = a.asset();
+    let secp = Secp256k1::new();
+    let mut pset = a
+        .builder()
+        .add_explicit_recipient(&b.clear(1), 1_000_000, p)
+        .unwrap()
+        .finish(&a.wollet)
+        .unwrap();
+    // Two bare OP_RETURN outputs committed to 0 with opposite blinding, so the
+    // transaction still balances, each with a 64-bit range proof (a range up to
+    // the largest value, not the exact proof of 0).
+    let plain = Generator::new_unblinded(&secp, p.into_tag());
+    let bare = Script::from(vec![0x6a]);
+    let r = SecretKey::from_slice(&[5u8; 32]).unwrap();
+    let sk = SecretKey::from_slice(&[3u8; 32]).unwrap();
+    for k in [r, r.negate()] {
+        let vbf = Tweak::from_slice(&k.secret_bytes()).unwrap();
+        let comm = PedersenCommitment::new(&secp, 0, vbf, plain);
+        let proof = RangeProof::new(
+            &secp,
+            0,
+            comm,
+            0,
+            vbf,
+            &[],
+            bare.as_bytes(),
+            sk,
+            0,
+            64,
+            plain,
+        )
+        .unwrap();
+        let out = elements::pset::Output {
+            script_pubkey: bare.clone(),
+            amount_comm: Some(comm),
+            asset: Some(p),
+            value_rangeproof: Some(Box::new(proof)),
+            ..Default::default()
+        };
+        let at = pset.n_outputs() - 1;
+        pset.insert_output(out, at);
+    }
+    // Neither reader panics, in this build with overflow checks, and neither
+    // output is a carrier.
+    assert!(!pset
+        .outputs()
+        .iter()
+        .any(lwk_common::is_blinding_carrier_output));
+    let details = a.wollet.get_details(&pset);
+    println!(
+        "get_details with two wide proofs: {:?}",
+        details.as_ref().map(|d| d.balance.fees.clone())
+    );
+    let tx = a.sign(pset);
+    assert!(!tx.output.iter().any(lwk_common::is_blinding_carrier));
+    assert_eq!(node.mine_directly(&tx), None, "the chain holds it");
+    a.wollet.apply_transaction(tx.clone()).unwrap();
+    let typed = a.wollet.transaction(&tx.txid()).unwrap().unwrap().type_;
+    println!("the wallet's history of it: {typed}");
+    assert_eq!(typed, "burn");
+}
+
+#[test]
+fn the_test_fee_rate_is_on_the_full_size() {
+    let (_node, a, b) = setup("testrate", &[COIN]);
+    let p = a.asset();
+    let send = |discount: bool| {
+        let bl = a
+            .builder()
+            .add_recipient(&b.confidential(1), 1_000_000, p)
+            .unwrap();
+        let bl = if discount {
+            bl.enable_ct_discount()
+        } else {
+            bl
+        };
+        bl.finish(&a.wollet).unwrap()
+    };
+    let full = lwk_test_util::compute_fee_rate(&send(false));
+    let discounted = lwk_test_util::compute_fee_rate_with_discount_ct(&send(true));
+    println!("fee rate of a confidential send: full size {full}, discounted {discounted}");
+    lwk_test_util::assert_fee_rate(full, Some(FLOOR_FEE_RATE));
+    lwk_test_util::assert_fee_rate(discounted, Some(FLOOR_FEE_RATE));
+}
+
+#[test]
+fn a_send_of_nothing_of_the_paying_asset_keeps_its_change() {
+    let rate = 2000.0f32;
+    let small = 140u64;
+    let (node, mut a, _b) = setup("nothingsent", &[50 * COIN, 50 * COIN]);
+    let p = a.asset();
+    let y = issue_clear(&node, &mut a, 10 * COIN, 3);
+    let to = a.clear(30);
+    // A wallet holding an explicit coin of `explicit`, a confidential coin of
+    // `small` whose blinding does not cancel, and a coin of y.
+    let wallet = |node: &Node, a: &mut Kit, mnemonic: &str, explicit: u64| -> Kit {
+        let mut k = Kit::new(node, mnemonic);
+        let fund = a.tx(a
+            .builder()
+            .add_explicit_recipient(&k.clear(0), explicit, p)
+            .unwrap()
+            .add_explicit_recipient(&k.clear(1), COIN, y)
+            .unwrap());
+        mined(node, "funding", &fund, &mut [&mut *a, &mut k]);
+        non_cancelling_coin(node, &mut k, a, small, 8);
+        k
+    };
+    // The fee of sending all of y from all three coins, without a change, read
+    // as the shortfall of a wallet of the same shape that holds too little.
+    let d = wallet(&node, &mut a, MNEMONIC_D, 100);
+    let coins: Vec<OutPoint> = d
+        .wollet
+        .utxos()
+        .unwrap()
+        .iter()
+        .map(|u| u.outpoint)
+        .collect();
+    let missing = match d
+        .builder()
+        .fee_rate(Some(rate))
+        .set_wallet_utxos(coins)
+        .add_explicit_recipient(&to, COIN, y)
+        .unwrap()
+        .finish(&d.wollet)
+    {
+        Err(lwk_wollet::Error::InsufficientFunds { missing_sats, .. }) => missing_sats,
+        other => panic!("{other:?}"),
+    };
+    let f0_all = missing + 100 + small;
+    // A wallet whose policy coins add up to exactly that fee.
+    let mut e = wallet(&node, &mut a, MNEMONIC_C, f0_all - small);
+    let s = e
+        .coins(p)
+        .into_iter()
+        .find(|u| u.unblinded.value == small)
+        .unwrap();
+    let tx = e.tx(e
+        .builder()
+        .fee_rate(Some(rate))
+        .add_explicit_recipient(&to, COIN, y)
+        .unwrap());
+    let change: Vec<_> = tx
+        .output
+        .iter()
+        .filter(|o| o.asset.explicit() == Some(p) && !o.script_pubkey.is_empty())
+        .filter_map(|o| o.value.explicit())
+        .collect();
+    println!(
+        "all of y, fee in the policy asset, policy coins {} + {small} = F0(all) {f0_all}: {} input(s), {}, policy change {change:?}",
+        f0_all - small,
+        tx.input.len(),
+        describe_outputs(&tx)
+    );
+    assert!(
+        tx.input.iter().all(|i| i.previous_output != s.outpoint),
+        "the confidential coin stays"
+    );
+    assert_eq!(change.len(), 1, "the change is kept");
+    judged(
+        &node,
+        "all of y, keeping the policy change",
+        &tx,
+        &mut [&mut e],
+    );
 }

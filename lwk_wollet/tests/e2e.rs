@@ -1376,7 +1376,7 @@ fn ct_discount() {
     let details = wallet.wollet.get_details(&pset).unwrap();
     let fee_with_discount = details.balance.fees_in(&policy_asset);
     wallet.send(&mut pset);
-    assert_fee_rate(compute_fee_rate(&pset), None);
+    assert_fee_rate(compute_fee_rate_with_discount_ct(&pset), None);
 
     // Confirm the transactions
     env.elementsd_generate(1);

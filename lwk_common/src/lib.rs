@@ -475,12 +475,20 @@ pub fn is_blinding_carrier_output(output: &elements::pset::Output) -> bool {
 
 /// Whether `proof` is a valid range proof of `commitment`, bound to `script`, whose range is
 /// exactly 0 to 0.
+///
+/// The proof's first byte is its header: `0` marks a proof of one exact value with no minimum,
+/// that is of exactly 0 (secp256k1-zkp `rangeproof_impl.h`: a range of more than one value sets
+/// bit 64, a minimum sets bit 32). Any other proof is refused before it is verified, so that the
+/// library never computes the end of a range that reaches the largest value.
 fn proves_exactly_zero(
     proof: &elements::secp256k1_zkp::RangeProof,
     commitment: elements::secp256k1_zkp::PedersenCommitment,
     script: &Script,
     generator: elements::secp256k1_zkp::Generator,
 ) -> bool {
+    if proof.serialize().first() != Some(&0) {
+        return false;
+    }
     proof
         .verify(
             elements::secp256k1_zkp::SECP256K1,

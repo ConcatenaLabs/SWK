@@ -44,6 +44,9 @@ impl DownloadTxResult {
                 if scripts.contains_key(&output.script_pubkey) {
                     // we are keeping the rangeproof because it's needed for pset details
                     output.witness.surjection_proof = None;
+                } else if lwk_common::is_blinding_carrier(output) {
+                    // its range proof is what tells it apart from a burn
+                    output.witness.surjection_proof = None;
                 } else {
                     output.witness = TxOutWitness::empty();
                 }
@@ -255,13 +258,22 @@ impl Update {
     ///   witnesses.
     /// * [`Wollet::reunblind()`] cannot unblind transactions without
     ///   witnesses.
+    ///
+    /// The range proof of an output that only carries its transaction's blinding
+    /// ([`lwk_common::is_blinding_carrier`]) is kept, 65 bytes: without it that output would
+    /// read as a burn.
     pub fn prune_witnesses(&mut self) {
         for (_, tx) in self.new_txs.txs.iter_mut() {
             for input in tx.input.iter_mut() {
                 input.witness = TxInWitness::empty();
             }
             for output in tx.output.iter_mut() {
-                output.witness = TxOutWitness::empty();
+                if lwk_common::is_blinding_carrier(output) {
+                    // its range proof is what tells it apart from a burn
+                    output.witness.surjection_proof = None;
+                } else {
+                    output.witness = TxOutWitness::empty();
+                }
             }
         }
     }

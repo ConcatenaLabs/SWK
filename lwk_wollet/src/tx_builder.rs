@@ -861,10 +861,11 @@ impl TxBuilder {
 
     /// Use ELIP200 discounted fees for Confidential Transactions
     ///
-    /// Only a chain whose nodes accept the discount (`accept_discount_ct`) relays a transaction
-    /// sized this way: Liquid and Liquid testnet, where it is the default. On any other network
-    /// (Sequentia's, a regtest, a custom chain) the default is the full size, and a confidential
-    /// transaction sized with the discount is refused for its fee (`min relay fee not met`).
+    /// The discount is the default on Liquid and Liquid testnet, whose nodes accept it
+    /// (`accept_discount_ct`). On any other network (Sequentia's, a regtest, a custom chain) the
+    /// default is the full size: a confidential transaction sized with the discount pays the rate
+    /// on a smaller size than the node counts, and is refused (`min relay fee not met`) when that
+    /// fee falls under the node's minimum relay fee, as at the floor rate.
     pub fn enable_ct_discount(mut self) -> Self {
         self.ct_discount = true;
         self
@@ -1962,11 +1963,13 @@ impl TxBuilder {
 
         // A send of the balance less the shortfall reported (a Max) spends every coin of the
         // paying asset: with all of them it leaves exactly nothing, and a coin it left behind
-        // would be worth less than adding it costs. Only that send qualifies. Any other send
-        // keeps the coins it chose: a remainder it would give to the fee or return as change
-        // never pays for a coin the payment does not need, nor reveals one. Coins worth more
-        // than a whole transaction's fee are never considered.
-        if !fee_spare.is_empty() {
+        // would be worth less than adding it costs. Only that send qualifies, and only a send of
+        // the paying asset can be it: with nothing of that asset sent, coins that happen to add
+        // up to the fee are not a Max. Any other send keeps the coins it chose: a remainder it
+        // would give to the fee or return as change never pays for a coin the payment does not
+        // need, nor reveals one. Coins worth more than a whole transaction's fee are never
+        // considered.
+        if !fee_spare.is_empty() && rule.pay_out > 0 {
             let spare: u64 = fee_spare.iter().map(|u| u.unblinded.value).sum();
             let cap_weight = 4 * (1000 * fee_spare.len() + 2000);
             if spare <= rule.fee_in_paying_asset(cap_weight)? {

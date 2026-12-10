@@ -103,6 +103,13 @@ impl Transaction {
         self.inner.discount_vsize() as u32
     }
 
+    /// Returns the virtual size of this transaction, every byte of its confidential outputs'
+    /// proofs counted, as a node that does not accept the discount for confidential
+    /// transactions counts it.
+    pub fn vsize(&self) -> u32 {
+        self.inner.vsize() as u32
+    }
+
     /// Return the fee of the transaction in the given asset.
     /// At the moment the only asset that can be used as fee is the policy asset (LBTC for mainnet).
     pub fn fee(&self, policy_asset: &AssetId) -> u64 {
