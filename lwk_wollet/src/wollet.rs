@@ -1372,7 +1372,11 @@ impl Wollet {
         let genesis_hash = get_genesis_hash(pset);
 
         // genesis_hash is only used for BIP341 (taproot) sighash computation
-        let result = pset.finalize_mut(&EC, genesis_hash);
+        let result = match lwk_common::finalize_each_input(pset, &EC, genesis_hash) {
+            Ok(()) => Ok(()),
+            Err(lwk_common::FinalizeError::Inputs(errors)) => Err(errors),
+            Err(e) => return Err(e.into()),
+        };
 
         // Replace the original sighashes in the finalized signatures
         for original_sig in original_sigs {

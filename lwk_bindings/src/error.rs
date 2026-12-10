@@ -319,6 +319,15 @@ impl From<elements::taproot::TaprootBuilderError> for LwkError {
     }
 }
 
+impl From<lwk_common::FinalizeError> for LwkError {
+    fn from(value: lwk_common::FinalizeError) -> Self {
+        match value {
+            lwk_common::FinalizeError::Finalizer(e) => e.into(),
+            e => LwkError::Generic { msg: e.to_string() },
+        }
+    }
+}
+
 impl From<lwk_wollet::elements_miniscript::psbt::Error> for LwkError {
     fn from(value: lwk_wollet::elements_miniscript::psbt::Error) -> Self {
         LwkError::Generic {

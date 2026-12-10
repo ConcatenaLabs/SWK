@@ -50,10 +50,31 @@ impl SecretKey {
         Ok(Arc::new(SecretKey { inner }))
     }
 
-    /// Sign the given `pset`
+    /// Sign the given `pset`: every input whose key origins list this key, that has a
+    /// `witness_utxo`, and whose script commits to the key (its P2WPKH or P2SH-P2WPKH, or a
+    /// P2WSH, P2SH-P2WSH or legacy P2SH whose script holds it). This knows no wallet: it signs
+    /// such an input whatever a wallet's reading made of it. An app that shows a reading signs
+    /// with `sign_inputs`.
     pub fn sign(&self, pset: &Pset) -> Result<Arc<Pset>, LwkError> {
         let mut pset = pset.inner();
         lwk_signer::sign_with_seckey(self.inner, &mut pset)?;
+        Ok(Arc::new(pset.into()))
+    }
+
+    /// [`SecretKey::sign`] limited to the inputs of `pset` at the indices in `inputs`, those a
+    /// reading of it named (for a PSET the wallet built, `Wollet::own_inputs`); every other
+    /// input is left unsigned. Besides `all`, only the hash types named in
+    /// `allow_sighash` are signed (`single`, `all|anyonecanpay`, `single|anyonecanpay`).
+    pub fn sign_inputs(
+        &self,
+        pset: &Pset,
+        inputs: Vec<u32>,
+        allow_sighash: Vec<String>,
+    ) -> Result<Arc<Pset>, LwkError> {
+        let allowed = crate::signer::allowed_sighash(&allow_sighash)?;
+        let mut pset = pset.inner();
+        let only: Vec<usize> = inputs.iter().map(|i| *i as usize).collect();
+        lwk_signer::sign_with_seckey_filtered(self.inner, &mut pset, Some(&only), Some(&allowed))?;
         Ok(Arc::new(pset.into()))
     }
 }

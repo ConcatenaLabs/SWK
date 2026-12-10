@@ -106,6 +106,24 @@ impl Signer {
         Ok(Arc::new(pset.into()))
     }
 
+    /// Sign only the inputs of `pset` at the indices in `inputs`, those a reading of it named
+    /// (for a PSET the wallet built, `Wollet::own_inputs`); every other input is left unsigned.
+    /// Besides `all`, only the hash types named in
+    /// `allow_sighash` are signed (`single`, `all|anyonecanpay`, `single|anyonecanpay`).
+    pub fn sign_inputs(
+        &self,
+        pset: &Pset,
+        inputs: Vec<u32>,
+        allow_sighash: Vec<String>,
+    ) -> Result<Arc<Pset>, LwkError> {
+        let allowed = crate::signer::allowed_sighash(&allow_sighash)?;
+        let mut pset = pset.inner();
+        let only: Vec<usize> = inputs.iter().map(|i| *i as usize).collect();
+        self.inner
+            .sign_filtered(&mut pset, Some(&only), Some(&allowed))?;
+        Ok(Arc::new(pset.into()))
+    }
+
     /// Return the witness public key hash, slip77 descriptor of this signer
     pub fn wpkh_slip77_descriptor(&self) -> Result<Arc<WolletDescriptor>, LwkError> {
         self.singlesig_desc(Singlesig::Wpkh, DescriptorBlindingKey::Slip77)
@@ -172,6 +190,18 @@ impl Signer {
         let derived_mnemonic = self.inner.derive_bip85_mnemonic(index, word_count)?;
         Ok(Arc::new(derived_mnemonic.into()))
     }
+}
+
+/// The hash types a caller allows besides `all`, from the kit's names
+/// (`lwk_common::allowed_sighash_from_name`).
+pub(crate) fn allowed_sighash(names: &[String]) -> Result<Vec<u32>, LwkError> {
+    names
+        .iter()
+        .map(|n| {
+            lwk_common::allowed_sighash_from_name(n)
+                .map_err(|e| LwkError::Generic { msg: e.to_string() })
+        })
+        .collect()
 }
 
 #[cfg(test)]

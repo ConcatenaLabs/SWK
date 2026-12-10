@@ -20,7 +20,7 @@ use elements::{
     TxOut, TxOutSecrets, Txid,
 };
 use lwk_common::{Network, Signer as _};
-use lwk_signer::{sign_with_seckey, SwSigner};
+use lwk_signer::{sign_with_seckey, sign_with_seckey_filtered, SwSigner};
 use lwk_wollet::clients::LastUnused;
 use lwk_wollet::{Chain, DownloadTxResult, Update, Wollet, WolletBuilder, WolletDescriptor};
 
@@ -39,8 +39,20 @@ fn wallet() -> (SwSigner, Wollet) {
 
 /// The same, holding the coins of `tx` when given.
 fn wallet_holding(tx: Option<elements::Transaction>) -> (SwSigner, Wollet) {
+    wallet_of(lwk_common::Singlesig::Wpkh, tx)
+}
+
+/// The signer's single-key wallet of `variant`, knowing its first three receive and change
+/// scripts, holding the coins of `tx` when given.
+fn wallet_of(
+    variant: lwk_common::Singlesig,
+    tx: Option<elements::Transaction>,
+) -> (SwSigner, Wollet) {
     let signer = SwSigner::new(MNEMONIC, false).unwrap();
-    let desc = WolletDescriptor::from_str(&signer.wpkh_slip77_descriptor().unwrap()).unwrap();
+    let desc =
+        lwk_common::singlesig_desc(&signer, variant, lwk_common::DescriptorBlindingKey::Slip77)
+            .unwrap();
+    let desc = WolletDescriptor::from_str(&desc).unwrap();
     let mut w = WolletBuilder::new(Network::default_regtest(), desc)
         .build()
         .unwrap();
@@ -493,4 +505,155 @@ fn a_previous_output_past_the_transaction_reaches_no_signer() {
     assert!(plain, "Signer.sign refuses");
     assert!(raw, "SecretKey.sign refuses");
     assert!(finalized, "Wollet.finalize refuses");
+}
+
+/// A confidential coin of `value` to `address`, in a transaction paying it.
+fn paying(address: elements::Address, value: u64) -> (elements::Transaction, TxOut) {
+    let spent = [TxOutSecrets::new(
+        asset(),
+        AssetBlindingFactor::zero(),
+        value,
+        ValueBlindingFactor::zero(),
+    )];
+    let secp = elements::secp256k1_zkp::Secp256k1::new();
+    let coin = TxOut::new_not_last_confidential(
+        &mut rand::thread_rng(),
+        &secp,
+        value,
+        address,
+        asset(),
+        &spent,
+    )
+    .unwrap()
+    .0;
+    let tx = elements::Transaction {
+        version: 2,
+        lock_time: elements::LockTime::ZERO,
+        input: vec![elements::TxIn {
+            previous_output: OutPoint::new(Txid::from_byte_array([48; 32]), 0),
+            ..Default::default()
+        }],
+        output: vec![coin.clone()],
+    };
+    (tx, coin)
+}
+
+/// An app shows the wallet's reading and signs with a raw secret key. The PSET spends the
+/// wallet's coin, and another input under the P2WPKH of a key of the wallet's seed at an index
+/// the wallet never derived, written beside another fingerprint and a path ending at another
+/// index: the reading shows that input as nobody's. `SecretKey.sign` with that key signs it;
+/// the scoped call, given the inputs the reading named, does not.
+#[test]
+fn the_raw_secret_signer_scoped_to_the_reading_signs_nothing_else() {
+    let (signer, unfunded) = wallet();
+    let (at0, at500) = ("m/84'/1'/0'/0/0", "m/84'/1'/0'/0/500");
+    let (k0, k500) = (key(&signer, at0), key(&signer, at500));
+    let s0 = signer.derive_xprv(&path(at0)).unwrap().private_key;
+    let s500 = signer.derive_xprv(&path(at500)).unwrap().private_key;
+    let (tx, coin) = paying(unfunded.address(Some(0)).unwrap().address().clone(), 30_000);
+    let held = OutPoint::new(tx.txid(), 0);
+    let (_, w) = wallet_holding(Some(tx));
+
+    let mut p = pset_at(
+        held,
+        coin,
+        (k0, signer.fingerprint(), path(at0)),
+        None,
+        None,
+    );
+    let mut other = Input::from_prevout(OutPoint::new(Txid::from_byte_array([45; 32]), 0));
+    other.witness_utxo = Some(explicit(
+        Address::p2wpkh(&k500, None, PARAMS).script_pubkey(),
+    ));
+    other
+        .bip32_derivation
+        .insert(k500, (Fingerprint::from([9, 9, 9, 9]), path("m/0/7")));
+    p.add_input(other);
+
+    assert_eq!(read(&w, &p), Reading::Mine);
+    let only: Vec<usize> = w
+        .signing_scope(&p, &[])
+        .unwrap()
+        .signed
+        .iter()
+        .map(|c| c.index)
+        .collect();
+    assert_eq!(only, vec![0], "the reading names the wallet's coin only");
+
+    let mut q = p.clone();
+    assert_eq!(sign_with_seckey(s500, &mut q).unwrap(), 1, "SecretKey.sign");
+    assert!(!q.inputs()[1].partial_sigs.is_empty());
+
+    let mut q = p.clone();
+    let n = sign_with_seckey_filtered(s500, &mut q, Some(&only), Some(&[])).unwrap();
+    assert_eq!(n, 0, "the scoped call with the other input's key");
+    assert!(q.inputs()[1].partial_sigs.is_empty());
+
+    let mut q = p.clone();
+    let n = sign_with_seckey_filtered(s0, &mut q, Some(&only), Some(&[])).unwrap();
+    assert_eq!(n, 1, "the scoped call with the wallet coin's key");
+    assert!(!q.inputs()[0].partial_sigs.is_empty());
+    assert!(q.inputs()[1].partial_sigs.is_empty());
+}
+
+/// A taproot input that is not the wallet's, its key origin a stranger's x-only key beside the
+/// wallet's fingerprint and a path the descriptor derives: no signer of the wallet signs it, and
+/// the reading shows it as nobody's rather than refusing it. A taproot input of the wallet's
+/// own still reads as the wallet's.
+#[test]
+fn a_stranger_taproot_key_beside_the_wallet_fingerprint_is_nobodys() {
+    let (signer, unfunded) = wallet_of(lwk_common::Singlesig::Tr, None);
+    let at = "m/86'/1'/0'/0/0";
+    let internal = signer
+        .derive_xpub(&path(at))
+        .unwrap()
+        .public_key
+        .x_only_public_key()
+        .0;
+    let stranger = SwSigner::new("zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo wrong", false)
+        .unwrap()
+        .derive_xpub(&path(at))
+        .unwrap()
+        .public_key
+        .x_only_public_key()
+        .0;
+    let fp = signer.fingerprint();
+
+    let mut p = PartiallySignedTransaction::new_v2();
+    let mut input = Input::from_prevout(OutPoint::new(Txid::from_byte_array([46; 32]), 0));
+    input.witness_utxo = Some(explicit(
+        Builder::new()
+            .push_int(1)
+            .push_slice(&stranger.serialize())
+            .into_script(),
+    ));
+    input
+        .tap_key_origins
+        .insert(stranger, (vec![], (fp, path(at))));
+    p.add_input(input);
+    p.add_output(Output::new_explicit(Script::new(), 30_000, asset(), None));
+    assert_eq!(read(&unfunded, &p), Reading::Nobody, "the stranger's input");
+    assert_eq!(
+        signer.sign(&mut p.clone()).unwrap(),
+        0,
+        "no signer of the wallet signs it"
+    );
+
+    let (tx, coin) = paying(unfunded.address(Some(0)).unwrap().address().clone(), 30_000);
+    let held = OutPoint::new(tx.txid(), 0);
+    let (_, w) = wallet_of(lwk_common::Singlesig::Tr, Some(tx));
+    let mut p = PartiallySignedTransaction::new_v2();
+    let mut input = Input::from_prevout(held);
+    input.in_utxo_rangeproof = coin.witness.rangeproof.clone();
+    input.witness_utxo = Some(coin);
+    input
+        .tap_key_origins
+        .insert(internal, (vec![], (fp, path(at))));
+    p.add_input(input);
+    p.add_output(Output::new_explicit(Script::new(), 30_000, asset(), None));
+    assert_eq!(
+        read(&w, &p),
+        Reading::Mine,
+        "the wallet's own taproot input"
+    );
 }

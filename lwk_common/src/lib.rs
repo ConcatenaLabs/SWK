@@ -17,6 +17,7 @@ mod descriptor;
 mod encrypt;
 mod error;
 mod fee;
+mod finalize;
 mod keyorigin_xpub;
 mod model;
 mod network;
@@ -42,6 +43,7 @@ pub use crate::encrypt::{
     encrypt_with_random_nonce, EncryptError,
 };
 pub use crate::error::Error;
+pub use crate::finalize::{finalize, finalize_each_input, FinalizeError};
 
 /// Whether every input's previous output is where computing a signature hash or finalizing reads
 /// it: for an input with no `witness_utxo`, the output at the input's index of its
@@ -224,7 +226,9 @@ fn is_own_key(
 ) -> bool {
     let mut own = false;
     descriptor.descriptor.for_each_key(|k| {
-        if k.master_fingerprint() == *fingerprint && !derives_another_key(k, pk, path) {
+        if k.master_fingerprint() == *fingerprint
+            && derived_at(k, path).is_none_or(|d| d == pk.inner)
+        {
             own = true;
         }
         if let DescriptorPublicKey::Single(single) = k {
@@ -265,42 +269,40 @@ fn is_own_key(
     .any(|a| own_script(&a.script_pubkey()))
 }
 
-/// Whether the descriptor key `k` derives, at the written `path`, a key other than `pk`: true
-/// only when the path runs through `k`'s origin and the rest of it is normal steps from `k`'s
-/// extended key, so the key the software signer would derive there is known. Then a fingerprint
-/// matching `k`'s beside another key names nothing this wallet signs. A path outside `k`'s
-/// derivation (another account of the same seed, say) cannot be checked from the descriptor, and
-/// the fingerprint is counted: the software signer derives it from the master key and signs.
-fn derives_another_key(
+/// The key the descriptor key `k` derives at the written `path`, when it can be known: the path
+/// runs through `k`'s origin and the rest of it is normal steps from `k`'s extended key. A
+/// fingerprint matching `k`'s beside another key than this one names nothing this wallet signs.
+/// A path outside `k`'s derivation (another account of the same seed, say) cannot be checked
+/// from the descriptor (`None`), and the fingerprint is counted: the software signer derives
+/// that key from the master key and signs.
+fn derived_at(
     k: &DescriptorPublicKey,
-    pk: &BitcoinPublicKey,
     path: &DerivationPath,
-) -> bool {
+) -> Option<elements_miniscript::elements::bitcoin::secp256k1::PublicKey> {
     let (origin, xkey) = match k {
         DescriptorPublicKey::XPub(x) => (x.origin.as_ref(), &x.xkey),
         DescriptorPublicKey::MultiXPub(x) => (x.origin.as_ref(), &x.xkey),
-        DescriptorPublicKey::Single(_) => return false,
+        DescriptorPublicKey::Single(_) => return None,
     };
     let origin_path: Vec<ChildNumber> = origin
         .map(|(_, p)| p.into_iter().copied().collect())
         .unwrap_or_default();
     let written: Vec<ChildNumber> = path.into_iter().copied().collect();
     if written.len() < origin_path.len() || written[..origin_path.len()] != origin_path[..] {
-        return false;
+        return None;
     }
     let rest = &written[origin_path.len()..];
     if rest.iter().any(|c| c.is_hardened()) {
-        return false;
+        return None;
     }
     let secp = Secp256k1::verification_only();
-    match xkey.derive_pub(&secp, &rest.to_vec()) {
-        Ok(derived) => derived.public_key != pk.inner,
-        Err(_) => false,
-    }
+    xkey.derive_pub(&secp, &rest.to_vec())
+        .ok()
+        .map(|d| d.public_key)
 }
 
-/// [`is_own_key`] for a taproot key origin: by fingerprint, or by the key the descriptor derives
-/// at the path's last index.
+/// [`is_own_key`] for a taproot key origin: by fingerprint, unless the written path derives
+/// another key ([`derived_at`]), or by the key the descriptor derives at the path's last index.
 fn is_own_xonly_key(
     descriptor: &ConfidentialDescriptor<DescriptorPublicKey>,
     pk: &XOnlyPublicKey,
@@ -309,7 +311,9 @@ fn is_own_xonly_key(
 ) -> bool {
     let mut own = false;
     descriptor.descriptor.for_each_key(|k| {
-        if k.master_fingerprint() == *fingerprint {
+        if k.master_fingerprint() == *fingerprint
+            && derived_at(k, path).is_none_or(|d| d.x_only_public_key().0 == *pk)
+        {
             own = true;
         }
         true

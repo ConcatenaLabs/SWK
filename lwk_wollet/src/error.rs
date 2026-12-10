@@ -303,6 +303,16 @@ pub enum Error {
     AsyncSleepFailed(String),
 }
 
+impl From<lwk_common::FinalizeError> for Error {
+    fn from(e: lwk_common::FinalizeError) -> Self {
+        match e {
+            lwk_common::FinalizeError::Pset(e) => Error::PsetDetailsError(e),
+            lwk_common::FinalizeError::Finalizer(e) => Error::ElementsMiniscriptPset(e),
+            e @ lwk_common::FinalizeError::Inputs(_) => Error::Generic(e.to_string()),
+        }
+    }
+}
+
 // cannot derive automatically with this error because of trait bound
 impl From<aes_gcm_siv::aead::Error> for Error {
     fn from(err: aes_gcm_siv::aead::Error) -> Self {

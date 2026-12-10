@@ -568,9 +568,9 @@ impl Signer for SwSigner {
 #[cfg(feature = "amp0")]
 impl lwk_common::Amp0Signer for SwSigner {}
 
-/// Whether the script `input` is presented under commits to `pk`: its P2WPKH or P2SH-P2WPKH, or
-/// a P2WSH or P2SH whose witness or redeem script (in the PSET, matching the script's hash)
-/// holds the key.
+/// Whether the script of `input`'s `witness_utxo` commits to `pk`: the key's P2WPKH or
+/// P2SH-P2WPKH, or a P2WSH, P2SH-P2WSH or legacy P2SH whose witness or redeem script (in the
+/// PSET, matching the script's hash) holds the key. An input with no `witness_utxo` does not.
 ///
 /// A signature binds the script code computed from what the PSET presents. Under a script that
 /// does not commit to the key (one anyone can spend, say) the key's signature serves only to be
@@ -616,16 +616,16 @@ fn script_binds_key(
     false
 }
 
-/// Sign a PSET with a given secret key: every input whose key origins list the key's public key
-/// and whose script commits to that key ([`script_binds_key`]): its P2WPKH or P2SH-P2WPKH, or a
-/// P2WSH or P2SH script that holds the key. Segwit and wrapped-segwit inputs only: a listed key
-/// under bare P2PKH or P2PK is left unsigned. An input under any other script is left unsigned,
-/// whatever its key origins say.
+/// Sign a PSET with a given secret key, every input it can: an input is signed when the key's
+/// public key is listed in its `bip32_derivation`, it has a `witness_utxo`, and that output's
+/// script commits to the key ([`script_binds_key`]): the key's P2WPKH or P2SH-P2WPKH, or a P2WSH,
+/// P2SH-P2WSH or legacy P2SH whose script (in the PSET, matching the hash) holds the key. A
+/// listed key under bare P2PKH or P2PK, or under any other script, is left unsigned.
 ///
-/// This signer knows no wallet: it signs every input whose script commits to its key, including
-/// one a wallet's reading leaves out (a key at an index the wallet never derived, written beside
-/// another fingerprint and path). Use it only on a transaction you built, or after the wallet's
-/// reading named that input.
+/// This signer knows no wallet: it signs such an input whatever a wallet's reading of the PSET
+/// made of it, including one the reading shows as nobody's (a key at an index the wallet never
+/// derived, written beside another fingerprint and path). An app that shows a reading signs with
+/// [`sign_with_seckey_filtered`], given the inputs that reading named.
 ///
 /// The kit's hash-type rule applies as it does to [`Signer::sign`] ([`lwk_common::sighash_refusal`]
 /// with no list of allowed types): `none` in any combination, and `single` on an input with no
@@ -634,6 +634,20 @@ pub fn sign_with_seckey(
     seckey: bitcoin::secp256k1::SecretKey,
     pset: &mut PartiallySignedTransaction,
 ) -> Result<u32, SignError> {
+    sign_with_seckey_filtered(seckey, pset, None, None)
+}
+
+/// [`sign_with_seckey`] limited to the inputs at the indices in `only` (every input it can, when
+/// `None`), with the hash types besides `all` listed in `allowed` accepted as
+/// [`SwSigner::sign_filtered`] accepts them. An input outside `only` is not signed, whatever it
+/// is presented under.
+pub fn sign_with_seckey_filtered(
+    seckey: bitcoin::secp256k1::SecretKey,
+    pset: &mut PartiallySignedTransaction,
+    only: Option<&[usize]>,
+    allowed: Option<&[u32]>,
+) -> Result<u32, SignError> {
+    let wanted = |i: usize| only.map(|o| o.contains(&i)).unwrap_or(true);
     // TODO: share code with fn.sign above
     let secp = Secp256k1::new();
     let signing_pk = seckey.public_key(&secp);
@@ -642,11 +656,15 @@ pub fn sign_with_seckey(
     let tx = pset.extract_tx()?;
     // The kit's hash-type rule, as `Signer::sign` applies it when its caller gives no list:
     // nothing is signed when an input this would sign asks for a type it refuses.
+    let signs = |i: usize, input: &elements_miniscript::elements::pset::Input| {
+        wanted(i)
+            && script_binds_key(input, &signing_pk)
+            && input.bip32_derivation.contains_key(&signing_pk)
+    };
     for (i, input) in pset.inputs().iter().enumerate() {
-        if script_binds_key(input, &signing_pk) && input.bip32_derivation.contains_key(&signing_pk)
-        {
+        if signs(i, input) {
             let t = input.sighash_type.map(|h| h.to_u32()).unwrap_or(0x01);
-            if let Some(r) = lwk_common::sighash_refusal(i, t, tx.output.len(), None) {
+            if let Some(r) = lwk_common::sighash_refusal(i, t, tx.output.len(), allowed) {
                 return Err(SignError::SighashRefused(r));
             }
         }
@@ -657,9 +675,7 @@ pub fn sign_with_seckey(
     // A signature hash only for the inputs this signs, each checked to have its previous output.
     let mut messages = vec![];
     for (i, input) in pset.inputs().iter().enumerate() {
-        let signs = script_binds_key(input, &signing_pk)
-            && input.bip32_derivation.contains_key(&signing_pk);
-        let msg = if signs {
+        let msg = if signs(i, input) {
             check_previous_outputs(pset)?;
             Some(
                 pset.sighash_msg(i, &mut sighash_cache, None, genesis_hash)?

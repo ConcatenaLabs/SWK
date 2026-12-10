@@ -20,10 +20,11 @@ different key from the wallet's descriptor. A path outside the descriptor's deri
 account of the same seed) cannot be checked, and the fingerprint is enough there.
 
 The raw-secret signer (`sign_with_seckey`, `SecretKey.sign` in the bindings) knows no wallet. It
-signs every input whose presented script commits to its key (its P2WPKH or P2SH-P2WPKH, or a P2WSH
-or P2SH script that holds it), segwit and wrapped-segwit inputs only, and refuses the hash types
-the software signer refuses (`none` in any combination, and `single` with no output at its index).
-Use it only on a transaction you built, or after the wallet's reading named that input.
+signs an input when its key is listed in the input's key origins (`bip32_derivation`), the input
+has a `witness_utxo`, and that output's script commits to the key: the key's P2WPKH or
+P2SH-P2WPKH, or a P2WSH, P2SH-P2WSH or legacy P2SH whose script holds the key. A listed key under
+bare P2PKH or P2PK, or under any other script, is left unsigned. It refuses the hash types the
+software signer refuses (`none` in any combination, and `single` with no output at its index).
 
 ### What the reading cannot know
 
@@ -34,22 +35,25 @@ Two cases fall outside that:
 * A key of the wallet's at an index the wallet has never derived, written beside a foreign
   fingerprint and another path. The reading shows such an input as nobody's, and the raw-secret
   signer holding that key signs it in a P2WSH with `CHECKSIG`, a P2WSH multisig, a bare P2SH
-  multisig, a P2SH-P2WSH multisig and the key's own P2WPKH. The software signer, and the signers
-  limited by `Wollet::own_inputs` and `Wollet::signing_scope`, sign none of them.
+  multisig, a P2SH-P2WSH multisig and the key's own P2WPKH. The software signer, and either
+  signer's scoped call below, sign none of them.
 * A wallet built from a descriptor whose keys carry no key origin. The reading then compares the
   account key's own fingerprint, while the software signer signs by the master fingerprint: a key
   of the same seed outside the descriptor is shown as nobody's and `Signer.sign` signs it. A wallet
   built from the signer's own descriptor, which carries the origin, refuses the same PSET.
 
 So: build the wallet from the signer's own descriptor (`Signer::wpkh_slip77_descriptor` and the
-like), show the user the reading, and sign with a signer limited to what that reading names rather
-than with `Signer.sign` or `SecretKey.sign`. Which call does that depends on the binding:
+like), show the user the reading, and sign with a scoped call, of either signer: one that signs
+only the inputs that reading names. `Signer.sign` and `SecretKey.sign` sign every input they can.
+The scoped calls, by binding:
 
-* JavaScript: `Signer.signOwn` for a transaction the wallet built, `Signer.signScoped` for one
-  built by anyone else.
+* JavaScript: `signOwn` for a transaction the wallet built, `signScoped` for one built by anyone
+  else, on `Signer` and on `SecretKey`.
 * Rust: `Wollet::own_inputs` or `Wollet::signing_scope` names the inputs, and
-  `SwSigner::sign_filtered` signs only those.
-* Python, Kotlin, Swift and Go: no scoped signer yet.
+  `SwSigner::sign_filtered` or `sign_with_seckey_filtered` signs only those.
+* Python, Kotlin, Swift and Go: `Wollet.own_inputs` names the inputs of a transaction the wallet
+  built, and `Signer.sign_inputs` or `SecretKey.sign_inputs` signs only those. These bindings
+  have no reading that names the inputs to sign of a PSET built by anyone else.
 
 The balance can be shown to the user or validated against the `Signer` expectations.
 

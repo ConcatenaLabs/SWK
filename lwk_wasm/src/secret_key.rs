@@ -50,11 +50,45 @@ impl SecretKey {
         self.inner.secret_bytes().to_vec()
     }
 
-    /// Sign the given `pset`
+    /// Sign the given `pset`: every input whose key origins list this key, that has a
+    /// `witnessUtxo`, and whose script commits to the key (its P2WPKH or P2SH-P2WPKH, or a
+    /// P2WSH, P2SH-P2WSH or legacy P2SH whose script holds it). This knows no wallet: it signs
+    /// such an input whatever a wallet's reading made of it. An app that shows a reading signs
+    /// with `signScoped` or `signOwn`.
     pub fn sign(&self, pset: &Pset) -> Result<Pset, Error> {
         let mut pset_inner = pset.clone().into();
         lwk_signer::sign_with_seckey(self.inner, &mut pset_inner)?;
         Ok(pset_inner.into())
+    }
+
+    /// `Signer.signScoped` with this key: a PSET someone else built, as `Wollet.signingScope`
+    /// showed it (`shownDigest`); exactly the coins the scope names are signed, or nothing is
+    /// returned. The error's message is JSON as for `Signer.signScoped`.
+    #[wasm_bindgen(js_name = signScoped)]
+    pub fn sign_scoped(
+        &self,
+        wollet: &crate::Wollet,
+        pset: &Pset,
+        allow_sighash: Vec<String>,
+        shown_digest: &str,
+    ) -> Result<Pset, Error> {
+        crate::signer::sign_scoped_with(wollet, pset, allow_sighash, shown_digest, |p, only, a| {
+            lwk_signer::sign_with_seckey_filtered(self.inner, p, Some(only), Some(a))
+        })
+    }
+
+    /// `Signer.signOwn` with this key: a PSET this wallet built itself; only the inputs that
+    /// spend the wallet's unspent coins are signed.
+    #[wasm_bindgen(js_name = signOwn)]
+    pub fn sign_own(
+        &self,
+        wollet: &crate::Wollet,
+        pset: Pset,
+        allow_sighash: Vec<String>,
+    ) -> Result<Pset, Error> {
+        crate::signer::sign_own_with(wollet, pset, allow_sighash, |p, only, a| {
+            lwk_signer::sign_with_seckey_filtered(self.inner, p, Some(only), Some(a))
+        })
     }
 }
 
