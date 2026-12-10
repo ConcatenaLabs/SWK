@@ -238,7 +238,9 @@ impl Wollet {
                         && i.asset_issuance.asset_blinding_nonce != ZERO_TWEAK
                 }) {
                     "reissuance".to_string()
-                } else if tx.output.iter().any(|o| o.script_pubkey == burn_script) {
+                } else if tx.output.iter().any(|o| {
+                    o.script_pubkey == burn_script && !lwk_common::is_blinding_carrier(o)
+                }) {
                     "burn".to_string()
                 } else if !fees.is_empty()
                     && balance.len() == fees.len()

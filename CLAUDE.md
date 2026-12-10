@@ -70,8 +70,9 @@ through wasm.
   `isRegtest()` returns **true** for Sequentia. Use `is_sequentia` instead. This is annotated in
   the code and it is easy to get wrong.
 - **Explicit (unblinded) outputs are first-class.** Upstream skips them; under the `sequentia`
-  feature they count toward balance, coin selection and history. Change is emitted
-  **unconfidential** unless the wallet already holds a confidential UTXO. This mirrors Sequentia
+  feature they count toward balance, coin selection and history. Coin selection takes explicit
+  coins first, and change is emitted **unconfidential** unless the transaction spends a
+  confidential coin. This mirrors Sequentia
   being transparent by default with confidentiality opt-in — the opposite of Liquid, and the
   opposite of what upstream LWK's own documentation assumes.
 - **Address parameters** use bech32 HRP `tb` (identical to Bitcoin testnet, which is what lets one
