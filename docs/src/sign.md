@@ -37,9 +37,14 @@ Two cases fall outside that:
   built from the signer's own descriptor, which carries the origin, refuses the same PSET.
 
 So: build the wallet from the signer's own descriptor (`Signer::wpkh_slip77_descriptor` and the
-like), show the user the reading, and sign with a signer limited to what that reading names
-(`Signer.signOwn` for a transaction the wallet built, `Signer.signScoped` for one built by anyone
-else) rather than with `Signer.sign` or `SecretKey.sign`.
+like), show the user the reading, and sign with a signer limited to what that reading names rather
+than with `Signer.sign` or `SecretKey.sign`. Which call does that depends on the binding:
+
+* JavaScript: `Signer.signOwn` for a transaction the wallet built, `Signer.signScoped` for one
+  built by anyone else.
+* Rust: `Wollet::own_inputs` or `Wollet::signing_scope` names the inputs, and
+  `SwSigner::sign_filtered` signs only those.
+* Python, Kotlin and Swift: no scoped signer yet.
 
 The balance can be shown to the user or validated against the `Signer` expectations.
 
