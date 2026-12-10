@@ -297,6 +297,11 @@ pub fn pset_balance(
             continue;
         }
 
+        if is_blinding_carrier_output(output) {
+            // It holds 0 and pays no one.
+            continue;
+        }
+
         if !is_mine(
             &output.script_pubkey,
             descriptor,
@@ -412,6 +417,24 @@ pub fn pset_issuances(pset: &PartiallySignedTransaction) -> Vec<Issuance> {
 /// Create the same burn script that Elements Core wallet creates
 pub fn burn_script() -> Script {
     Builder::new().push_opcode(OP_RETURN).into_script()
+}
+
+/// Whether `txout` only carries its transaction's blinding: a bare `OP_RETURN` whose value is
+/// committed and which has no nonce. A transaction that spends a confidential coin needs such an
+/// output when none of its other outputs is blinded. It holds 0, which its range proof states
+/// openly; it is neither a burn nor a payment.
+pub fn is_blinding_carrier(txout: &elements::TxOut) -> bool {
+    txout.script_pubkey == burn_script()
+        && !txout.value.is_explicit()
+        && txout.nonce.is_null()
+}
+
+/// [`is_blinding_carrier`] for an output of a PSET.
+pub fn is_blinding_carrier_output(output: &elements::pset::Output) -> bool {
+    output.script_pubkey == burn_script()
+        && output.amount_comm.is_some()
+        && output.blinding_key.is_none()
+        && output.ecdh_pubkey.is_none()
 }
 
 /// Create a debug string of a PSET, but remove new lines on number arrays.
@@ -535,5 +558,43 @@ mod test {
         let debug = crate::pset_debug(&pset);
         let expected = include_str!("../test_data/pset_debug.txt");
         assert_eq!(normalize_newlines(&debug), normalize_newlines(expected));
+    }
+
+    #[test]
+    fn blinding_carrier_is_neither_burn_nor_payment() {
+        use elements::confidential::{Asset, Nonce, Value};
+        use elements::secp256k1_zkp::{Generator, PedersenCommitment, Secp256k1, Tag, Tweak};
+        let secp = Secp256k1::new();
+        let asset = AssetId::default();
+        let tweak = Tweak::from_slice(&[7u8; 32]).unwrap();
+        let generator = Generator::new_blinded(&secp, Tag::from(asset.into_inner().0), tweak);
+        let comm = PedersenCommitment::new(&secp, 0, tweak, generator);
+        let txout = |value: Value, nonce: Nonce, script: elements::Script| elements::TxOut {
+            asset: Asset::Confidential(generator),
+            value,
+            nonce,
+            script_pubkey: script,
+            witness: Default::default(),
+        };
+        let carrier = txout(Value::Confidential(comm), Nonce::Null, crate::burn_script());
+        assert!(crate::is_blinding_carrier(&carrier));
+        // A burn holds an explicit value.
+        let burn = txout(Value::Explicit(1000), Nonce::Null, crate::burn_script());
+        assert!(!crate::is_blinding_carrier(&burn));
+        // An output with a nonce is a data output to a node, not the carrier.
+        let pk = elements::secp256k1_zkp::PublicKey::from_slice(
+            &[2u8; 1].iter().chain([1u8; 32].iter()).copied().collect::<Vec<_>>(),
+        );
+        if let Ok(pk) = pk {
+            let with_nonce = txout(Value::Confidential(comm), Nonce::from(pk), crate::burn_script());
+            assert!(!crate::is_blinding_carrier(&with_nonce));
+        }
+        // Another script is not the carrier.
+        let data = txout(
+            Value::Confidential(comm),
+            Nonce::Null,
+            elements::Script::from(vec![0x6a, 0x01, 0x00]),
+        );
+        assert!(!crate::is_blinding_carrier(&data));
     }
 }

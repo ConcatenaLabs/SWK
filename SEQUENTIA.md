@@ -222,21 +222,25 @@ Changes by file:
   asset that pays the fee it weighs the transaction and takes the next coin
   while the fee is not covered. Upstream spends every coin of the policy
   asset in every send. `drain_lbtc_wallet` still spends every policy coin.
-  An issuance with its fee in another asset takes no policy coin. An explicit
-  change of the fee's asset below the node's own dust figure for that output
-  (its default dust relay fee on the output's size and the size of the input
-  that would spend it, converted at the fee asset's rate) is added to the fee;
-  a blinded change, and change in any other asset, are kept whatever their
-  size. The shortfall `InsufficientFunds` reports includes the fee whatever
-  asset pays it, so a send of the balance less that shortfall (a Max) sends
-  all of it but the fee. A transaction that spends a confidential coin whose
-  blinding factors do not cancel, with no blinded output (a drain to an
-  unconfidential address, a Max), gets a carrier output, without which the
-  node refuses it with `bad-txns-in-ne-out`: a bare `OP_RETURN` holding 0,
-  value and asset committed, no nonce (so not a data output), its range proof
-  an exact proof of 0, which the node accepts only on an unspendable output.
-  `tests/sequentia_drain.rs` checks each of these against a `sequentiad`
-  (needs `SEQUENTIAD_EXEC`).
+  An issuance with its fee in another asset takes no policy coin. The change
+  of the asset paying the fee follows one rule (`ChangeRule`): the
+  transaction is weighed without it first, a shortfall is measured on that
+  shape, and the change, in the clear or blinded, is kept only when it holds
+  at least the node's dust figure for its script at the paying asset's rate
+  (the policy asset's rate too, given with `fee_asset(policy, rate)`; 1:1
+  without one; the node's default dust relay fee assumed); otherwise what is
+  left goes to the fee. A change of any other asset is kept as built. So a
+  send of the balance less the shortfall (a Max) spends every coin and sends
+  all of it but the fee, whatever asset pays it. A transaction that spends a
+  confidential coin whose blinding factors do not cancel, with no blinded
+  output, gets a carrier output, without which the node refuses it with
+  `bad-txns-in-ne-out`: a bare `OP_RETURN` holding 0, value and asset
+  committed, no nonce (so not a data output), its range proof an exact proof
+  of 0, which the node accepts only on an unspendable output.
+  `lwk_common::is_blinding_carrier` recognises it; the history and the PSET
+  details do not count it as a burn or a recipient, and `bump_fee_of` passes
+  over it. `tests/sequentia_drain.rs` checks each of these against a
+  `sequentiad` (needs `SEQUENTIAD_EXEC`).
 - `src/update.rs`, `src/cache.rs`: `Wollet::apply_transaction()` (wasm
   `applyTransaction`) never makes spendable an output that a transaction the
   wallet holds, confirmed or not, already spends, and applying a transaction
