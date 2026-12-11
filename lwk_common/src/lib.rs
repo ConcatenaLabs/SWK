@@ -213,7 +213,7 @@ fn is_mine(
 /// Each signer the kit exports decides by a different part of that entry: the software signer by
 /// the fingerprint and the key it derives at the path, the raw-secret signer by the key alone.
 /// So the key is the wallet's when any part says so: the fingerprint is one of the descriptor's
-/// and the key derived at the written path is not another key ([`derives_another_key`]), or the
+/// and the key derived at the written path is not another key ([`derived_at`]), or the
 /// key is one of the descriptor's single keys, or the descriptor derives it at the path's last
 /// index, or one of its single-key scripts is among `own_script` (the scripts the wallet has
 /// derived), whatever fingerprint and path are written beside it.

@@ -4,9 +4,15 @@
 //! an input with no `witness_utxo`, the output at the input's index of its `non_witness_utxo`,
 //! with the raw index, flag bits included. It panics when that output is not there. Both
 //! functions here run [`check_previous_outputs`] first, so such a PSET is refused with
-//! [`Error::PreviousOutputMissing`]. Every place in the kit that finalizes calls one of them; a
-//! test (`no_file_calls_the_finalizer_directly`) fails when any other source file calls the
-//! dependency's finalizer.
+//! [`Error::PreviousOutputMissing`]. Every place in the kit that finalizes calls one of them.
+//!
+//! Clippy keeps it so: the workspace's `clippy.toml` disallows the dependency's finalizer
+//! (`psbt::finalize` and `PsbtExt`'s `finalize*` and `finalize_inp*`), and its other entries that
+//! read every previous output (`PsbtExt::extract`, `PsbtExt::sighash_msg`), however the call is
+//! written; only the guarded sites allow them, each with its reason. CI runs clippy with that lint
+//! as an error. The test `no_file_calls_the_finalizer_directly` is a second, weaker net: a text
+//! search of the `lwk_*` directories for the plain spellings of the call, which an alias, a
+//! fully qualified call or a call split over lines passes unseen.
 
 use elements::pset::PartiallySignedTransaction;
 use elements::secp256k1_zkp::{Secp256k1, Verification};
@@ -33,6 +39,7 @@ pub enum FinalizeError {
 
 /// Finalize every input of `pset`, stopping at the first that cannot be
 /// (`elements_miniscript::psbt::finalize`), after [`check_previous_outputs`].
+#[allow(clippy::disallowed_methods)] // guarded: check_previous_outputs runs first
 pub fn finalize<C: Verification>(
     pset: &mut PartiallySignedTransaction,
     secp: &Secp256k1<C>,
@@ -44,6 +51,7 @@ pub fn finalize<C: Verification>(
 
 /// Finalize each input of `pset` on its own, leaving the others finalized when one cannot be
 /// (`elements_miniscript::psbt::PsbtExt::finalize_mut`), after [`check_previous_outputs`].
+#[allow(clippy::disallowed_methods)] // guarded: check_previous_outputs runs first
 pub fn finalize_each_input<C: Verification>(
     pset: &mut PartiallySignedTransaction,
     secp: &Secp256k1<C>,
@@ -100,8 +108,9 @@ mod tests {
         }
     }
 
-    /// Every `.rs` file of the kit's own crates (the workspace's `lwk_*` directories, their
-    /// sources, tests, examples and benches) is scanned; only this file may call the finalizer.
+    /// A text search of every `.rs` file of the `lwk_*` directories for the plain spellings of
+    /// the call; only this file may hold them. Clippy's `disallowed-methods` is the check that
+    /// sees every form; this one catches the plain ones without a clippy run.
     #[test]
     fn no_file_calls_the_finalizer_directly() {
         let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();

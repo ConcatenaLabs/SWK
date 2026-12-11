@@ -42,6 +42,16 @@ Two cases fall outside that:
   of the same seed outside the descriptor is shown as nobody's and `Signer.sign` signs it. A wallet
   built from the signer's own descriptor, which carries the origin, refuses the same PSET.
 
+Two more limits, where the reading refuses or does not claim an input no signer of the wallet
+signs:
+
+* A descriptor with two keys of one seed (a 2-of-2 of two accounts, say). A stranger's key
+  written beside the wallet's fingerprint, on a path one of the two keys derives, is refused as
+  one of the wallet's keys on a script that is not the wallet's, although no signer signs it: the
+  other key cannot check that path, and for it the fingerprint is enough.
+* A taproot input is read as the wallet's by its key path only. The kit does not parse a
+  descriptor with script paths, and the software signer signs key paths only.
+
 So: build the wallet from the signer's own descriptor (`Signer::wpkh_slip77_descriptor` and the
 like), show the user the reading, and sign with a scoped call, of either signer: one that signs
 only the inputs that reading names. `Signer.sign` and `SecretKey.sign` sign every input they can.
@@ -95,8 +105,10 @@ so offline `Signer`s can have `Wollet`s instance to enhance the validation perfo
 </custom-tabs>
 
 ## Sign the PSET
-Once you have performed enough validation, you can call `Signer::sign`.
-Which adds signatures from `Signer` to the PSET.
+Once you have performed enough validation, sign with a scoped call, which adds the signer's
+signatures to the inputs the reading named and to no other (the call in each binding is listed
+above). `Signer::sign`, used in the examples below on a transaction the wallet built itself,
+signs every input the signer can, whatever the reading showed.
 
 Once the PSET has enough signatures, you can broadcast to the Liquid Network.
 

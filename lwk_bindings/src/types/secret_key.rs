@@ -63,7 +63,8 @@ impl SecretKey {
 
     /// [`SecretKey::sign`] limited to the inputs of `pset` at the indices in `inputs`, those a
     /// reading of it named (for a PSET the wallet built, `Wollet::own_inputs`); every other
-    /// input is left unsigned. Besides `all`, only the hash types named in
+    /// input is left unsigned. An index the PSET does not have is refused, signing nothing; an
+    /// index named twice is signed once. Besides `all`, only the hash types named in
     /// `allow_sighash` are signed (`single`, `all|anyonecanpay`, `single|anyonecanpay`).
     pub fn sign_inputs(
         &self,

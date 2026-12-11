@@ -108,8 +108,9 @@ impl Signer {
 
     /// Sign only the inputs of `pset` at the indices in `inputs`, those a reading of it named
     /// (for a PSET the wallet built, `Wollet::own_inputs`); every other input is left unsigned.
-    /// Besides `all`, only the hash types named in
-    /// `allow_sighash` are signed (`single`, `all|anyonecanpay`, `single|anyonecanpay`).
+    /// An index the PSET does not have is refused, signing nothing; an index named twice is
+    /// signed once. Besides `all`, only the hash types named in `allow_sighash` are signed
+    /// (`single`, `all|anyonecanpay`, `single|anyonecanpay`).
     pub fn sign_inputs(
         &self,
         pset: &Pset,
@@ -209,6 +210,39 @@ mod tests {
     use lwk_common::Network;
 
     use crate::{Bip, Mnemonic, Pset, Signer};
+
+    /// `inputs` naming an index the PSET does not have is refused, for both signers.
+    #[test]
+    fn sign_inputs_refuses_an_index_the_pset_does_not_have() {
+        let shapes = include_str!("../../lwk_common/test_data/previous_output_missing.txt");
+        let base64 = shapes
+            .lines()
+            .next()
+            .unwrap()
+            .splitn(3, '|')
+            .nth(2)
+            .unwrap();
+        let pset = Pset::new(base64).unwrap();
+        let signer = Signer::new(
+            &Mnemonic::new(lwk_test_util::TEST_MNEMONIC).unwrap(),
+            &crate::Network::regtest_default(),
+        )
+        .unwrap();
+        let err = signer.sign_inputs(&pset, vec![0, 7], vec![]).unwrap_err();
+        assert!(
+            err.to_string().contains("InputIndexOutOfRange { index: 7"),
+            "{err}"
+        );
+        let key: crate::types::SecretKey =
+            elements::bitcoin::secp256k1::SecretKey::from_slice(&[0xcd; 32])
+                .unwrap()
+                .into();
+        let err = key.sign_inputs(&pset, vec![7], vec![]).unwrap_err();
+        assert!(
+            err.to_string().contains("InputIndexOutOfRange { index: 7"),
+            "{err}"
+        );
+    }
 
     #[test]
     fn signer() {

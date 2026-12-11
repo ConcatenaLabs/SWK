@@ -594,6 +594,20 @@ fn the_raw_secret_signer_scoped_to_the_reading_signs_nothing_else() {
     assert_eq!(n, 1, "the scoped call with the wallet coin's key");
     assert!(!q.inputs()[0].partial_sigs.is_empty());
     assert!(q.inputs()[1].partial_sigs.is_empty());
+
+    // An index the PSET does not have is refused, signing nothing; one named twice signs once.
+    let mut q = p.clone();
+    assert!(matches!(
+        sign_with_seckey_filtered(s0, &mut q, Some(&[0, 5]), Some(&[])),
+        Err(lwk_signer::SignError::InputIndexOutOfRange {
+            index: 5,
+            inputs: 2
+        })
+    ));
+    assert!(q.inputs().iter().all(|i| i.partial_sigs.is_empty()));
+    let mut q = p.clone();
+    let n = sign_with_seckey_filtered(s0, &mut q, Some(&[0, 0]), Some(&[])).unwrap();
+    assert_eq!(n, 1, "a repeated index signs once");
 }
 
 /// A taproot input that is not the wallet's, its key origin a stranger's x-only key beside the

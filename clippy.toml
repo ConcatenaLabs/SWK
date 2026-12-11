@@ -1,0 +1,16 @@
+# Calls into elements-miniscript that read the previous output of every input of a PSET by its
+# raw index and panic when it is missing. The kit calls them only after
+# `lwk_common::check_previous_outputs`, at sites that say so with an `#[allow]`.
+disallowed-methods = [
+    { path = "elements_miniscript::psbt::finalize", reason = "panics on a missing previous output: call lwk_common::finalize or finalize_each_input" },
+    { path = "elements_miniscript::psbt::PsbtExt::finalize", reason = "panics on a missing previous output: call lwk_common::finalize or finalize_each_input" },
+    { path = "elements_miniscript::psbt::PsbtExt::finalize_mut", reason = "panics on a missing previous output: call lwk_common::finalize or finalize_each_input" },
+    { path = "elements_miniscript::psbt::PsbtExt::finalize_mall", reason = "panics on a missing previous output: call lwk_common::finalize or finalize_each_input" },
+    { path = "elements_miniscript::psbt::PsbtExt::finalize_mall_mut", reason = "panics on a missing previous output: call lwk_common::finalize or finalize_each_input" },
+    { path = "elements_miniscript::psbt::PsbtExt::finalize_inp", reason = "panics on a missing previous output: call lwk_common::finalize or finalize_each_input" },
+    { path = "elements_miniscript::psbt::PsbtExt::finalize_inp_mut", reason = "panics on a missing previous output: call lwk_common::finalize or finalize_each_input" },
+    { path = "elements_miniscript::psbt::PsbtExt::finalize_inp_mall", reason = "panics on a missing previous output: call lwk_common::finalize or finalize_each_input" },
+    { path = "elements_miniscript::psbt::PsbtExt::finalize_inp_mall_mut", reason = "panics on a missing previous output: call lwk_common::finalize or finalize_each_input" },
+    { path = "elements_miniscript::psbt::PsbtExt::extract", reason = "panics on a missing previous output: run lwk_common::check_previous_outputs first and allow the call there" },
+    { path = "elements_miniscript::psbt::PsbtExt::sighash_msg", reason = "panics on a missing previous output: run lwk_common::check_previous_outputs first and allow the call there" },
+]

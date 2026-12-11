@@ -66,6 +66,25 @@ pub enum SignError {
     /// hash can be computed, for any input
     #[error("input {input}: the previous transaction given has no output {index}")]
     PreviousOutputMissing { input: usize, index: u32 },
+
+    /// A scoped call was handed an input index the PSET does not have
+    #[error("input {index} was named to be signed, but the PSET has {inputs} inputs")]
+    InputIndexOutOfRange { index: usize, inputs: usize },
+}
+
+/// The indices a scoped call was handed must be inputs of the PSET.
+fn check_named_inputs(
+    pset: &PartiallySignedTransaction,
+    only: Option<&[usize]>,
+) -> Result<(), SignError> {
+    let inputs = pset.inputs().len();
+    match only.and_then(|o| o.iter().find(|i| **i >= inputs)) {
+        Some(index) => Err(SignError::InputIndexOutOfRange {
+            index: *index,
+            inputs,
+        }),
+        None => Ok(()),
+    }
 }
 
 /// [`lwk_common::check_previous_outputs`], as this signer's error.
@@ -388,7 +407,9 @@ fn p2pkh(xpub: &Xpub) -> bitcoin::Address {
 impl SwSigner {
     /// Sign as [`Signer::sign`] does, limited to the inputs in `only` (all of them when `None`),
     /// with the hash types `allowed` lists besides `default` and `all` (any but the refused ones
-    /// when `None`).
+    /// when `None`). An index in `only` the PSET does not have is refused
+    /// ([`SignError::InputIndexOutOfRange`]), signing nothing; an index named twice is signed
+    /// once.
     ///
     /// Nothing is signed when any input it would sign asks for a type it refuses
     /// ([`lwk_common::sighash_refusal`]): the error names the input and the type.
@@ -404,6 +425,7 @@ impl SwSigner {
         only: Option<&[usize]>,
         allowed: Option<&[u32]>,
     ) -> Result<u32, SignError> {
+        check_named_inputs(pset, only)?;
         let wanted = |i: usize| only.map(|o| o.contains(&i)).unwrap_or(true);
         let tx = pset.extract_tx()?;
         let mut sighash_cache = SighashCache::new(&tx);
@@ -442,6 +464,7 @@ impl SwSigner {
                     return Err(SignError::SighashRefused(r));
                 }
             }
+            #[allow(clippy::disallowed_methods)] // guarded: check_previous_outputs runs first
             let msg = if mine {
                 check_previous_outputs(pset)?;
                 Some(pset.sighash_msg(i, &mut sighash_cache, None, genesis_hash)?)
@@ -640,13 +663,15 @@ pub fn sign_with_seckey(
 /// [`sign_with_seckey`] limited to the inputs at the indices in `only` (every input it can, when
 /// `None`), with the hash types besides `all` listed in `allowed` accepted as
 /// [`SwSigner::sign_filtered`] accepts them. An input outside `only` is not signed, whatever it
-/// is presented under.
+/// is presented under. An index in `only` the PSET does not have is refused
+/// ([`SignError::InputIndexOutOfRange`]), signing nothing; an index named twice is signed once.
 pub fn sign_with_seckey_filtered(
     seckey: bitcoin::secp256k1::SecretKey,
     pset: &mut PartiallySignedTransaction,
     only: Option<&[usize]>,
     allowed: Option<&[u32]>,
 ) -> Result<u32, SignError> {
+    check_named_inputs(pset, only)?;
     let wanted = |i: usize| only.map(|o| o.contains(&i)).unwrap_or(true);
     // TODO: share code with fn.sign above
     let secp = Secp256k1::new();
@@ -675,6 +700,7 @@ pub fn sign_with_seckey_filtered(
     // A signature hash only for the inputs this signs, each checked to have its previous output.
     let mut messages = vec![];
     for (i, input) in pset.inputs().iter().enumerate() {
+        #[allow(clippy::disallowed_methods)] // guarded: check_previous_outputs runs first
         let msg = if signs(i, input) {
             check_previous_outputs(pset)?;
             Some(
@@ -944,6 +970,24 @@ mod tests {
         let mut p = make(Some(0x02), None);
         assert_eq!(
             signer.sign_filtered(&mut p, Some(&[1]), Some(&[])).unwrap(),
+            1
+        );
+        // an index the PSET does not have is refused, signing nothing
+        let mut p = make(None, None);
+        assert!(matches!(
+            signer.sign_filtered(&mut p, Some(&[1, 7]), Some(&[])),
+            Err(SignError::InputIndexOutOfRange {
+                index: 7,
+                inputs: 2
+            })
+        ));
+        assert!(p.inputs().iter().all(|i| i.partial_sigs.is_empty()));
+        // a repeated index signs once
+        let mut p = make(None, None);
+        assert_eq!(
+            signer
+                .sign_filtered(&mut p, Some(&[1, 1]), Some(&[]))
+                .unwrap(),
             1
         );
     }
