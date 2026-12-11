@@ -27,7 +27,7 @@ use futures::lock::Mutex;
 #[cfg(not(target_arch = "wasm32"))]
 use tokio::sync::Mutex;
 
-use futures::stream::{iter, StreamExt};
+use futures::stream::{iter, StreamExt, TryStreamExt};
 use reqwest::{Response, StatusCode};
 use serde::Deserialize;
 use std::sync::atomic::AtomicUsize;
@@ -143,7 +143,8 @@ impl EsploraClient {
         Ok(tx)
     }
 
-    /// Fetch concurrently a list of transactions.
+    /// Fetch concurrently a list of transactions. The first that cannot be fetched ends the batch
+    /// with its error.
     pub async fn get_transactions(
         &self,
         txids: &[Txid],
@@ -152,13 +153,13 @@ impl EsploraClient {
             .map(|txid| self.get_transaction(txid))
             .buffer_unordered(self.concurrency);
 
-        let results: Vec<Result<elements::Transaction, Error>> = stream.collect().await;
-        results.into_iter().collect()
+        stream.try_collect().await
     }
 
     /// Fetch concurrently a list of block headers
     ///
-    /// Optionally pass known blockhash to avoid some network roundtrips if already known.
+    /// Optionally pass known blockhash to avoid some network roundtrips if already known. The first
+    /// header that cannot be fetched ends the batch with its error.
     pub async fn get_headers(
         &self,
         heights: &[Height],
@@ -185,8 +186,7 @@ impl EsploraClient {
             })
             .buffered(self.concurrency);
 
-        let results: Vec<Result<elements::BlockHeader, Error>> = stream.collect().await;
-        results.into_iter().collect()
+        stream.try_collect().await
     }
 
     // examples:
@@ -218,19 +218,20 @@ impl EsploraClient {
     /// A scan asks for one batch of addresses per call and each address is one round trip, so
     /// walking them one after another made every sync cost a round trip per address in sequence:
     /// about nine seconds for a small wallet against the public testnet. `buffered` keeps the
-    /// results in input order, which the caller pairs back to its scripts by position.
+    /// results in input order, which the caller pairs back to its scripts by position. The first
+    /// address whose history cannot be read ends the batch: that error fails the scan whatever
+    /// the others give, so the others are not asked for.
     async fn get_scripts_history_esplora(
         &self,
         addresses: &[Address],
     ) -> Result<Vec<Vec<History>>, Error> {
         // Addresses are moved into each future: a closure handing out a borrowed address cannot
         // satisfy the higher-ranked bound a `Send` caller puts on it (lwk_boltz is one).
-        let results: Vec<Result<Vec<History>, Error>> = iter(addresses.iter().cloned())
+        iter(addresses.iter().cloned())
             .map(|address| async move { self.get_address_history_esplora(&address).await })
             .buffered(self.concurrency.max(1))
-            .collect()
-            .await;
-        results.into_iter().collect()
+            .try_collect()
+            .await
     }
 
     /// Sequentia: one address's whole history, following esplora's paging.
@@ -458,11 +459,12 @@ impl EsploraClient {
     ///   at the start and in the mempool at the end, is missing
     ///   (`three_block_events_can_lose_an_entry`). Of 283,920 such triples, 3 lose an entry and 7
     ///   list one twice; none loses an entry confirmed throughout.
-    /// - With removals and insertions at any position: three changes can when an entry leaves
-    ///   and comes back (remove the first entry after request 1, put it back after request 2,
-    ///   remove it after request 3: `[1, 2, 4, 5]`, with 3 missing), and four with entries that
-    ///   never come back (`[1, 2, 2, 3, 5]`, with 4 missing); three changes with entries that
-    ///   never come back list an entry twice in 36 of 1,546,980 schedules, and leave none out.
+    /// - With removals and insertions at any position: three changes can lose an entry held
+    ///   throughout when another entry leaves and comes back (remove the first entry after
+    ///   request 1, put it back after request 2, remove it after request 3: `[1, 2, 4, 5]`, with
+    ///   3, which never left, missing), and four with entries that never come back
+    ///   (`[1, 2, 2, 3, 5]`, with 4 missing); three changes with entries that never come back
+    ///   list an entry twice in 36 of 1,546,980 schedules, and leave none out.
     ///
     /// A missing entry is absent from the wallet's view until the next scan reads it; a doubled
     /// one changes nothing, the scan's maps hold each transaction once.
@@ -1216,9 +1218,14 @@ impl EsploraClient {
                         Some(token) => builder.header("Authorization", format!("Bearer {token}")),
                         None => {
                             log::debug!("fetching authentication token");
-                            let token =
-                                fetch_oauth_token(&self.client, url, client_id, client_secret)
-                                    .await?;
+                            let token = fetch_oauth_token(
+                                &self.client,
+                                |b| self.bounded(b),
+                                url,
+                                client_id,
+                                client_secret,
+                            )
+                            .await?;
                             *cached_token = Some(token.clone());
                             builder.header("Authorization", format!("Bearer {token}"))
                         }
@@ -1300,9 +1307,14 @@ impl EsploraClient {
                         Some(token) => builder.header("Authorization", format!("Bearer {token}")),
                         None => {
                             log::debug!("fetching authentication token");
-                            let token =
-                                fetch_oauth_token(&self.client, url, client_id, client_secret)
-                                    .await?;
+                            let token = fetch_oauth_token(
+                                &self.client,
+                                |b| self.bounded(b),
+                                url,
+                                client_id,
+                                client_secret,
+                            )
+                            .await?;
                             *cached_token = Some(token.clone());
                             builder.header("Authorization", format!("Bearer {token}"))
                         }
@@ -1383,6 +1395,11 @@ impl EsploraClientBuilder {
         if !self.waterfalls && self.utxo_only {
             return Err(Error::Generic(
                 "UTXO only can be used only with waterfalls".to_string(),
+            ));
+        }
+        if self.timeout == Some(0) {
+            return Err(Error::Generic(
+                "a timeout of 0 seconds would fail every request: set 1 or more".to_string(),
             ));
         }
         let headers = (&self.headers).try_into().expect("Expected valid headers");
@@ -1677,14 +1694,19 @@ fn encrypt(plaintext: &str, recipient: Recipient) -> Result<String, Error> {
 
 /// The most bytes the client reads of one answer, natively: 128 MiB. The largest honest answers
 /// are an Esplora address's first answer (up to 50 unconfirmed and 25 confirmed transactions, in
-/// full) and a Waterfalls descriptor page (up to 1,000 addresses of up to 100 confirmed entries
-/// each with the server's defaults, about 17 MB). The largest first answer measured on the
-/// testnet is 3.3 MB: 29 transactions, one of 2,755 inputs and 2.2 MB of JSON. The cap is 39
-/// times that, and 7.5 times the Waterfalls page. A larger answer is refused
-/// ([`Error::ResponseTooLarge`]) before more is read. In a browser the answer is read whole, with
-/// no cap: reqwest reads a body in pieces there only with its `stream` feature, which adds
-/// `wasm-streams` to the wasm package (SWK #116); the request's time bound
-/// ([`EsploraClient::bounded`]) still ends a body that never finishes.
+/// full) and a Waterfalls descriptor page (with the server's defaults, 2 paths of 1,000
+/// addresses of up to 100 confirmed entries, about 42 MB of JSON at 208 bytes an entry). The
+/// largest first answer measured on the testnet is 3.3 MB: 29 transactions, one of 2,755 inputs
+/// and 2.2 MB of JSON. The cap is about 40 times that, and 3.2 times a full Waterfalls page. A
+/// larger answer is refused ([`Error::ResponseTooLarge`]) before more is read. Each request in
+/// flight holds up to the cap: one at a time, or `concurrency` at a time where the client asks
+/// for many at once (transactions, headers, Esplora histories).
+///
+/// In a browser the answer is read whole, with no cap: reqwest reads a body in pieces there only
+/// with its `stream` feature, which adds `wasm-streams` to the wasm package (SWK #116). The
+/// request's time bound ([`EsploraClient::bounded`]) aborts the fetch; in Chromium that also ends
+/// a body still arriving, while under node the abort leaves a body that keeps arriving being
+/// read to its end.
 #[cfg(not(test))]
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 const MAX_ANSWER_BYTES: usize = 128 * 1024 * 1024;
@@ -1697,17 +1719,31 @@ const MAX_ANSWER_BYTES: usize = 1024 * 1024;
 pub const DEFAULT_WASM_REQUEST_TIMEOUT_SECS: u64 = 60;
 
 /// An answer's body, natively at most [`MAX_ANSWER_BYTES`], read piece by piece and refused as
-/// soon as it goes past.
+/// soon as it goes past (or as soon as its declared length does). The buffer grows by doubling
+/// but never past the cap, so one answer holds at most the cap, and up to half again as much
+/// for the moment the buffer moves.
 #[cfg(not(target_arch = "wasm32"))]
 async fn read_body(mut response: Response) -> Result<Vec<u8>, Error> {
     let url = response.url().to_string();
-    let mut body = Vec::new();
+    let too_large = |url: String| Error::ResponseTooLarge {
+        url,
+        limit: MAX_ANSWER_BYTES,
+    };
+    let declared = response
+        .content_length()
+        .map(|n| usize::try_from(n).unwrap_or(usize::MAX));
+    if declared.is_some_and(|n| n > MAX_ANSWER_BYTES) {
+        return Err(too_large(url));
+    }
+    let mut body = Vec::with_capacity(declared.unwrap_or(0));
     while let Some(chunk) = response.chunk().await? {
-        if body.len() + chunk.len() > MAX_ANSWER_BYTES {
-            return Err(Error::ResponseTooLarge {
-                url,
-                limit: MAX_ANSWER_BYTES,
-            });
+        let needed = body.len() + chunk.len();
+        if needed > MAX_ANSWER_BYTES {
+            return Err(too_large(url));
+        }
+        if needed > body.capacity() {
+            let grown = (body.capacity() * 2).max(needed).min(MAX_ANSWER_BYTES);
+            body.reserve_exact(grown - body.len());
         }
         body.extend_from_slice(&chunk);
     }
@@ -1717,12 +1753,14 @@ async fn read_body(mut response: Response) -> Result<Vec<u8>, Error> {
 /// An answer's body, in a browser read whole (see [`MAX_ANSWER_BYTES`]).
 #[cfg(target_arch = "wasm32")]
 async fn read_body(response: Response) -> Result<Vec<u8>, Error> {
-    Ok(response.bytes().await?.to_vec())
+    Ok(Vec::from(response.bytes().await?))
 }
 
-/// An answer's body as text ([`read_body`]), invalid UTF-8 replaced.
+/// An answer's body as text ([`read_body`]), taken as it is: a body that is not UTF-8 is
+/// refused ([`Error::ResponseNotUtf8`]) rather than altered.
 async fn read_text(response: Response) -> Result<String, Error> {
-    Ok(String::from_utf8_lossy(&read_body(response).await?).into_owned())
+    let url = response.url().to_string();
+    String::from_utf8(read_body(response).await?).map_err(|_| Error::ResponseNotUtf8 { url })
 }
 
 /// Builds an [`Error`] describing an unsuccessful HTTP response, including the
@@ -1740,15 +1778,17 @@ async fn error_for_status(url: &str, response: Response) -> Error {
     }
 }
 
-/// Fetches an OAuth2 access token using client credentials flow
+/// Fetches an OAuth2 access token using client credentials flow. `bound` gives the request the
+/// client's time bound ([`EsploraClient::bounded`]), and the answer is read as every other one
+/// ([`read_text`]).
 async fn fetch_oauth_token(
     client: &reqwest::Client,
+    bound: impl FnOnce(reqwest::RequestBuilder) -> reqwest::RequestBuilder,
     url: &str,
     client_id: &str,
     client_secret: &str,
 ) -> Result<String, Error> {
-    let response = client
-        .post(url)
+    let response = bound(client.post(url))
         .header("Content-Type", "application/x-www-form-urlencoded")
         .form(&[
             ("client_id", client_id),
@@ -1766,7 +1806,7 @@ async fn fetch_oauth_token(
         return Err(error_for_status(url, response).await);
     }
 
-    let token_response: serde_json::Value = response.json().await?;
+    let token_response: serde_json::Value = serde_json::from_str(&read_text(response).await?)?;
 
     let token = token_response["access_token"]
         .as_str()
@@ -2060,6 +2100,161 @@ mod tests {
         );
     }
 
+    /// A server that answers every request once with `head` and then `body` (in pieces of
+    /// `piece` bytes), and closes.
+    async fn serve_raw(head: String, body: Vec<u8>, piece: usize) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let (head, body) = (head.clone(), body.clone());
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let _ = sock.read(&mut buf).await;
+                    let _ = sock.write_all(head.as_bytes()).await;
+                    for part in body.chunks(piece.max(1)) {
+                        if sock.write_all(part).await.is_err() {
+                            return;
+                        }
+                        let _ = sock.flush().await;
+                    }
+                });
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    /// An honest answer just under the cap is read whole, and the buffer it is read into never
+    /// grows past the cap; one byte more, or a declared length past the cap, is refused.
+    #[tokio::test]
+    async fn the_answer_buffer_never_grows_past_the_cap() {
+        let cap = super::MAX_ANSWER_BYTES;
+        let under = vec![b'a'; cap - 10];
+        let base = serve_raw(
+            "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n".to_string(),
+            under.clone(),
+            3_000,
+        )
+        .await;
+        let body = super::read_body(reqwest::get(&base).await.unwrap())
+            .await
+            .unwrap();
+        assert_eq!(body.len(), cap - 10);
+        assert!(body.capacity() <= cap, "capacity {}", body.capacity());
+
+        let over = vec![b'a'; cap + 1];
+        let base = serve_raw(
+            "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n".to_string(),
+            over,
+            3_000,
+        )
+        .await;
+        let err = super::read_body(reqwest::get(&base).await.unwrap())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, crate::Error::ResponseTooLarge { .. }),
+            "{err:?}"
+        );
+
+        let base = serve_raw(
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                cap + 1
+            ),
+            vec![],
+            1,
+        )
+        .await;
+        let err = super::read_body(reqwest::get(&base).await.unwrap())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, crate::Error::ResponseTooLarge { .. }),
+            "{err:?}"
+        );
+    }
+
+    /// An answer that is not UTF-8 is refused with an error of its own, not altered.
+    #[tokio::test]
+    async fn an_answer_that_is_not_utf8_is_refused() {
+        let base = serve_raw(
+            "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\n".to_string(),
+            vec![b'a', 0xff, 0xfe, b'b'],
+            4,
+        )
+        .await;
+        let err = super::read_text(reqwest::get(&base).await.unwrap())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, crate::Error::ResponseNotUtf8 { .. }),
+            "{err:?}"
+        );
+    }
+
+    /// The token request's answer is read as every other one.
+    #[tokio::test]
+    async fn the_token_answer_is_read_through_the_capped_reader() {
+        let base = serve("200 OK", r#"{"access_token":"tok"}"#).await;
+        let token = fetch_oauth_token(&reqwest::Client::new(), |b| b, &base, "id", "secret")
+            .await
+            .unwrap();
+        assert_eq!(token, "tok");
+    }
+
+    /// A timeout of 0 seconds would fail every request: the client refuses to be built with it.
+    #[test]
+    fn a_timeout_of_zero_is_refused() {
+        let build = |t| {
+            EsploraClientBuilder::new("http://127.0.0.1:1", Network::Liquid)
+                .timeout(t)
+                .build()
+        };
+        assert!(build(0).is_err());
+        assert!(build(1).is_ok());
+    }
+
+    /// The first address of a batch whose history cannot be read ends the batch, with the same
+    /// error the batch gave when it read every address: the error of the first address that
+    /// fails, in order. The addresses after it are not asked for.
+    #[tokio::test]
+    async fn a_failing_address_ends_its_batch_with_the_same_error() {
+        let secp = elements::secp256k1_zkp::Secp256k1::new();
+        let addresses: Vec<elements::Address> = (1u8..=4)
+            .map(|i| {
+                let sk = elements::secp256k1_zkp::SecretKey::from_slice(&[i; 32]).unwrap();
+                let pk = elements::bitcoin::PublicKey::new(sk.public_key(&secp));
+                elements::Address::p2wpkh(&pk, None, &elements::AddressParams::LIQUID)
+            })
+            .collect();
+        let mut pages = std::collections::HashMap::new();
+        for a in [&addresses[0], &addresses[2], &addresses[3]] {
+            pages.insert(format!("/address/{a}/txs"), "[]".to_string());
+        }
+        let base = serve_paths(pages).await;
+        let client = EsploraClient::new(Network::Liquid, &base);
+        let err = client
+            .get_scripts_history_esplora(&addresses)
+            .await
+            .unwrap_err();
+        match err {
+            crate::Error::EsploraHttpError { url, status, .. } => {
+                assert_eq!(status, 404);
+                assert!(url.contains(&addresses[1].to_string()), "{url}");
+            }
+            e => panic!("{e:?}"),
+        }
+        assert_eq!(
+            client.requests.load(std::sync::atomic::Ordering::Relaxed),
+            2,
+            "the batch ended at the failing address"
+        );
+    }
+
     // A local esplora that answers by request path, from `pages` (path -> JSON body); 404 otherwise.
     async fn serve_paths(pages: std::collections::HashMap<String, String>) -> String {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -2310,6 +2505,7 @@ mod tests {
 
         let token_id = fetch_oauth_token(
             &reqwest::Client::new(),
+            |b| b,
             staging_login,
             &client_id,
             &client_secret,

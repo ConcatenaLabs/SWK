@@ -227,6 +227,10 @@ pub enum Error {
     #[error("the answer from {url} is larger than {limit} bytes: refused")]
     ResponseTooLarge { url: String, limit: usize },
 
+    /// An answer from the server was not UTF-8 text
+    #[error("the answer from {url} is not UTF-8 text: refused")]
+    ResponseNotUtf8 { url: String },
+
     #[error("Cannot encrypt")]
     CannotEncrypt,
 

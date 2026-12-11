@@ -89,8 +89,9 @@ impl EsploraClient {
     }
 
     /// Bound each request of this client to `seconds`: past it the request is aborted and fails
-    /// with a timeout error. Without this call each request is bounded to 60 seconds. Call it
-    /// before using the client: the client is made again with the new bound.
+    /// with a timeout error. Without this call each request is bounded to 60 seconds. 0 is
+    /// refused: it would fail every request. Call it before using the client: the client is made
+    /// again with the new bound.
     #[wasm_bindgen(js_name = setRequestTimeout)]
     pub fn set_request_timeout(&mut self, seconds: u8) -> Result<(), Error> {
         let builder = self.builder.clone().timeout(seconds);
