@@ -12,7 +12,9 @@ mod software;
 pub mod tapscript;
 pub use crate::csfs::{ArcaMessage, CsfsError};
 pub use crate::electrum::ElectrumSeedType;
-pub use crate::software::{sign_with_seckey, NewError, SignError, SwSigner};
+pub use crate::software::{
+    sign_with_seckey, sign_with_seckey_filtered, NewError, SignError, SwSigner,
+};
 pub use crate::tapscript::{ScriptPathSpend, TapscriptError};
 pub use bip39;
 

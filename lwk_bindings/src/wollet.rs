@@ -223,6 +223,19 @@ impl Wollet {
         Ok(Arc::new(details.into()))
     }
 
+    /// The indices of the inputs of `pset` that spend this wallet's unspent coins, each one's
+    /// witness utxo being the wallet's stored output: the inputs to sign, with
+    /// `Signer::sign_inputs` or `SecretKey::sign_inputs`, on a PSET this wallet built itself.
+    /// Refuses a PSET in which none does, or one that asks the wallet to sign something it
+    /// should not.
+    pub fn own_inputs(&self, pset: &Pset) -> Result<Vec<u32>, LwkError> {
+        let wollet = self.inner.lock()?;
+        let own = wollet
+            .own_inputs(&pset.inner())
+            .map_err(|r| LwkError::Generic { msg: r.to_string() })?;
+        Ok(own.into_iter().map(|i| i as u32).collect())
+    }
+
     /// Add wallet details to the PSET
     pub fn add_details(&self, pset: &Pset) -> Result<Arc<Pset>, LwkError> {
         let mut pset = pset.inner();

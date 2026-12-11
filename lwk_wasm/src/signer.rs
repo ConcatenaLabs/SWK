@@ -101,49 +101,13 @@ impl Signer {
         allow_sighash: Vec<String>,
         shown_digest: &str,
     ) -> Result<Pset, Error> {
-        let refused = |j: serde_json::Value| Error::Generic(serde_json::json!({ "refusal": j }).to_string());
-        let allowed = crate::wollet::allowed_sighash(&allow_sighash).map_err(refused)?;
-        let w: &lwk_wollet::Wollet = wollet.as_ref();
-        let mut p: PartiallySignedTransaction = pset.clone().into();
-        lwk_wollet::strip_key_origins(&mut p);
-        let scope = w
-            .signing_scope(&p, &allowed)
-            .map_err(|r| refused(crate::wollet::scope_refusal_json(&r)))?;
-        if scope.digest != shown_digest {
-            return Err(refused(crate::wollet::refusal_json(
-                "digest-mismatch",
-                None,
-                None,
-                None,
-                "the PSET does not give the reading shown; nothing is signed".to_string(),
-            )));
-        }
-        w.add_details(&mut p)?;
-        let only: Vec<usize> = scope.signed.iter().map(|c| c.index).collect();
-        let added = self
-            .inner
-            .sign_filtered(&mut p, Some(&only), Some(&allowed))
-            .map_err(|e| match e {
-                lwk_signer::SignError::SighashRefused(r) => refused(crate::wollet::refusal_json(
-                    r.code(),
-                    Some(r.input()),
-                    Some(r.sighash()),
-                    None,
-                    r.to_string(),
-                )),
-                e => Error::from(e),
-            })?;
-        if added as usize != only.len() {
-            return Err(refused(crate::wollet::refusal_json(
-                "not-all-signed",
-                None,
-                None,
-                None,
-                "not every coin of the reading could be signed; nothing is returned".to_string(),
-            )));
-        }
-        lwk_wollet::strip_key_origins(&mut p);
-        Ok(p.into())
+        sign_scoped_with(
+            wollet,
+            pset,
+            allow_sighash,
+            shown_digest,
+            |p, only, allowed| self.inner.sign_filtered(p, Some(only), Some(allowed)),
+        )
     }
 
     /// Sign a PSET this wallet built itself: only the inputs that spend the wallet's unspent
@@ -158,31 +122,9 @@ impl Signer {
         pset: Pset,
         allow_sighash: Vec<String>,
     ) -> Result<Pset, Error> {
-        let refused = |j: serde_json::Value| Error::Generic(serde_json::json!({ "refusal": j }).to_string());
-        let allowed = crate::wollet::allowed_sighash(&allow_sighash).map_err(refused)?;
-        let w: &lwk_wollet::Wollet = wollet.as_ref();
-        let mut p: PartiallySignedTransaction = pset.into();
-        let own = w
-            .own_inputs(&p)
-            .map_err(|r| refused(crate::wollet::scope_refusal_json(&r)))?;
-        w.add_details(&mut p)?;
-        let added = self
-            .inner
-            .sign_filtered(&mut p, Some(&own), Some(&allowed))
-            .map_err(|e| match e {
-                lwk_signer::SignError::SighashRefused(r) => refused(crate::wollet::refusal_json(
-                    r.code(),
-                    Some(r.input()),
-                    Some(r.sighash()),
-                    None,
-                    r.to_string(),
-                )),
-                e => Error::from(e),
-            })?;
-        if added == 0 {
-            return Err(Error::Generic("No signature added".to_string()));
-        }
-        Ok(p.into())
+        sign_own_with(wollet, pset, allow_sighash, |p, only, allowed| {
+            self.inner.sign_filtered(p, Some(only), Some(allowed))
+        })
     }
 
     /// Sign a message with the master key, return the signature as a base64 string
@@ -765,4 +707,93 @@ mod tests {
             signer.derive_bip85_mnemonic(0, 12).unwrap().to_string()
         );
     }
+}
+
+fn refused(j: serde_json::Value) -> Error {
+    Error::Generic(serde_json::json!({ "refusal": j }).to_string())
+}
+
+fn sign_error(e: lwk_signer::SignError) -> Error {
+    match e {
+        lwk_signer::SignError::SighashRefused(r) => refused(crate::wollet::refusal_json(
+            r.code(),
+            Some(r.input()),
+            Some(r.sighash()),
+            None,
+            r.to_string(),
+        )),
+        e => Error::from(e),
+    }
+}
+
+/// `signScoped` of either signer: the scope read again on the PSET with its key origins taken
+/// off must give `shown_digest`; the wallet's own origins are added and `sign` signs exactly the
+/// coins the scope names, or nothing is returned.
+pub(crate) fn sign_scoped_with(
+    wollet: &crate::Wollet,
+    pset: &Pset,
+    allow_sighash: Vec<String>,
+    shown_digest: &str,
+    sign: impl FnOnce(
+        &mut PartiallySignedTransaction,
+        &[usize],
+        &[u32],
+    ) -> Result<u32, lwk_signer::SignError>,
+) -> Result<Pset, Error> {
+    let allowed = crate::wollet::allowed_sighash(&allow_sighash).map_err(refused)?;
+    let w: &lwk_wollet::Wollet = wollet.as_ref();
+    let mut p: PartiallySignedTransaction = pset.clone().into();
+    lwk_wollet::strip_key_origins(&mut p);
+    let scope = w
+        .signing_scope(&p, &allowed)
+        .map_err(|r| refused(crate::wollet::scope_refusal_json(&r)))?;
+    if scope.digest != shown_digest {
+        return Err(refused(crate::wollet::refusal_json(
+            "digest-mismatch",
+            None,
+            None,
+            None,
+            "the PSET does not give the reading shown; nothing is signed".to_string(),
+        )));
+    }
+    w.add_details(&mut p)?;
+    let only: Vec<usize> = scope.signed.iter().map(|c| c.index).collect();
+    let added = sign(&mut p, &only, &allowed).map_err(sign_error)?;
+    if added as usize != only.len() {
+        return Err(refused(crate::wollet::refusal_json(
+            "not-all-signed",
+            None,
+            None,
+            None,
+            "not every coin of the reading could be signed; nothing is returned".to_string(),
+        )));
+    }
+    lwk_wollet::strip_key_origins(&mut p);
+    Ok(p.into())
+}
+
+/// `signOwn` of either signer: `sign` signs only the inputs that spend the wallet's unspent
+/// coins (`lwk_wollet::Wollet::own_inputs`).
+pub(crate) fn sign_own_with(
+    wollet: &crate::Wollet,
+    pset: Pset,
+    allow_sighash: Vec<String>,
+    sign: impl FnOnce(
+        &mut PartiallySignedTransaction,
+        &[usize],
+        &[u32],
+    ) -> Result<u32, lwk_signer::SignError>,
+) -> Result<Pset, Error> {
+    let allowed = crate::wollet::allowed_sighash(&allow_sighash).map_err(refused)?;
+    let w: &lwk_wollet::Wollet = wollet.as_ref();
+    let mut p: PartiallySignedTransaction = pset.into();
+    let own = w
+        .own_inputs(&p)
+        .map_err(|r| refused(crate::wollet::scope_refusal_json(&r)))?;
+    w.add_details(&mut p)?;
+    let added = sign(&mut p, &own, &allowed).map_err(sign_error)?;
+    if added == 0 {
+        return Err(Error::Generic("No signature added".to_string()));
+    }
+    Ok(p.into())
 }

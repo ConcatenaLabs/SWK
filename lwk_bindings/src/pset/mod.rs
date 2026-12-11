@@ -24,7 +24,6 @@ use std::sync::Mutex;
 use elements::pset::PartiallySignedTransaction;
 use elements::{hashes::Hash, BlockHash};
 
-use lwk_wollet::elements_miniscript::psbt::finalize;
 #[cfg(feature = "simplicity")]
 use lwk_wollet::secp256k1::rand::thread_rng;
 use lwk_wollet::EC;
@@ -66,7 +65,7 @@ impl Pset {
     /// Finalize and extract the PSET
     pub fn finalize(&self) -> Result<Arc<Transaction>, LwkError> {
         let mut pset = self.inner.clone();
-        finalize(&mut pset, &EC, BlockHash::all_zeros())?;
+        lwk_common::finalize(&mut pset, &EC, BlockHash::all_zeros())?;
         let tx: Transaction = pset.extract_tx()?.into();
         Ok(Arc::new(tx))
     }
@@ -188,6 +187,26 @@ mod tests {
     use super::*;
     #[cfg(feature = "simplicity")]
     use std::str::FromStr;
+
+    #[test]
+    fn finalize_refuses_a_missing_previous_output() {
+        let shapes = include_str!("../../../lwk_common/test_data/previous_output_missing.txt");
+        assert_eq!(shapes.lines().count(), 6);
+        for line in shapes.lines() {
+            let [name, index, base64] = line.splitn(3, '|').collect::<Vec<_>>()[..] else {
+                panic!("{line}")
+            };
+            let pset = Pset::new(base64).unwrap();
+            let got = std::panic::catch_unwind(|| pset.finalize());
+            let err = got
+                .unwrap_or_else(|_| panic!("{name}: panicked"))
+                .unwrap_err();
+            assert!(
+                err.to_string().contains(&format!("has no output {index}")),
+                "{name}: {err}"
+            );
+        }
+    }
 
     #[test]
     fn pset_roundtrip() {
