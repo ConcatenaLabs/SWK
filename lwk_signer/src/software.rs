@@ -60,6 +60,41 @@ pub enum SignError {
     /// ([`lwk_common::sighash_refusal`]; [`lwk_common::SighashRefusal::code`] names which)
     #[error("{0}")]
     SighashRefused(lwk_common::SighashRefusal),
+
+    /// An input of the PSET gives its previous output only as the whole previous transaction,
+    /// and its output index (flag bits included) is past that transaction's outputs: no signature
+    /// hash can be computed, for any input
+    #[error("input {input}: the previous transaction given has no output {index}")]
+    PreviousOutputMissing { input: usize, index: u32 },
+
+    /// A scoped call was handed an input index the PSET does not have
+    #[error("input {index} was named to be signed, but the PSET has {inputs} inputs")]
+    InputIndexOutOfRange { index: usize, inputs: usize },
+}
+
+/// The indices a scoped call was handed must be inputs of the PSET.
+fn check_named_inputs(
+    pset: &PartiallySignedTransaction,
+    only: Option<&[usize]>,
+) -> Result<(), SignError> {
+    let inputs = pset.inputs().len();
+    match only.and_then(|o| o.iter().find(|i| **i >= inputs)) {
+        Some(index) => Err(SignError::InputIndexOutOfRange {
+            index: *index,
+            inputs,
+        }),
+        None => Ok(()),
+    }
+}
+
+/// [`lwk_common::check_previous_outputs`], as this signer's error.
+fn check_previous_outputs(pset: &PartiallySignedTransaction) -> Result<(), SignError> {
+    match lwk_common::check_previous_outputs(pset) {
+        Err(lwk_common::Error::PreviousOutputMissing { input, index }) => {
+            Err(SignError::PreviousOutputMissing { input, index })
+        }
+        _ => Ok(()),
+    }
 }
 
 /// Possible errors when creating a new software signer [`SwSigner`]
@@ -372,7 +407,9 @@ fn p2pkh(xpub: &Xpub) -> bitcoin::Address {
 impl SwSigner {
     /// Sign as [`Signer::sign`] does, limited to the inputs in `only` (all of them when `None`),
     /// with the hash types `allowed` lists besides `default` and `all` (any but the refused ones
-    /// when `None`).
+    /// when `None`). An index in `only` the PSET does not have is refused
+    /// ([`SignError::InputIndexOutOfRange`]), signing nothing; an index named twice is signed
+    /// once.
     ///
     /// Nothing is signed when any input it would sign asks for a type it refuses
     /// ([`lwk_common::sighash_refusal`]): the error names the input and the type.
@@ -388,6 +425,7 @@ impl SwSigner {
         only: Option<&[usize]>,
         allowed: Option<&[u32]>,
     ) -> Result<u32, SignError> {
+        check_named_inputs(pset, only)?;
         let wanted = |i: usize| only.map(|o| o.contains(&i)).unwrap_or(true);
         let tx = pset.extract_tx()?;
         let mut sighash_cache = SighashCache::new(&tx);
@@ -426,7 +464,9 @@ impl SwSigner {
                     return Err(SignError::SighashRefused(r));
                 }
             }
+            #[allow(clippy::disallowed_methods)] // guarded: check_previous_outputs runs first
             let msg = if mine {
+                check_previous_outputs(pset)?;
                 Some(pset.sighash_msg(i, &mut sighash_cache, None, genesis_hash)?)
             } else {
                 None
@@ -551,25 +591,125 @@ impl Signer for SwSigner {
 #[cfg(feature = "amp0")]
 impl lwk_common::Amp0Signer for SwSigner {}
 
-/// Sign a PSET with a given secret key
+/// Whether the script of `input`'s `witness_utxo` commits to `pk`: the key's P2WPKH or
+/// P2SH-P2WPKH, or a P2WSH, P2SH-P2WSH or legacy P2SH whose witness or redeem script (in the
+/// PSET, matching the script's hash) holds the key. An input with no `witness_utxo` does not.
+///
+/// A signature binds the script code computed from what the PSET presents. Under a script that
+/// does not commit to the key (one anyone can spend, say) the key's signature serves only to be
+/// moved onto a coin that does, and a wallet's reading of the PSET does not see that coin.
+fn script_binds_key(
+    input: &elements_miniscript::elements::pset::Input,
+    pk: &bitcoin::PublicKey,
+) -> bool {
+    use elements_miniscript::elements::{script::Instruction, Address, AddressParams, Script};
+    let Some(spk) = input.witness_utxo.as_ref().map(|o| &o.script_pubkey) else {
+        return false;
+    };
+    let params = &AddressParams::ELEMENTS;
+    let holds = |s: &Script| {
+        let key = pk.to_bytes();
+        s.instructions()
+            .any(|i| matches!(i, Ok(Instruction::PushBytes(b)) if b == key.as_slice()))
+    };
+    let wsh_binds = |wsh: &Script| {
+        input
+            .witness_script
+            .as_ref()
+            .is_some_and(|ws| &Address::p2wsh(ws, None, params).script_pubkey() == wsh && holds(ws))
+    };
+    if spk == &Address::p2wpkh(pk, None, params).script_pubkey()
+        || spk == &Address::p2shwpkh(pk, None, params).script_pubkey()
+    {
+        return true;
+    }
+    if spk.is_v0_p2wsh() {
+        return wsh_binds(spk);
+    }
+    if spk.is_p2sh() {
+        return input.redeem_script.as_ref().is_some_and(|rs| {
+            &Address::p2sh(rs, None, params).script_pubkey() == spk
+                && if rs.is_v0_p2wsh() {
+                    wsh_binds(rs)
+                } else {
+                    holds(rs)
+                }
+        });
+    }
+    false
+}
+
+/// Sign a PSET with a given secret key, every input it can: an input is signed when the key's
+/// public key is listed in its `bip32_derivation`, it has a `witness_utxo`, and that output's
+/// script commits to the key ([`script_binds_key`]): the key's P2WPKH or P2SH-P2WPKH, or a P2WSH,
+/// P2SH-P2WSH or legacy P2SH whose script (in the PSET, matching the hash) holds the key. A
+/// listed key under bare P2PKH or P2PK, or under any other script, is left unsigned.
+///
+/// This signer knows no wallet: it signs such an input whatever a wallet's reading of the PSET
+/// made of it, including one the reading shows as nobody's (a key at an index the wallet never
+/// derived, written beside another fingerprint and path). An app that shows a reading signs with
+/// [`sign_with_seckey_filtered`], given the inputs that reading named.
+///
+/// The kit's hash-type rule applies as it does to [`Signer::sign`] ([`lwk_common::sighash_refusal`]
+/// with no list of allowed types): `none` in any combination, and `single` on an input with no
+/// output at its index, are refused, and nothing is signed.
 pub fn sign_with_seckey(
     seckey: bitcoin::secp256k1::SecretKey,
     pset: &mut PartiallySignedTransaction,
 ) -> Result<u32, SignError> {
+    sign_with_seckey_filtered(seckey, pset, None, None)
+}
+
+/// [`sign_with_seckey`] limited to the inputs at the indices in `only` (every input it can, when
+/// `None`), with the hash types besides `all` listed in `allowed` accepted as
+/// [`SwSigner::sign_filtered`] accepts them. An input outside `only` is not signed, whatever it
+/// is presented under. An index in `only` the PSET does not have is refused
+/// ([`SignError::InputIndexOutOfRange`]), signing nothing; an index named twice is signed once.
+pub fn sign_with_seckey_filtered(
+    seckey: bitcoin::secp256k1::SecretKey,
+    pset: &mut PartiallySignedTransaction,
+    only: Option<&[usize]>,
+    allowed: Option<&[u32]>,
+) -> Result<u32, SignError> {
+    check_named_inputs(pset, only)?;
+    let wanted = |i: usize| only.map(|o| o.contains(&i)).unwrap_or(true);
     // TODO: share code with fn.sign above
     let secp = Secp256k1::new();
     let signing_pk = seckey.public_key(&secp);
     let signing_pk = bitcoin::key::PublicKey::new(signing_pk);
 
     let tx = pset.extract_tx()?;
+    // The kit's hash-type rule, as `Signer::sign` applies it when its caller gives no list:
+    // nothing is signed when an input this would sign asks for a type it refuses.
+    let signs = |i: usize, input: &elements_miniscript::elements::pset::Input| {
+        wanted(i)
+            && script_binds_key(input, &signing_pk)
+            && input.bip32_derivation.contains_key(&signing_pk)
+    };
+    for (i, input) in pset.inputs().iter().enumerate() {
+        if signs(i, input) {
+            let t = input.sighash_type.map(|h| h.to_u32()).unwrap_or(0x01);
+            if let Some(r) = lwk_common::sighash_refusal(i, t, tx.output.len(), allowed) {
+                return Err(SignError::SighashRefused(r));
+            }
+        }
+    }
     let mut sighash_cache = SighashCache::new(&tx);
     let mut signature_added = 0;
     let genesis_hash = elements_miniscript::elements::BlockHash::all_zeros();
+    // A signature hash only for the inputs this signs, each checked to have its previous output.
     let mut messages = vec![];
-    for i in 0..pset.inputs().len() {
-        let msg = pset
-            .sighash_msg(i, &mut sighash_cache, None, genesis_hash)?
-            .to_secp_msg();
+    for (i, input) in pset.inputs().iter().enumerate() {
+        #[allow(clippy::disallowed_methods)] // guarded: check_previous_outputs runs first
+        let msg = if signs(i, input) {
+            check_previous_outputs(pset)?;
+            Some(
+                pset.sighash_msg(i, &mut sighash_cache, None, genesis_hash)?
+                    .to_secp_msg(),
+            )
+        } else {
+            None
+        };
         messages.push(msg);
     }
 
@@ -578,6 +718,9 @@ pub fn sign_with_seckey(
             .sighash_type
             .map(|h| h.ecdsa_hash_ty().unwrap_or(EcdsaSighashType::All))
             .unwrap_or(EcdsaSighashType::All);
+        let Some(msg) = msg else {
+            continue;
+        };
         for pk in input.bip32_derivation.keys() {
             if pk == &signing_pk {
                 let sig = secp.sign_ecdsa_low_r(&msg, &seckey);
@@ -829,6 +972,24 @@ mod tests {
             signer.sign_filtered(&mut p, Some(&[1]), Some(&[])).unwrap(),
             1
         );
+        // an index the PSET does not have is refused, signing nothing
+        let mut p = make(None, None);
+        assert!(matches!(
+            signer.sign_filtered(&mut p, Some(&[1, 7]), Some(&[])),
+            Err(SignError::InputIndexOutOfRange {
+                index: 7,
+                inputs: 2
+            })
+        ));
+        assert!(p.inputs().iter().all(|i| i.partial_sigs.is_empty()));
+        // a repeated index signs once
+        let mut p = make(None, None);
+        assert_eq!(
+            signer
+                .sign_filtered(&mut p, Some(&[1, 1]), Some(&[]))
+                .unwrap(),
+            1
+        );
     }
 
     /// A caller holding a whole transaction signs it through a PSET made
@@ -1043,5 +1204,77 @@ mod tests {
         // ANCHOR_END: test_bip85_derivation
 
         Ok(())
+    }
+
+    /// An input whose previous output is given only as the whole previous transaction, with an
+    /// index past that transaction's outputs, or with the peg-in or issuance flag bit set in its
+    /// index: no signer panics on it; each returns, signing nothing.
+    #[test]
+    fn no_signer_panics_on_a_previous_output_index_past_the_transaction() {
+        use elements_miniscript::elements::{
+            confidential, pset::Input, pset::Output, AssetId, OutPoint, Script, Transaction, TxIn,
+            TxOut,
+        };
+        let signer = SwSigner::new(
+            "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
+            false,
+        )
+        .unwrap();
+        let path: DerivationPath = "m/84'/1'/0'/0/0".parse().unwrap();
+        let xprv = signer.derive_xprv(&path).unwrap();
+        let secp = Secp256k1::new();
+        let pk = bitcoin::PublicKey::new(xprv.private_key.public_key(&secp));
+        let asset = AssetId::from_slice(&[1; 32]).unwrap();
+        let script = elements_miniscript::elements::Address::p2wpkh(
+            &pk,
+            None,
+            &elements_miniscript::elements::AddressParams::ELEMENTS,
+        )
+        .script_pubkey();
+        let previous = Transaction {
+            version: 2,
+            lock_time: elements_miniscript::elements::LockTime::ZERO,
+            input: vec![TxIn::default()],
+            output: vec![TxOut {
+                asset: confidential::Asset::Explicit(asset),
+                value: confidential::Value::Explicit(10_000),
+                nonce: confidential::Nonce::Null,
+                script_pubkey: script,
+                witness: Default::default(),
+            }],
+        };
+        let mut panicked = vec![];
+        for (what, index) in [
+            ("an index past the outputs", 5u32),
+            ("the peg-in flag", 1 << 30),
+            ("the issuance flag", 1 << 31),
+        ] {
+            let mut pset = PartiallySignedTransaction::new_v2();
+            let mut input = Input::from_prevout(OutPoint::new(previous.txid(), 0));
+            input.previous_output_index = index;
+            input.non_witness_utxo = Some(previous.clone());
+            input
+                .bip32_derivation
+                .insert(pk, (signer.fingerprint(), path.clone()));
+            pset.add_input(input);
+            pset.add_output(Output::new_explicit(Script::new(), 10_000, asset, None));
+            let mut a = pset.clone();
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = sign_with_seckey(xprv.private_key, &mut a);
+            }))
+            .is_err()
+            {
+                panicked.push(format!("sign_with_seckey, {what}"));
+            }
+            let mut b = pset.clone();
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = signer.sign(&mut b);
+            }))
+            .is_err()
+            {
+                panicked.push(format!("SwSigner::sign, {what}"));
+            }
+        }
+        assert!(panicked.is_empty(), "{panicked:#?}");
     }
 }

@@ -46,6 +46,11 @@ pub enum LwkError {
     /// restart; the scan failed as a whole: scan again.
     #[error("the history of {what} kept changing while it was read: scan again")]
     HistoryKeptChanging { what: String },
+
+    /// An input carries one of the wallet's keys on a script that is not the wallet's: a signer
+    /// of the wallet would sign it, so the reading refuses the PSET.
+    #[error("input #{idx} carries one of this wallet's keys on a script that is not the wallet's: a signer of this wallet would sign it, so it is refused")]
+    InputOwnKeyNotOwnScript { idx: u32 },
 }
 
 impl From<lwk_wollet::Error> for LwkError {
@@ -57,6 +62,9 @@ impl From<lwk_wollet::Error> for LwkError {
             lwk_wollet::Error::HistoryKeptChanging { what } => {
                 LwkError::HistoryKeptChanging { what }
             }
+            lwk_wollet::Error::PsetDetailsError(lwk_common::Error::InputOwnKeyNotOwnScript {
+                idx,
+            }) => LwkError::InputOwnKeyNotOwnScript { idx: idx as u32 },
             other => LwkError::Generic {
                 msg: format!("{other:?}"),
             },
@@ -319,6 +327,15 @@ impl From<elements::taproot::TaprootBuilderError> for LwkError {
     }
 }
 
+impl From<lwk_common::FinalizeError> for LwkError {
+    fn from(value: lwk_common::FinalizeError) -> Self {
+        match value {
+            lwk_common::FinalizeError::Finalizer(e) => e.into(),
+            e => LwkError::Generic { msg: e.to_string() },
+        }
+    }
+}
+
 impl From<lwk_wollet::elements_miniscript::psbt::Error> for LwkError {
     fn from(value: lwk_wollet::elements_miniscript::psbt::Error) -> Self {
         LwkError::Generic {
@@ -411,5 +428,23 @@ impl From<lwk_boltz::Error> for LwkError {
             }
             _ => LwkError::Generic { msg },
         }
+    }
+}
+
+#[cfg(test)]
+mod own_key_error_tests {
+    use super::LwkError;
+
+    /// A refused input carrying the wallet's key on another script reaches the bindings as an
+    /// error of its own kind, with the input's index, not folded into `Generic`.
+    #[test]
+    fn an_own_key_on_another_script_has_its_own_kind() {
+        let err = LwkError::from(lwk_wollet::Error::PsetDetailsError(
+            lwk_common::Error::InputOwnKeyNotOwnScript { idx: 2 },
+        ));
+        assert!(
+            matches!(err, LwkError::InputOwnKeyNotOwnScript { idx: 2 }),
+            "{err:?}"
+        );
     }
 }

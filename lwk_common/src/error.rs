@@ -15,6 +15,12 @@ pub enum Error {
     #[error("Input #{idx} has a blinded issuance, but it's not supported")]
     InputBlindedIssuance { idx: usize },
 
+    #[error("input #{idx} carries one of this wallet's keys on a script that is not the wallet's: a signer of this wallet would sign it, so it is refused")]
+    InputOwnKeyNotOwnScript { idx: usize },
+
+    #[error("input {input}: the previous transaction given has no output {index}")]
+    PreviousOutputMissing { input: usize, index: u32 },
+
     #[error("Input #{idx} is not blinded")]
     InputNotBlinded { idx: usize },
 

@@ -179,6 +179,10 @@ name = "e2e"
 path = "tests/e2e.rs"
 
 [[test]]
+name = "reading_and_signers"
+path = "tests/reading_and_signers.rs"
+
+[[test]]
 name = "ark_regtest"
 path = "tests/ark_regtest.rs"
 required-features = ["ark"]

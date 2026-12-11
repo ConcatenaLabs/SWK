@@ -243,6 +243,15 @@ impl Error {
     }
 }
 
+impl From<lwk_common::FinalizeError> for Error {
+    fn from(e: lwk_common::FinalizeError) -> Self {
+        match e {
+            lwk_common::FinalizeError::Finalizer(e) => Error::PsetFinalize(e),
+            e => Error::Wollet(e.into()),
+        }
+    }
+}
+
 impl From<Error> for JsValue {
     fn from(err: Error) -> Self {
         if let Error::JsVal(e) = err {

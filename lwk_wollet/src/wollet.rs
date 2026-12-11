@@ -25,8 +25,8 @@ use elements_miniscript::{
 };
 use fxhash::FxHasher;
 use lwk_common::{
-    burn_script, get_genesis_hash, pset_balance, pset_issuances, pset_signatures, Balance,
-    DynStore, EncryptedStore, FakeStore, FileStore, MemoryStore, PsetDetails,
+    burn_script, get_genesis_hash, pset_balance_with_scripts, pset_issuances, pset_signatures,
+    Balance, DynStore, EncryptedStore, FakeStore, FileStore, MemoryStore, PsetDetails,
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::Hasher;
@@ -1235,7 +1235,12 @@ impl Wollet {
     /// Get the PSET details with respect to the wallet
     pub fn get_details(&self, pset: &PartiallySignedTransaction) -> Result<PsetDetails, Error> {
         Ok(PsetDetails {
-            balance: pset_balance(pset, self.descriptor()?, self.network.address_params())?,
+            balance: pset_balance_with_scripts(
+                pset,
+                self.descriptor()?,
+                self.network.address_params(),
+                &|s| self.cache.paths.contains_key(s),
+            )?,
             sig_details: pset_signatures(pset),
             issuances: pset_issuances(pset),
         })
@@ -1346,6 +1351,8 @@ impl Wollet {
 
     /// Finalize a PSET, extracting a broadcastable transaction
     pub fn finalize(&self, pset: &mut PartiallySignedTransaction) -> Result<Transaction, Error> {
+        // Finalizing reads every input's previous output, and panics on one that is missing.
+        lwk_common::check_previous_outputs(pset)?;
         // elements-miniscript does not finalize PSET inputs if they have signature with different
         // sighashes. To workaround this, if necessary we replace the sighash in the signatures
         // with the sighash set in the PSET input. Then we finalize the PSET and later we replace
@@ -1368,7 +1375,11 @@ impl Wollet {
         let genesis_hash = get_genesis_hash(pset);
 
         // genesis_hash is only used for BIP341 (taproot) sighash computation
-        let result = pset.finalize_mut(&EC, genesis_hash);
+        let result = match lwk_common::finalize_each_input(pset, &EC, genesis_hash) {
+            Ok(()) => Ok(()),
+            Err(lwk_common::FinalizeError::Inputs(errors)) => Err(errors),
+            Err(e) => return Err(e.into()),
+        };
 
         // Replace the original sighashes in the finalized signatures
         for original_sig in original_sigs {

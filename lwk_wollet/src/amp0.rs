@@ -45,7 +45,6 @@ use elements::{
     Address, AssetId, TxOut, TxOutSecrets,
 };
 use elements::{script, Script, ScriptHash, WScriptHash};
-use elements_miniscript::psbt::PsbtExt;
 
 /// The fingerprint of the AMP0 server key for the mainnet network.
 pub const AMP0_FINGERPRINT_MAINNET: &str = "0557d83a";
@@ -359,7 +358,13 @@ impl<S: Stream> Amp0<S> {
             scripts.push(script);
         }
 
-        let _ = pset.finalize_mut(&EC, BlockHash::all_zeros());
+        // A PSET with an input's previous output missing is refused; the finalizer's other
+        // errors are left, as the server completes the signatures.
+        if let Err(lwk_common::FinalizeError::Pset(e)) =
+            lwk_common::finalize_each_input(&mut pset, &EC, BlockHash::all_zeros())
+        {
+            return Err(e.into());
+        }
 
         let tx = pset.extract_tx()?;
         let tx_hex = serialize(&tx).to_hex();

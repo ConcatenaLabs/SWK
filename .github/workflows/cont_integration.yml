@@ -26,6 +26,22 @@ jobs:
       - run: cargo build --features serial
       - run: cargo test --lib  # integration tests requires binaries for the test env...
 
+  # The dependency's PSET finalizer, and its other calls that read every input's previous output,
+  # are disallowed outside their guarded sites (clippy.toml): clippy fails on any other call,
+  # however it is written. Then the tests that compare the wallet's reading of a PSET with what
+  # each signer signs, which `cargo test --lib` above does not run.
+  lints-and-readings:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@1.85.0
+        with:
+          components: clippy
+      - run: sudo apt-get update && sudo apt-get install -y libudev-dev
+      - run: cargo clippy --workspace --all-targets -- -A clippy::all -D clippy::disallowed_methods
+      - run: cargo clippy -p lwk_wasm --features simplicity --all-targets -- -A clippy::all -D clippy::disallowed_methods
+      - run: cargo test -p lwk_wollet --test reading_and_signers
+
   # The Arca module and its signers, natively. The workspace-wide run above
   # stops at the first crate whose tests fail, before it reaches these.
   # `ark_regtest` needs a sequentiad binary and the wasm package, so it is

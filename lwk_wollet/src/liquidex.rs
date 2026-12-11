@@ -10,7 +10,6 @@ use elements::{
     pset::PartiallySignedTransaction,
     secp256k1_zkp, AssetId, BlindValueProofs, BlockHash, Transaction, Txid,
 };
-use elements_miniscript::psbt;
 
 use crate::{Error, EC};
 
@@ -161,7 +160,7 @@ impl LiquidexProposal<Unvalidated> {
     pub fn from_pset(pset: &PartiallySignedTransaction) -> Result<Self, Error> {
         // We need to put the signature(s) in the proposal, so we need to finalize the pset
         let mut pset = pset.clone();
-        psbt::finalize(&mut pset, &EC, BlockHash::all_zeros())?;
+        lwk_common::finalize(&mut pset, &EC, BlockHash::all_zeros())?;
 
         let tx = pset.extract_tx()?;
         let [input] = pset.inputs() else {
@@ -445,6 +444,32 @@ mod tests {
     use crate::{liquidex::AssetAmount, Unvalidated};
 
     use super::LiquidexProposal;
+
+    #[test]
+    fn from_pset_refuses_a_missing_previous_output() {
+        let shapes = include_str!("../../lwk_common/test_data/previous_output_missing.txt");
+        assert_eq!(shapes.lines().count(), 6);
+        for line in shapes.lines() {
+            let [name, index, base64] = line.splitn(3, '|').collect::<Vec<_>>()[..] else {
+                panic!("{line}")
+            };
+            let pset: elements::pset::PartiallySignedTransaction = base64.parse().unwrap();
+            let got = std::panic::catch_unwind(|| LiquidexProposal::from_pset(&pset));
+            let err = got
+                .unwrap_or_else(|_| panic!("{name}: panicked"))
+                .unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    crate::Error::PsetDetailsError(lwk_common::Error::PreviousOutputMissing {
+                        input: 1,
+                        index: i
+                    }) if i.to_string() == index
+                ),
+                "{name}: {err:?}"
+            );
+        }
+    }
 
     #[test]
     fn test_liquidex_proposal() {
