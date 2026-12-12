@@ -217,6 +217,20 @@ pub enum Error {
     #[error("Cannot use waterfalls scan with elip151 because it would reveal the blinding key to the server")]
     UsingWaterfallsWithElip151,
 
+    /// A history read page by page kept changing between its two readings, restart after
+    /// restart: the read gives up so as not to return a list that was never the history. The
+    /// scan it belonged to fails as a whole; scanning again later is the remedy.
+    #[error("the history of {what} kept changing while it was read: scan again")]
+    HistoryKeptChanging { what: String },
+
+    /// An answer from the server was larger than the client reads of one answer
+    #[error("the answer from {url} is larger than {limit} bytes: refused")]
+    ResponseTooLarge { url: String, limit: usize },
+
+    /// An answer from the server was not UTF-8 text
+    #[error("the answer from {url} is not UTF-8 text: refused")]
+    ResponseNotUtf8 { url: String },
+
     #[error("Cannot encrypt")]
     CannotEncrypt,
 
@@ -295,9 +309,6 @@ pub enum Error {
         "Wollet and client are incompatible: they must be both 'utxo_only' or both non-'utxo_only'"
     )]
     UtxoOnlyIncompatible,
-
-    #[error("Cannot access browser window for async sleep")]
-    AsyncSleepMissingWindow,
 
     #[error("Async sleep failed: {0}")]
     AsyncSleepFailed(String),

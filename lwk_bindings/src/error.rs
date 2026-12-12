@@ -42,6 +42,11 @@ pub enum LwkError {
         body: Option<String>,
     },
 
+    /// A history read page by page kept changing between its two readings, restart after
+    /// restart; the scan failed as a whole: scan again.
+    #[error("the history of {what} kept changing while it was read: scan again")]
+    HistoryKeptChanging { what: String },
+
     /// An input carries one of the wallet's keys on a script that is not the wallet's: a signer
     /// of the wallet would sign it, so the reading refuses the PSET.
     #[error("input #{idx} carries one of this wallet's keys on a script that is not the wallet's: a signer of this wallet would sign it, so it is refused")]
@@ -53,6 +58,9 @@ impl From<lwk_wollet::Error> for LwkError {
         match value {
             lwk_wollet::Error::EsploraHttpError { url, status, body } => {
                 LwkError::EsploraHttpError { url, status, body }
+            }
+            lwk_wollet::Error::HistoryKeptChanging { what } => {
+                LwkError::HistoryKeptChanging { what }
             }
             lwk_wollet::Error::PsetDetailsError(lwk_common::Error::InputOwnKeyNotOwnScript {
                 idx,

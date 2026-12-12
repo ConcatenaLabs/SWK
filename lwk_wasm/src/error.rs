@@ -189,6 +189,9 @@ impl Error {
                 lwk_boltz::Error::Generic(_) => "Generic",
             },
             Error::HexToArray(_) => "HexToArray",
+            Error::Wollet(lwk_wollet::Error::HistoryKeptChanging { .. }) => {
+                "Wollet::HistoryKeptChanging"
+            }
             Error::Wollet(_) => "Wollet",
             Error::Encode(_) => "Encode",
             Error::SerdeJs(_) => "SerdeJs",
@@ -327,5 +330,26 @@ impl TryFrom<lwk_boltz::Error> for MagicRoutingHint {
 impl From<lwk_simplicity::simplicityhl::error::RichError> for Error {
     fn from(value: lwk_simplicity::simplicityhl::error::RichError) -> Self {
         Error::SimplicityHlRich(format!("{value}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Error;
+
+    /// A history that kept changing while it was read reaches JavaScript with a code of its own,
+    /// which an app can tell from a network failure.
+    #[test]
+    fn a_history_that_kept_changing_has_its_own_code() {
+        let kept_changing = Error::from(lwk_wollet::Error::HistoryKeptChanging {
+            what: "addr".to_string(),
+        });
+        assert_eq!(kept_changing.code(), "Wollet::HistoryKeptChanging");
+        let http = Error::from(lwk_wollet::Error::EsploraHttpError {
+            url: "u".to_string(),
+            status: 503,
+            body: None,
+        });
+        assert_eq!(http.code(), "Wollet");
     }
 }

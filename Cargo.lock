@@ -2944,8 +2944,8 @@ dependencies = [
  "tokio",
  "tokio-tungstenite",
  "url",
+ "wasm-bindgen",
  "wasm-bindgen-futures",
- "web-sys",
  "zmq",
 ]
 
