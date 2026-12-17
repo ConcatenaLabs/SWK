@@ -194,10 +194,20 @@ fn base_dir(base: &str) -> PathBuf {
     }
 }
 
+/// A fixture file, read as plain JSON: it is not a descriptor file, nests
+/// deeper than serde_json's default limit, and holds numbers the descriptor
+/// rule refuses.
+fn read_fixture(text: &str) -> Value {
+    use serde::Deserialize;
+    let mut de = serde_json::Deserializer::from_str(text);
+    de.disable_recursion_limit();
+    Value::deserialize(&mut de).unwrap()
+}
+
 #[test]
 fn every_refusal_is_made_for_its_reason() {
     let text = read(&dir().join("fixtures/refusals.json"));
-    let doc = sequentia_contracts::descriptor::parse_json(&text).unwrap();
+    let doc = read_fixture(&text);
     let cases = doc["cases"].as_array().unwrap();
     let (mut refused, mut accepted) = (0, 0);
     for case in cases {
