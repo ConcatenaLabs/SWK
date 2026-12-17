@@ -4083,7 +4083,7 @@ dependencies = [
 [[package]]
 name = "sequentia-contracts"
 version = "0.1.0"
-source = "git+https://github.com/ConcatenaLabs/sequentia-contracts?rev=f785065#f785065e4b224b7d69af9a1e0d0a8fd3dfcaafd8"
+source = "git+https://github.com/ConcatenaLabs/sequentia-contracts?rev=cbe24cc5ea785f54a83d17e512c77c2167b838fa#cbe24cc5ea785f54a83d17e512c77c2167b838fa"
 dependencies = [
  "secp256k1 0.29.1",
  "serde",

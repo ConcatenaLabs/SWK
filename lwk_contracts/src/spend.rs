@@ -11,8 +11,10 @@
 //! - foreign coins (`{"is": "foreign"}`), spent through a script leaf with a
 //!   witness the request gives, such as an oracle's beacon coin that anyone
 //!   spends and recreates. The engine checks the coin against the chain's
-//!   record, checks the leaf is committed in the coin's output key, and runs
-//!   the program of a Simplicity leaf; it signs nothing for them.
+//!   record, checks the leaf is committed in the coin's output key, gates a
+//!   Simplicity leaf's program and witness against policy structural, sharing,
+//!   root, and budget bounds (32 KiB program/witness, node depth 1,024, type
+//!   depth 512) before decoding, and runs it; it signs nothing for them.
 //!
 //! - other coins of the same template spent by the same tapscript path
 //!   (`{"is": "sibling"}`), each with its own instance, such as every
@@ -393,6 +395,46 @@ struct ForeignLeaf {
     leaf: Vec<u8>,
     cb: ControlBlock,
     annex: Option<Vec<u8>>,
+}
+
+/// Validates an untrusted foreign Simplicity program and witness against
+/// structural, type, sharing, budget, and root bounds before decoding.
+fn gate_foreign_simplicity(
+    index: usize,
+    leaf: &ForeignLeaf,
+    stack: &[Vec<u8>],
+) -> Result<sequentia_contracts::ForeignProgramSummary, Error> {
+    if leaf.kind != "simplicity" {
+        return Err(Error::Program(format!(
+            "input {index} is a {} leaf, not a Simplicity leaf",
+            leaf.kind
+        )));
+    }
+    let (witness, program) = match stack {
+        [witness, program, _, _] => (witness, program),
+        [witness, program, _, _, annex] if annex.first() == Some(&ANNEX_TAG) => (witness, program),
+        _ => {
+            return Err(Error::Program(format!(
+                "input {index}'s program is refused: invalid Simplicity witness stack"
+            )));
+        }
+    };
+    let earned = budget::earned(&sequentia_contracts::descriptor::SEQUENTIA_BUDGET, stack);
+    let bounds = sequentia_contracts::ForeignProgramBounds::for_budget_wu(earned);
+    let summary = sequentia_contracts::gate_foreign_program(
+        program.as_slice(),
+        Some(witness.as_slice()),
+        &bounds,
+    )
+    .map_err(|e| Error::Program(format!("input {index}'s program is refused: {e}")))?;
+    if summary.cmr.as_ref() != leaf.leaf.as_slice() {
+        return Err(Error::Program(format!(
+            "input {index}'s program has root {}, not the {} its leaf commits to",
+            summary.cmr,
+            hex(&leaf.leaf)
+        )));
+    }
+    Ok(summary)
 }
 
 fn read_foreign(index: usize, script: &Script, witness: &[Vec<u8>]) -> Result<ForeignLeaf, Error> {
@@ -827,6 +869,9 @@ impl Spend {
                         })
                         .collect::<Result<Vec<_>, _>>()?;
                     let leaf = read_foreign(index, &s, &stack)?;
+                    if leaf.kind == "simplicity" {
+                        gate_foreign_simplicity(index, &leaf, &stack)?;
+                    }
                     (
                         outpoint_of(txid, *vout)?,
                         explicit(s, display_asset(asset)?, *amount),
@@ -1491,6 +1536,7 @@ impl Spend {
         use simplicityhl::simplicity::{BitIter, RedeemNode};
         let stack = &tx.input[j].witness.script_witness;
         let read = read_foreign(j, &self.prevouts[j].script_pubkey, stack)?;
+        gate_foreign_simplicity(j, &read, stack)?;
         let program = RedeemNode::decode::<_, _, Elements>(
             BitIter::from(stack[1].as_slice()),
             BitIter::from(stack[0].as_slice()),
@@ -1517,12 +1563,7 @@ impl Spend {
             Error::Program(format!("input {j}'s program refuses this transaction: {e}"))
         })?;
         let cost = budget::cost_milliweight(program.bounds().cost);
-        let rule = sequentia_contracts::descriptor::Budget {
-            per_witness_byte: 4,
-            offset: 50,
-            max: 4_000_050,
-        };
-        let earned = budget::earned(&rule, stack);
+        let earned = budget::earned(&sequentia_contracts::descriptor::SEQUENTIA_BUDGET, stack);
         if cost > earned * 1000 {
             return Err(Error::Program(format!(
                 "input {j}'s program costs {cost} milli-WU and its witness earns {earned} WU"
@@ -1674,7 +1715,12 @@ impl Spend {
         self.sign_wallet_inputs(signer, &mut tx)?;
         let mut foreign_runs = Vec::new();
         for r in self.inputs.iter().filter(|r| r.role == "foreign") {
-            if r.leaf_kind.as_deref() == Some("simplicity") {
+            let leaf = read_foreign(
+                r.index,
+                &self.prevouts[r.index].script_pubkey,
+                &tx.input[r.index].witness.script_witness,
+            )?;
+            if leaf.kind == "simplicity" || r.leaf_kind.as_deref() == Some("simplicity") {
                 let (c, b) = self.run_foreign(&tx, r.index)?;
                 foreign_runs.push((r.index, c, b));
             }
