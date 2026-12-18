@@ -38,7 +38,9 @@ Crates touched only mechanically:
   and a vector taken from Liquid does not deserialize until it is re-encoded.
 - `bitcoin = "=0.32.8"` pinned exactly to the version `elements-miniscript`
   pulls transitively, so the parent-chain crate can never drift and silently
-  change HTLC redeemScript bytes.
+  change HTLC redeemScript bytes. Do not loosen this pin; move it only to keep
+  a single `bitcoin` copy across consumers' dependency graphs, and then update
+  each consumer with `cargo update -p bitcoin --precise <version>`.
 - `arca-covenant`, Arca's covenant scripts, leaf record and client checks
   (`covenant/` in the [`arca`](https://github.com/ConcatenaLabs/arca)
   repository), is a git dependency pinned to one revision in this file's
@@ -97,7 +99,8 @@ its `sequentia` cargo feature:
     2026-07-05 re-genesis hash (`ddd11d54...`). The policy-asset id was
     preserved across the re-genesis. Inside LWK the network genesis hash is
     used for BIP341 (taproot) sighash computation (e.g. the SeqOB covenant
-    flows), so it must track the live chain.
+    flows), so it must track the live chain; a stale genesis hash silently
+    breaks covenant signing rather than failing loudly.
 
 ## `lwk_signer`
 
@@ -207,6 +210,11 @@ New cargo features:
 - `adaptor = []`: BIP340 Schnorr adaptor signatures.
 - `ark = ["sequentia", "dep:arca-covenant"]`: holding a leaf of an Arca
   covenant tree (`src/ark/`).
+
+Note: `src/pos.rs` (`PosConfig`, feature `prices`) is upstream LWK's
+point-of-sale module, not proof of stake. Proof-of-stake logic lives in
+`tx_builder.rs`, `sequentia_stake_records.rs`, `sequentia_delegation.rs`, and
+`staking_rewards.rs`.
 
 Changes by file:
 
@@ -483,7 +491,11 @@ Changes by file:
   `/v1/trade/propose`. The receive address's form is the taker's choice: an
   unconfidential address builds an explicit half that spends explicit coins only
   (refusing, before anything is sent, a wallet whose coins of the asset sit at
-  blinded addresses), a confidential one a half the maker blinds. Also `Wollet::seqdex_verify_accept`, which the taker runs
+  blinded addresses), a confidential one a half the maker blinds. On explicit
+  (unconfidential) swap inputs, the PSET explicit-asset and explicit-value
+  fields are dropped so `go-elements` (used by the SeqDEX daemon, which
+  requires a matching proof whenever those fields are present) accepts the
+  proposal. Also `Wollet::seqdex_verify_accept`, which the taker runs
   on the maker's co-signed answer before signing it. It refuses an answer that
   drops, changes or adds to the taker's inputs, asks for a sighash type that
   leaves outputs unsigned, or pays any output of the taker's half a different
@@ -824,7 +836,9 @@ shares a path with one that signs anything else.
 
 - Sequentia is transparent by default; confidentiality is opt-in. Docs and code
   never assume blinded-by-default (that is the Liquid model).
-- The Sequence token (SEQ; tSEQ on testnet) is the policy asset but has no
+- Naming: the network is **Sequentia** (never abbreviated as "SEQ"); the native
+  policy asset is the **Sequence** token (ticker `SEQ`; `tSEQ` on testnet).
+- The Sequence token is the policy asset but has no
   privilege anywhere in the kit except staking (bonding, unbonding and
   delegation records); fees are payable in any accepted asset and fee rates
   are denominated in the chosen asset's own units per vByte.

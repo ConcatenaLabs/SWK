@@ -2,8 +2,9 @@
 # Liquid Wallet Kit for WASM
 
 > **Sequentia note (SWK fork).** On this branch the crate builds with the
-> Sequentia features enabled (`lwk_wollet` with `sequentia`, `openamp`,
-> `adaptor`, `btc-async`) and additionally exposes: `Network.sequentiaTestnet()`
+> Sequentia features enabled unconditionally (`lwk_wollet` with `sequentia`,
+> `openamp`, `adaptor`, `btc-async`, `ark`) and additionally exposes:
+> `Network.sequentiaTestnet()`
 > and `Network.isSequentia()`, the Bitcoin testnet4 `BtcWallet` (dual-chain
 > wallets), the `xchain*` helpers (cross-chain BTC-to-asset HTLC swaps), SeqDEX
 > bindings (`SwapRequest`, `buildSeqHtlc*`), `TxBuilder.feeAsset()` (any-asset
@@ -12,16 +13,19 @@
 > `buildDelegationCreateTx()` / `buildDelegationSpendTx()` (staking pools),
 > `buildCovenantFillTx()` / `buildCovenantRefundTx()` (SeqOB covenant orders),
 > `coinjoinSignInputs()` / `coinjoinUnblindOutputs()` (CoinJoin), the `Openamp`
-> client, `adaptor*` functions, and the contract engine (`ContractTemplate`,
+> client, `adaptor*` functions, the Arca leaf bindings (`ArkVerifier`,
+> `ArkStore`), and the contract engine (`ContractTemplate`,
 > `ContractInstance`, `ContractSpend`, `ContractApproval`,
 > `Signer.signContractSpend`). See
 > [SEQUENTIA.md](../SEQUENTIA.md). This fork is NOT published to npm (the
-> `lwk_wasm` npm package is upstream LWK): build `pkg/` yourself with
-> `./build-web.sh` (`wasm-pack build --target web --release` with the build
-> machine's paths remapped; needs clang). The main consumer is
-> [sequentia-web-wallet](https://github.com/ConcatenaLabs/sequentia-web-wallet),
-> live at https://sequentiatestnet.com/wallet/; the demo formerly in
-> `lwk_wasm/www/` moved to that repository.
+> `lwk_wasm` npm package is upstream LWK): build `pkg/` (gitignored, never
+> committed) yourself with `./build-web.sh` (`wasm-pack build --target web
+> --release` with the build machine's paths remapped; needs `clang` with a
+> `wasm32` backend for the `secp256k1` and Simplicity C libraries). `--target
+> web` is required because
+> [sequentia-web-wallet](https://github.com/ConcatenaLabs/sequentia-web-wallet)
+> (live at https://sequentiatestnet.com/wallet/) imports a default-exported
+> `init` from `./pkg/lwk_wasm.js`.
 >
 > The upstream README follows.
 

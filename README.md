@@ -179,31 +179,39 @@ lwk_wollet = { features = ["btc-async"] }      # wasm / async apps
 
 ## WASM (browser wallets)
 
-`lwk_wasm` builds the kit to WebAssembly with the Sequentia features on
-(`sequentia`, `openamp`, `adaptor`, `btc-async`), exposing among others
-`Network.sequentiaTestnet()`, `Network.isSequentia()`, the dual-chain
+`lwk_wasm` builds the kit to WebAssembly with the Sequentia features compiled in
+unconditionally (`sequentia`, `openamp`, `adaptor`, `btc-async`, `ark`),
+exposing among others
+`Network.sequentiaTestnet()`, `Network.isSequentia()` (use this instead of
+upstream's `Network.isRegtest()`, which also returns `true` for Sequentia
+because Sequentia is modelled as a custom Elements network), the dual-chain
 `BtcWallet`, the `xchain*` helpers for cross-chain swaps,
 `TxBuilder.feeAsset()` / `addStakeOutput()` / `addExplicitRecipient()` /
 `addDataOutput()` /
 `addRecordAuthorization()`, `Signer.stakerPublicKey()`, `buildCovenantFillTx()`,
 `buildDelegationCreateTx()` / `buildDelegationSpendTx()`, `buildUnbondTx()` /
 `buildUnbondClaimTx()`, `coinjoinSignInputs()`, the `Openamp` client, the
-`adaptor*` functions, and the contract engine (`ContractTemplate`,
-`ContractInstance`, `ContractSpend`, `ContractApproval`,
-`Signer.signContractSpend`).
+`adaptor*` functions, the Arca leaf bindings (`ArkVerifier`, `ArkStore`), and
+the contract engine (`ContractTemplate`, `ContractInstance`, `ContractSpend`,
+`ContractApproval`, `Signer.signContractSpend`).
 
 ```sh
-lwk_wasm/build-web.sh    # wasm-pack build --target web --release; needs clang
+lwk_wasm/build-web.sh    # wasm-pack build --target web --release
 ```
 
-The script remaps the build machine's paths out of the `.wasm` and fails if
-one remains, so a published package names no machine and two builds of one
-commit agree.
+The build needs `clang` with a `wasm32` backend (for the `secp256k1` and
+Simplicity C libraries). The script remaps the build machine's paths out of the
+`.wasm` and fails if one remains, so a published package names no machine and
+two builds of one commit agree. There is no `just` recipe or npm script for the
+browser WASM build, and no extra feature flags are needed.
 
-The fork is not published to npm; the `lwk_wasm` npm package is upstream LWK.
-Consume the fork by building `pkg/` yourself (this is what
-[sequentia-web-wallet](https://github.com/ConcatenaLabs/sequentia-web-wallet)
-does).
+`--target web` is required: the output lands in `lwk_wasm/pkg/` (gitignored,
+never committed) and is consumed by
+[sequentia-web-wallet](https://github.com/ConcatenaLabs/sequentia-web-wallet),
+which symlinks or copies `lwk_wasm/pkg/` into its own `pkg/` and imports a
+default-exported `init` from `./pkg/lwk_wasm.js` — a shape only the `web` target
+produces. The fork is not published to npm; the `lwk_wasm` npm package is
+upstream LWK.
 
 ## Building and testing
 
