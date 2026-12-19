@@ -286,8 +286,11 @@ On every round the service reads both chains as they are now:
   again until a spend of that payment's coins is confirmed. A claim the node
   once accepted withholds nothing once it has left the mempool and the node
   refuses every tier;
-- it shows the swap done (`final`) as soon as the claim's block is final, and
-  goes on watching in the background (`watching: true`) until the Bitcoin block
+- it shows the swap done (`final`) as soon as the claim's block is final.
+  An explicit proof requires the claim header to report a standing anchor
+  with integer `anchordepth` of at least one, an operational chain and no
+  unresolved conflict. The service goes on watching in the background
+  (`watching: true`) until the Bitcoin block
   that decided it is `--watch-depth` blocks deep: a Bitcoin reorganization
   before then is followed by proving the claim again. No one waits for that
   depth; it only sets how long the service keeps a finished swap in view.

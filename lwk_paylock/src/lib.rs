@@ -199,8 +199,11 @@ fn finalized_height_from(v: &Value) -> u32 {
 // Legacy claims use the finalized height alone. An explicit proof must
 // belong to the block containing the claim.
 fn explicit_finality(h: &Value) -> Option<bool> {
-    (!h["posfinal"].is_null())
-        .then(|| h["posfinal"].as_bool() == Some(true) && chain_allows_finality(h))
+    (!h["posfinal"].is_null()).then(|| {
+        h["posfinal"].as_bool() == Some(true)
+            && chain_allows_finality(h)
+            && h["anchordepth"].as_i64().is_some_and(|d| d >= 1)
+    })
 }
 
 impl SeqChain {
@@ -2319,6 +2322,12 @@ mod tests {
             "poscertified": false, "posfinal": true, "anchorstatus": "standing",
             "unresolvedconflict": false, "chain_operational": true
         });
+        assert_eq!(explicit_finality(&h), Some(false));
+        for depth in [json!(-1), json!(0), json!("x")] {
+            h["anchordepth"] = depth;
+            assert_eq!(explicit_finality(&h), Some(false));
+        }
+        h["anchordepth"] = json!(1);
         assert_eq!(explicit_finality(&h), Some(true));
         h["poscertified"] = json!(true);
         h["posfinal"] = json!(false);

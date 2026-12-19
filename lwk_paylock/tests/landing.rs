@@ -313,6 +313,8 @@ struct Seq {
     /// `sendrawtransaction`'s fee ceiling, in what a fee is worth (0: none): a claim the
     /// node would take, worth more, is refused unless sent with `maxfeerate` 0.
     max_fee: usize,
+    /// When set, the pooled claim is mined at the tip with this proof.
+    mined: Option<Value>,
 }
 
 fn fake_seq(state: Arc<Mutex<Seq>>, btc: Arc<Mutex<Btc>>) -> String {
@@ -341,9 +343,17 @@ fn fake_seq(state: Arc<Mutex<Seq>>, btc: Arc<Mutex<Btc>>) -> String {
                 let anchor = b.branches[b.node][(a - BASE) as usize]
                     .block_hash()
                     .to_string();
-                Ok(
-                    json!({"height": h, "confirmations": confirmations, "anchorheight": a, "anchorhash": anchor}),
-                )
+                let mut header = json!({"height": h, "confirmations": confirmations,
+                    "anchorheight": a, "anchorhash": anchor});
+                if h == s.anchors.len() - 1 {
+                    if let Some(proof) = &s.mined {
+                        header
+                            .as_object_mut()
+                            .unwrap()
+                            .extend(proof.as_object().unwrap().clone());
+                    }
+                }
+                Ok(header)
             }
             "getrawtransaction" if p[0].as_str() == Some(&lock_id) => Ok(
                 json!({"hex": hex_encode(&serialize(&s.lock)), "blockhash": hash(1, s.generation)}),
@@ -356,9 +366,14 @@ fn fake_seq(state: Arc<Mutex<Seq>>, btc: Arc<Mutex<Btc>>) -> String {
             "getmempoolinfo" => Ok(json!({"mempoolminfee": s.floor as f64 / 1e8,
                 "minrelaytxfee": s.floor as f64 / 1e8})),
             "getrawtransaction" => match s.pooled.get(p[0].as_str().unwrap_or_default()) {
+                Some(tx) if s.mined.is_some() => Ok(json!({"hex": hex_encode(&serialize(tx)),
+                    "blockhash": hash(s.anchors.len() as u64 - 1, s.generation)})),
                 Some(tx) => Ok(json!({"hex": hex_encode(&serialize(tx))})),
                 None => Err((-5, "No such mempool or blockchain transaction".into())),
             },
+            "getposfinality" if s.mined.is_some() => {
+                Ok(json!({"finalized_height": s.anchors.len() - 1}))
+            }
             "getposfinality" => {
                 if !s.tick_delay.is_zero() {
                     let d = s.tick_delay;
@@ -552,6 +567,7 @@ fn world(
         tick_delay: Duration::ZERO,
         refused_before_pooled: None,
         max_fee: 0,
+        mined: None,
     }));
     let (su, bu) = (fake_seq(seq.clone(), btc.clone()), fake_btc(btc.clone()));
     World {
@@ -1785,6 +1801,7 @@ fn seq_like(s: &Seq) -> Seq {
         tick_delay: Duration::ZERO,
         refused_before_pooled: None,
         max_fee: 0,
+        mined: None,
     }
 }
 
@@ -1966,6 +1983,32 @@ fn until_pooled(w: &World, j: &mut Job, n: usize) -> usize {
         }
     }
     w.seq.lock().unwrap().refused.len() - before
+}
+
+#[test]
+fn explicit_claim_requires_positive_anchor_depth() {
+    use service::State::{Final, Mined};
+
+    let (w, mut j, _) = buyer_world();
+    until_pooled(&w, &mut j, 3);
+    assert!(proven(&w.seq).is_some());
+    for (depth, expected) in [
+        (Some(json!(1)), Final),
+        (Some(json!(-1)), Mined),
+        (None, Mined),
+        (Some(json!(0)), Mined),
+        (Some(json!("x")), Mined),
+        (Some(json!(2)), Final),
+    ] {
+        let mut proof = json!({"posfinal": true, "anchorstatus": "standing",
+            "chain_operational": true, "unresolvedconflict": false});
+        if let Some(d) = &depth {
+            proof["anchordepth"] = d.clone();
+        }
+        w.seq.lock().unwrap().mined = Some(proof);
+        tick(&w, &mut j).unwrap();
+        assert_eq!(j.state, expected, "depth {depth:?}");
+    }
 }
 
 /// The before/after race. The fee asset's rate is 1 when the claims are sent (each refused, its
