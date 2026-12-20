@@ -1,7 +1,7 @@
 use crate::blockdata::asset_id::AssetIds;
 use crate::{
-    AddressResult, Balance, Error, Network, Pset, PsetDetails, Transaction, TxBuilder,
-    Txid, Update, WalletTx, WalletTxOut, WolletDescriptor,
+    AddressResult, Balance, Error, Network, Pset, PsetDetails, Transaction, TxBuilder, Txid,
+    Update, WalletTx, WalletTxOut, WolletDescriptor,
 };
 use lwk_jade::derivation_path_to_vec;
 use lwk_wollet::elements::pset::PartiallySignedTransaction;
@@ -313,7 +313,9 @@ impl Wollet {
     /// builder.
     #[wasm_bindgen(js_name = cpfpSuggestedFeerate)]
     pub fn cpfp_suggested_feerate(&self, txid: &Txid, target_feerate: f32) -> Result<f32, Error> {
-        Ok(self.inner.cpfp_suggested_feerate(txid.into(), target_feerate)?)
+        Ok(self
+            .inner
+            .cpfp_suggested_feerate(txid.into(), target_feerate)?)
     }
 
     /// Finalize and consume the given PSET, returning the finalized one

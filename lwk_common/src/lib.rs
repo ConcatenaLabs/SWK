@@ -395,7 +395,15 @@ pub fn pset_balance_with_scripts(
     params: &'static elements::AddressParams,
     own_script: &dyn Fn(&Script) -> bool,
 ) -> Result<PsetBalance, Error> {
-    pset_balance_with(pset, descriptor, params, own_script, &|_| None, false, false)
+    pset_balance_with(
+        pset,
+        descriptor,
+        params,
+        own_script,
+        &|_| None,
+        false,
+        false,
+    )
 }
 
 /// [`pset_balance`] for a wallet that knows more than its descriptor's derivations.
@@ -716,11 +724,9 @@ pub fn is_blinding_carrier(txout: &elements::TxOut) -> bool {
         ),
         Asset::Null => return false,
     };
-    txout
-        .witness
-        .rangeproof
-        .as_deref()
-        .is_some_and(|proof| proves_exactly_zero(proof, commitment, &txout.script_pubkey, generator))
+    txout.witness.rangeproof.as_deref().is_some_and(|proof| {
+        proves_exactly_zero(proof, commitment, &txout.script_pubkey, generator)
+    })
 }
 
 /// [`is_blinding_carrier`] for an output of a PSET, read from the fields a PSET carries.
@@ -742,10 +748,9 @@ pub fn is_blinding_carrier_output(output: &elements::pset::Output) -> bool {
         ),
         (None, None) => return false,
     };
-    output
-        .value_rangeproof
-        .as_deref()
-        .is_some_and(|proof| proves_exactly_zero(proof, commitment, &output.script_pubkey, generator))
+    output.value_rangeproof.as_deref().is_some_and(|proof| {
+        proves_exactly_zero(proof, commitment, &output.script_pubkey, generator)
+    })
 }
 
 /// Whether `proof` is a valid range proof of `commitment`, bound to `script`, whose range is
@@ -930,31 +935,47 @@ mod test {
             .unwrap();
             (comm, proof)
         };
-        let txout = |value: Value, nonce: Nonce, script: elements::Script, proof: Option<RangeProof>| {
-            let mut out = elements::TxOut {
-                asset: Asset::Confidential(generator),
-                value,
-                nonce,
-                script_pubkey: script,
-                witness: Default::default(),
+        let txout =
+            |value: Value, nonce: Nonce, script: elements::Script, proof: Option<RangeProof>| {
+                let mut out = elements::TxOut {
+                    asset: Asset::Confidential(generator),
+                    value,
+                    nonce,
+                    script_pubkey: script,
+                    witness: Default::default(),
+                };
+                out.witness.rangeproof = proof.map(Box::new);
+                out
             };
-            out.witness.rangeproof = proof.map(Box::new);
-            out
-        };
         let (zero, zero_proof) = proved(0, true);
-        let carrier = txout(Value::Confidential(zero), Nonce::Null, script.clone(), Some(zero_proof.clone()));
+        let carrier = txout(
+            Value::Confidential(zero),
+            Nonce::Null,
+            script.clone(),
+            Some(zero_proof.clone()),
+        );
         assert!(crate::is_blinding_carrier(&carrier));
         // A committed 5 with no nonce, proved exactly or hidden: not the carrier.
         let (five, five_exact) = proved(5, true);
         let (_, five_hidden) = proved(5, false);
         for proof in [five_exact, five_hidden] {
-            let out = txout(Value::Confidential(five), Nonce::Null, script.clone(), Some(proof));
+            let out = txout(
+                Value::Confidential(five),
+                Nonce::Null,
+                script.clone(),
+                Some(proof),
+            );
             assert!(!crate::is_blinding_carrier(&out));
         }
         // A commitment to 0 without its proof, or with another commitment's proof.
         let out = txout(Value::Confidential(zero), Nonce::Null, script.clone(), None);
         assert!(!crate::is_blinding_carrier(&out));
-        let out = txout(Value::Confidential(five), Nonce::Null, script.clone(), Some(zero_proof.clone()));
+        let out = txout(
+            Value::Confidential(five),
+            Nonce::Null,
+            script.clone(),
+            Some(zero_proof.clone()),
+        );
         assert!(!crate::is_blinding_carrier(&out));
         // A null value, an explicit value (a burn), data after 6a, a nonce.
         let out = txout(Value::Null, Nonce::Null, script.clone(), None);
@@ -962,32 +983,69 @@ mod test {
         let out = txout(Value::Explicit(1000), Nonce::Null, script.clone(), None);
         assert!(!crate::is_blinding_carrier(&out));
         let data = elements::Script::from(vec![0x6a, 0x01, 0x00]);
-        let out = txout(Value::Confidential(zero), Nonce::Null, data, Some(zero_proof.clone()));
+        let out = txout(
+            Value::Confidential(zero),
+            Nonce::Null,
+            data,
+            Some(zero_proof.clone()),
+        );
         assert!(!crate::is_blinding_carrier(&out));
         let pk = elements::secp256k1_zkp::PublicKey::from_secret_key(&secp, &sk);
-        let out = txout(Value::Confidential(zero), Nonce::from(pk), script.clone(), Some(zero_proof.clone()));
+        let out = txout(
+            Value::Confidential(zero),
+            Nonce::from(pk),
+            script.clone(),
+            Some(zero_proof.clone()),
+        );
         assert!(!crate::is_blinding_carrier(&out));
 
         // With an explicit asset, the commitment is to the unblinded generator.
         let plain = Generator::new_unblinded(&secp, Tag::from(asset.into_inner().0));
         let comm = PedersenCommitment::new(&secp, 0, vbf, plain);
-        let proof = RangeProof::new(&secp, 0, comm, 0, vbf, &[], script.as_bytes(), sk, -1, 0, plain)
-            .unwrap();
-        let mut out = txout(Value::Confidential(comm), Nonce::Null, script.clone(), Some(proof));
+        let proof = RangeProof::new(
+            &secp,
+            0,
+            comm,
+            0,
+            vbf,
+            &[],
+            script.as_bytes(),
+            sk,
+            -1,
+            0,
+            plain,
+        )
+        .unwrap();
+        let mut out = txout(
+            Value::Confidential(comm),
+            Nonce::Null,
+            script.clone(),
+            Some(proof),
+        );
         out.asset = Asset::Explicit(asset);
         assert!(crate::is_blinding_carrier(&out));
 
         // The PSET form reads the same from the PSET's fields.
-        let pset_out = |comm: Option<PedersenCommitment>, proof: Option<RangeProof>| elements::pset::Output {
-            script_pubkey: script.clone(),
-            amount_comm: comm,
-            asset_comm: Some(generator),
-            value_rangeproof: proof.map(Box::new),
-            ..Default::default()
-        };
-        assert!(crate::is_blinding_carrier_output(&pset_out(Some(zero), Some(zero_proof.clone()))));
-        assert!(!crate::is_blinding_carrier_output(&pset_out(Some(five), Some(proved(5, true).1))));
-        assert!(!crate::is_blinding_carrier_output(&pset_out(Some(zero), None)));
+        let pset_out =
+            |comm: Option<PedersenCommitment>, proof: Option<RangeProof>| elements::pset::Output {
+                script_pubkey: script.clone(),
+                amount_comm: comm,
+                asset_comm: Some(generator),
+                value_rangeproof: proof.map(Box::new),
+                ..Default::default()
+            };
+        assert!(crate::is_blinding_carrier_output(&pset_out(
+            Some(zero),
+            Some(zero_proof.clone())
+        )));
+        assert!(!crate::is_blinding_carrier_output(&pset_out(
+            Some(five),
+            Some(proved(5, true).1)
+        )));
+        assert!(!crate::is_blinding_carrier_output(&pset_out(
+            Some(zero),
+            None
+        )));
         assert!(!crate::is_blinding_carrier_output(&pset_out(None, None)));
         let mut with_key = pset_out(Some(zero), Some(zero_proof.clone()));
         with_key.blinding_key = Some(elements::bitcoin::PublicKey::new(pk));

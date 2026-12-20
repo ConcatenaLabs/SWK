@@ -5,8 +5,7 @@ use crate::{
     liquidex::{self, LiquidexError, Validated},
     model::{ExternalUtxo, IssuanceDetails, Recipient, WalletTxOut},
     pset_create::{
-        validate_address, validate_issuance_receiver, IssuanceRequest,
-        SECP256K1_SURJECTIONPROOF_MAX_N_INPUTS,
+        validate_issuance_receiver, IssuanceRequest, SECP256K1_SURJECTIONPROOF_MAX_N_INPUTS,
     },
     Contract, DownloadTxResult, Error, LiquidexProposal, Network, UnvalidatedRecipient, Update,
     Wollet, EC,
@@ -485,7 +484,9 @@ impl ChangeRule<'_> {
         inp_weight: usize,
         pay_in: u64,
     ) -> Result<Settled, Error> {
-        let mut base = base.clone();
+        let base = base.clone();
+        #[cfg(feature = "sequentia")]
+        let mut base = base;
         // Change goes back in the clear when nothing this transaction spends is confidential.
         // addressee_change blinds it as soon as the wallet holds any confidential coin, of any
         // asset, because it runs before coin selection: one blinded coin received made every

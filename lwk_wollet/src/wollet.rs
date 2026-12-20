@@ -11,12 +11,12 @@ use crate::hashes::{sha256t_hash_newtype, Hash};
 use crate::model::{
     AddressResult, BitcoinAddressResult, ExternalUtxo, IssuanceDetails, WalletTx, WalletTxOut,
 };
-use crate::tx_builder::{extract_issuances, WolletTxBuilder};
-use crate::update::UpdatesPersister;
 use crate::staking_key::{
     coinbase_blocks_to_spend, coinbase_maturity, StakingKey, StakingKeyCoin, STAKING_KEY_SLOT,
     STAKING_KEY_WILDCARD_INDEX,
 };
+use crate::tx_builder::{extract_issuances, WolletTxBuilder};
+use crate::update::UpdatesPersister;
 use crate::util::EC;
 use crate::Network;
 use crate::{BlindingPublicKey, WolletDescriptor};
@@ -1049,7 +1049,11 @@ impl Wollet {
             .get(outpoint.vout as usize)
             .ok_or_else(|| Error::Generic("missing output".into()))?
             .clone();
-        let tx_ = if self.is_segwit() { None } else { Some(tx.clone()) };
+        let tx_ = if self.is_segwit() {
+            None
+        } else {
+            Some(tx.clone())
+        };
         Ok(ExternalUtxo {
             outpoint,
             txout,

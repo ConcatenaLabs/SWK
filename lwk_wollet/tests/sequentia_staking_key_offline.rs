@@ -953,7 +953,8 @@ fn an_unheld_input_with_the_wallets_own_origin_is_refused() {
         pset.add_output(Output::new_explicit(Script::new(), 100, asset(), None));
         match wollet.get_details(&pset) {
             Err(e) => assert!(
-                e.to_string().contains("is not in this wallet's records yet"),
+                e.to_string()
+                    .contains("is not in this wallet's records yet"),
                 "{e}"
             ),
             Ok(read) => read_as_foreign.push(format!("{at}: {:?}", read.balance.balances)),
@@ -982,7 +983,10 @@ fn the_wallets_own_builds_are_read() {
         .apply_update(chain.full_scan(&wollet).unwrap().unwrap())
         .unwrap();
     let params = Network::default_regtest().address_params();
-    let someone = [0x00u8, 0x14].into_iter().chain([9u8; 20]).collect::<Vec<u8>>();
+    let someone = [0x00u8, 0x14]
+        .into_iter()
+        .chain([9u8; 20])
+        .collect::<Vec<u8>>();
     let out = Address::from_script(&Script::from(someone), None, params).unwrap();
     let key_address = Address::from_script(&key_script(&key), None, params).unwrap();
     let steps: [(&str, &Address, u64); 3] = [
@@ -1265,7 +1269,9 @@ fn every_signer_signs_only_what_the_reading_covers_at_the_staking_key() {
             Err(_) => 0,
         };
         if reading == "nobody's" && sw + raw + own + scoped > 0 {
-            broken.push(format!("{what}: nobody's, signed {sw}/{raw}/{own}/{scoped}"));
+            broken.push(format!(
+                "{what}: nobody's, signed {sw}/{raw}/{own}/{scoped}"
+            ));
         }
         if (reading, sw, raw) != (want, want_sw, want_raw) {
             broken.push(format!(

@@ -226,40 +226,41 @@ impl Wollet {
             };
 
             let fees = tx.all_fees();
-            let type_ = {
-                let burn_script = lwk_common::burn_script();
-                if tx.input.iter().any(|i| {
-                    !i.asset_issuance.is_null()
-                        && i.asset_issuance.asset_blinding_nonce == ZERO_TWEAK
-                }) {
-                    "issuance".to_string()
-                } else if tx.input.iter().any(|i| {
-                    !i.asset_issuance.is_null()
-                        && i.asset_issuance.asset_blinding_nonce != ZERO_TWEAK
-                }) {
-                    "reissuance".to_string()
-                } else if tx.output.iter().any(|o| {
-                    o.script_pubkey == burn_script && !lwk_common::is_blinding_carrier(o)
-                }) {
-                    "burn".to_string()
-                } else if !fees.is_empty()
-                    && balance.len() == fees.len()
-                    && fees
-                        .iter()
-                        .all(|(asset, fee)| balance.get(asset) == Some(&-(*fee as i64)))
+            let type_ =
                 {
-                    "redeposit".to_string()
-                } else if balance.is_empty() {
-                    "unknown".to_string()
-                } else if balance.values().all(|v| *v > 0) {
-                    "incoming".to_string()
-                } else if balance.values().all(|v| *v < 0) {
-                    // redeposit case handled above
-                    "outgoing".to_string()
-                } else {
-                    "unknown".to_string()
-                }
-            };
+                    let burn_script = lwk_common::burn_script();
+                    if tx.input.iter().any(|i| {
+                        !i.asset_issuance.is_null()
+                            && i.asset_issuance.asset_blinding_nonce == ZERO_TWEAK
+                    }) {
+                        "issuance".to_string()
+                    } else if tx.input.iter().any(|i| {
+                        !i.asset_issuance.is_null()
+                            && i.asset_issuance.asset_blinding_nonce != ZERO_TWEAK
+                    }) {
+                        "reissuance".to_string()
+                    } else if tx.output.iter().any(|o| {
+                        o.script_pubkey == burn_script && !lwk_common::is_blinding_carrier(o)
+                    }) {
+                        "burn".to_string()
+                    } else if !fees.is_empty()
+                        && balance.len() == fees.len()
+                        && fees
+                            .iter()
+                            .all(|(asset, fee)| balance.get(asset) == Some(&-(*fee as i64)))
+                    {
+                        "redeposit".to_string()
+                    } else if balance.is_empty() {
+                        "unknown".to_string()
+                    } else if balance.values().all(|v| *v > 0) {
+                        "incoming".to_string()
+                    } else if balance.values().all(|v| *v < 0) {
+                        // redeposit case handled above
+                        "outgoing".to_string()
+                    } else {
+                        "unknown".to_string()
+                    }
+                };
 
             Ok(Some(TxDetails {
                 tx: Some(tx.clone()),

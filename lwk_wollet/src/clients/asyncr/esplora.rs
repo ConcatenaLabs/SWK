@@ -217,7 +217,10 @@ impl EsploraClient {
     /// either protocol (esplora's `/txs/chain/:last_seen`, waterfalls' `page`).
     /// The wallet's staking key is read this way ([`crate::staking_key`]): a
     /// transaction missing from a scan is deleted from the wallet.
-    pub async fn get_script_history_complete(&self, script: &Script) -> Result<Vec<History>, Error> {
+    pub async fn get_script_history_complete(
+        &self,
+        script: &Script,
+    ) -> Result<Vec<History>, Error> {
         let address = Address::from_script(script, None, self.network.address_params())
             .ok_or_else(|| Error::Generic("script generated is not a known template".to_owned()))?;
         if self.waterfalls {
@@ -2432,9 +2435,15 @@ mod tests {
             )
         };
         let mut pages = std::collections::HashMap::new();
-        pages.insert(format!("/v2/waterfalls?addresses={address}&page=0"), page(0));
+        pages.insert(
+            format!("/v2/waterfalls?addresses={address}&page=0"),
+            page(0),
+        );
         // Page 1 repeats page 0, and claims to be page 0.
-        pages.insert(format!("/v2/waterfalls?addresses={address}&page=1"), page(0));
+        pages.insert(
+            format!("/v2/waterfalls?addresses={address}&page=1"),
+            page(0),
+        );
         let base = serve_paths(pages).await;
         let client = crate::asyncr::EsploraClientBuilder::new(&base, Network::Liquid)
             .waterfalls(true)
@@ -2470,8 +2479,14 @@ mod tests {
             )
         };
         let mut pages = std::collections::HashMap::new();
-        pages.insert(format!("/v2/waterfalls?addresses={address}&page=0"), page(0));
-        pages.insert(format!("/v2/waterfalls?addresses={address}&page=1"), page(1));
+        pages.insert(
+            format!("/v2/waterfalls?addresses={address}&page=0"),
+            page(0),
+        );
+        pages.insert(
+            format!("/v2/waterfalls?addresses={address}&page=1"),
+            page(1),
+        );
         let base = serve_paths(pages).await;
         let client = crate::asyncr::EsploraClientBuilder::new(&base, Network::Liquid)
             .waterfalls(true)
