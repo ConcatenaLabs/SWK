@@ -326,13 +326,29 @@ mod tests {
             wallet.apply_update(update).unwrap();
         }
         // Record the fixture's funding outputs before reading its inputs.
+        // The on-chain funding output carries its rangeproof even when the PSET
+        // fixture omits `in_utxo_rangeproof` (as `pset_with_input_blind_proofs`
+        // does); pull the funding output's rangeproof from the sibling fixture
+        // when absent on the PSET input.
+        let sibling = Pset::new(include_str!("../test_data/pset_details/pset.base64"))
+            .unwrap()
+            .inner();
         let mut inner = pset.inner();
-        for input in inner.inputs_mut() {
+        for (idx, input) in inner.inputs_mut().iter_mut().enumerate() {
+            let mut utxo = input.witness_utxo.clone().unwrap();
+            if utxo.witness.rangeproof.is_none() {
+                utxo.witness.rangeproof = input.in_utxo_rangeproof.clone().or_else(|| {
+                    sibling
+                        .inputs()
+                        .get(idx)
+                        .and_then(|s| s.in_utxo_rangeproof.clone())
+                });
+            }
             let funding = elements::Transaction {
                 version: 2,
                 lock_time: elements::LockTime::ZERO,
                 input: vec![],
-                output: vec![input.witness_utxo.clone().unwrap()],
+                output: vec![utxo],
             };
             input.previous_txid = funding.txid();
             input.previous_output_index = 0;
