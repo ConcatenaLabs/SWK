@@ -173,7 +173,7 @@ mod tests {
 
         let signer = crate::Signer::new(&mnemonic, &network).unwrap();
         let descriptor = WolletDescriptor::new(&descriptor).unwrap();
-        let mut wollet = Wollet::new(&network, &descriptor).unwrap();
+        let mut wollet = Wollet::new(&network, &descriptor, None, None).unwrap();
         let update =
             crate::Update::deserialize_decrypted_base64(update_base64, &descriptor).unwrap();
         wollet.apply_update(&update).unwrap();
@@ -219,7 +219,7 @@ mod tests {
 
         let signer = crate::Signer::new(&mnemonic, &network).unwrap();
         let descriptor = WolletDescriptor::new(&descriptor).unwrap();
-        let mut wollet = Wollet::new(&network, &descriptor).unwrap();
+        let mut wollet = Wollet::new(&network, &descriptor, None, None).unwrap();
         let update =
             crate::Update::deserialize_decrypted_base64(update_base64, &descriptor).unwrap();
         wollet.apply_update(&update).unwrap();

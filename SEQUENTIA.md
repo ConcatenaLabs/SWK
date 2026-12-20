@@ -213,8 +213,8 @@ New cargo features:
 
 Note: `src/pos.rs` (`PosConfig`, feature `prices`) is upstream LWK's
 point-of-sale module, not proof of stake. Proof-of-stake logic lives in
-`tx_builder.rs`, `sequentia_stake_records.rs`, `sequentia_delegation.rs`, and
-`staking_rewards.rs`.
+`tx_builder.rs`, `sequentia_stake_records.rs`, `sequentia_delegation.rs`,
+`staking_key.rs`, and `staking_rewards.rs`.
 
 Changes by file:
 
@@ -225,6 +225,85 @@ Changes by file:
   (Elements requires at least one blinded output to balance a blinded input).
   Also
   `Wollet::explicit_utxos()` and a valid zero anchor in the placeholder header.
+- `src/staking_key.rs`, `src/wollet.rs`, `src/update.rs`, `src/cache.rs`,
+  `src/clients/`: the wallet's staking key (`m/2/0`) as part of the wallet. A
+  wallet built with `WolletBuilder::with_staking_key(pubkey)` (wasm: the third
+  argument of `new Wollet(network, descriptor, stakingPublicKey)`) tracks the
+  key's `P2WPKH` beside its descriptor's scripts. The key comes from the
+  wallet's own signer and nowhere else (`staking_key::staking_public_key`,
+  wasm `Signer.stakerPublicKey()`), and `Wollet::check_staking_key(signer)`
+  (wasm `checkStakingKey`) checks it. Every scan reads the key's whole
+  history, following the server's pages on the esplora and the waterfalls
+  protocols (`get_script_history_complete`; Electrum answers whole histories).
+  Every pager ends. A history longer than one page, on either protocol, is
+  read twice, completely, and accepted only when the two readings agree on
+  their confirmed entries page by page; the unconfirmed entries, which both
+  servers give only with the first page, are taken from the later reading and
+  cause no restart. Esplora, which pages by the last confirmed transaction
+  seen, also asks at the end of each reading whether that transaction is still
+  confirmed. A difference reads the history again from the start after a pause
+  that doubles each time, at most five times; then the scan fails with
+  `HistoryKeptChanging` (wasm code `Wollet::HistoryKeptChanging`), and the
+  remedy is to scan again. Every request of such a reading asks not to be
+  answered from a cache. Measured on a history of five entries, two a page,
+  each change removing or inserting one entry: no single change and no pair of
+  changes between requests yields a list the history never was (36,900
+  schedules). Three changes can, when an entry leaves and comes back (remove
+  the first entry, put it back, remove it again: [1, 2, 4, 5], 3 missing), and
+  four with entries that never come back ([1, 2, 2, 3, 5], 4 missing); of
+  1,546,980 schedules of three changes with entries that never come back, 36
+  list an entry twice and none leaves one out. A missing entry is absent from
+  the wallet's view until the next scan. One double reading costs 1 request
+  for one page; waterfalls 2 a page beyond; esplora 6 for 25 or 26 confirmed
+  transactions, 8 for 50 or 51, 10 for 80; as much again for each restart. A
+  page that brings nothing new while the server says there is more, a
+  waterfalls answer for another page than the one asked for, or a history past
+  the pages a server may answer in (100,000 esplora pages, 65,536 waterfalls
+  pages), is an error; the scan fails and is tried again whole.
+  Its coins (a split pool's payouts in any asset, a solo staker's block
+  rewards, the coin of a join whose record never went out, anything paid to
+  it, confidential ones sent to the key's own `blech32` address) count in
+  `balance()`, and every transaction the kit builds may spend them, each input
+  carrying the key's origin `[fingerprint/2/0]` so the software signer signs it
+  like any other. `get_details` (wasm `psetDetails`) is the reading for a
+  transaction this wallet built: a transaction anyone else built is read by the
+  signing-approval reading only. Every input is first looked up by its outpoint
+  in the wallet's records: a coin the wallet holds is its own whatever the PSET
+  says about it, read at the record, and a PSET that presents it differently
+  (script, asset, amount, nonce) is refused (`InputNotAsRecorded`). An input on
+  any script the wallet holds, the key's included, whose coin is not in its
+  records yet is refused (`InputNotInRecords`: update and try again), and so is
+  any input the records do not hold that carries one of the wallet's keys in
+  its key origins, recognised by its fingerprint or by the key itself whatever
+  fingerprint is written beside it, under any script, since a signer signs by
+  origin; the wallet's own builds put its origin only on coins it holds. A
+  peg-in, and an issuance or reissuance with a hidden amount or token amount,
+  are refused whether or not the wallet holds the coin. An output
+  to the wallet's script that it cannot open is refused too; explicit amounts
+  are read as they are (`lwk_common::pset_balance_with`). A store of updates saved by a wallet
+  without the key replays, update by update, into a wallet with it, and a store
+  written partly with the key and partly without replays in either, in any
+  order: only the secrets of outputs on the descriptor's own scripts enter the
+  wallet's state hash, whichever wallet applies an update. An update that sets a hardened slot or the key's script is refused,
+  and so is a staking key that the descriptor itself derives. `utxos()` and
+  `txos()` keep listing the descriptor's coins only, because a caller that
+  signs a listed coin itself from its `(ext_int, wildcard_index)` would derive
+  the wrong key for one of the key's; `staking_key_coins()` lists those (with
+  `blocks_to_spend` and `spendable`), and a `WalletTxOut` of the key has
+  `is_staking_key()` and the hardened `wildcard_index` 2^31. `balance()` and
+  coin selection count what `spendable_utxos()` lists: everything but a
+  coinbase output the next block may not spend yet (1,000 blocks on the
+  testnet, which the kit knows by its genesis hash however the network value
+  was built, and on the mainnet, which it knows by its `bc`/`sqb` addresses,
+  100 on any other network; `with_coinbase_maturity()` for a custom chain's
+  own figure). Nothing else can be set aside. Stake and record outputs are
+  bare scripts, never the wallet's coins. A transaction that leaves the chain
+  and the mempool (a record at its statement's expiry, with what was built on
+  it) leaves the history at the next scan, whether or not a block came, and
+  the coins it spent are spendable again; a transaction the wallet applied
+  itself when it sent it reads as confirmed, with its block's height, at the
+  first scan that finds it in a block, even at the same tip. A `utxo_only` wallet refuses a
+  staking key.
 - `src/tx_builder.rs`: coin selection. For each asset a send takes only the
   coins it needs, explicit before confidential and the larger first; for the
   asset that pays the fee it weighs the transaction and takes the next coin
@@ -300,9 +379,10 @@ Changes by file:
     pays the staking key's `P2WPKH`, the coin that authorises a delegation
     record (below). `TxBuilder::add_delegation_output()` pays the bare
     delegation-record script (`"SEQDEL" OP_DROP <signer> OP_DROP <controller>
-    OP_CHECKSIG`) straight from wallet coins, which the network accepts only
-    below `pos_hardening_height` (on the testnet the same height as its
-    `pos_records_v2_height`; block 1 on every other chain).
+    OP_CHECKSIG`) straight from wallet coins, with no statement, which the
+    network accepts only below both `pos_hardening_height` (on the testnet the
+    same height as its `pos_records_v2_height`; block 1 on every other chain)
+    and the stake-authorization height (below).
 - `src/sequentia_delegation.rs` (feature `sequentia`): creates and spends
   delegation records, which no descriptor matches. A record must be created
   by a transaction spending a coin of its controller, so
@@ -312,8 +392,11 @@ Changes by file:
   `build_delegation_spend_tx()` either reclaims the record (leave the pool) or
   re-points it to another signer in the same transaction (consensus allows one
   live record per controller, so the two steps must not be separate
-  transactions; the spent record authorises the new one). Also
-  `sequentia_delegation_script()` and `parse_delegation_script()`.
+  transactions; the spent record is the controller's coin). Every record
+  either builder creates carries the controller's statement over it at the
+  next output (below), so both plans name the chain (`genesis_hash`) and the
+  statement's `expiry_height`. Also `sequentia_delegation_script()` and
+  `parse_delegation_script()`.
 - `src/sequentia_stake_records.rs` (feature `sequentia`): stake record spends
   (staking, unbonding, delegation and payout outputs) and two-step unbonding.
   `StakeRecordSigning` names the signature a spend needs in the block after
@@ -321,18 +404,63 @@ Changes by file:
   and from it the segwit-v0 hash over the record script, committing to the
   amount, in a scriptSig of one minimal low-S push. `pos_records_v2_height()`
   is `SEQUENTIA_TESTNET_POS_RECORDS_V2_HEIGHT` for
-  `Network::sequentia_testnet()` (matched on its whole definition, genesis
-  hash included) and 1 on every other chain; no node RPC reports it.
+  the Sequentia testnet (recognised by its genesis hash, however the network
+  value was built) and 1 on every other chain; no node RPC reports it.
   `sign_stake_record_input()` signs any record spend that way.
   `build_unbond_tx()` moves staking outputs into an unbonding output of the
   same key (`sequentia_unbond_script()`, `"SEQUNBOND" OP_DROP <key>
   OP_CHECKSIG`), its fee capped at 1% of the stake (`unbond_fee_cap()`);
   `build_unbond_claim_tx()` sends unbonding outputs to an address once the
   unbonding depth has passed. `build_record_create_tx()` creates any record
-  from a `P2WPKH` coin of its key; the kit announces no payout policy of its
-  own (that belongs to the node wallet), but its tests create and withdraw one
-  this way. Also `parse_stake_script()`, `key_coin_script()` and
-  `find_key_coins()`.
+  from a `P2WPKH` coin of its key (`sign_key_coin_input()` signs that spend);
+  the kit announces no payout policy of its own (that belongs to the node
+  wallet), but its tests create and withdraw one this way.
+  - **The record statement.** Spending a coin of the key does not show that
+    the key chose the record, so from the chain's stake-authorization height
+    (block 1 on every chain but the testnet, whose height the node sets) a
+    transaction creating a delegation or payout record must also carry, as a
+    zero-value explicit output, the record key's statement:
+    `OP_RETURN <"SEQREC"> <record_vout> <expiry_height> <BIP340 signature>`,
+    both numbers minimal script numbers. The kit's builders sign it, with the
+    key the record names (a delegation's controller, a payout's signer) and no
+    auxiliary randomness, over `record_statement_hash()`: the
+    tagged hash (tag `Sequentia/stake-record-auth/v1`) of the genesis hash, the
+    SHA256 of the record's script, the transaction's first input (txid and
+    LE32 index) and the expiry (LE32), the hashes in their internal byte
+    order. The index is outside the signature. The statement is valid only in
+    a block at or below its expiry: `record_statement_expiry()` gives 144
+    blocks past the tip (`RECORD_STATEMENT_EXPIRY_BLOCKS`), as the node wallet
+    signs its own. The signer, `record_statement_script()`, is private to the
+    crate, so a statement is signed only by a builder, which sees the coin it
+    spends. It takes the tip (the builders pass their `locktime`, which must
+    be the chain's height) and refuses an
+    expiry at or below it or more than 10,080 blocks past it
+    (`RECORD_STATEMENT_MAX_EXPIRY_BLOCKS`, the most the node's
+    `getrecordauthorization` signs for), a tip that is 0 or a time (a tip of
+    0 although the node's own wallet signs at height 0: only a custom chain
+    still at its genesis block meets it), an index
+    above 2^31-1 (`RECORD_STATEMENT_MAX_VOUT`, past which the node reads no
+    statement; `parse_record_statement()` refuses it too), and a Liquid
+    genesis (`check_statement_genesis()`), which a network built without its
+    own genesis carries; `TxBuilder::add_record_authorization()` refuses that
+    genesis as well, when the payment is built (a payment made through it,
+    not an ordinary payment to the same address). The kit signs only for the
+    key's own coin or the record it spends; a statement for another party's
+    coin stays usable after the key has moved on, until it expires, and must
+    be given at most `RECORD_STATEMENT_THIRD_PARTY_EXPIRY_BLOCKS` (12, the
+    node's default for one). A transaction not mined by its expiry is refused
+    while the chain is past it (`bad-record-auth-expired`); build it again
+    with the current tip rather than re-broadcasting it. The rebuilt
+    transaction spends the same coin, so if a reorganization brings the chain
+    back below the old expiry at most one of the two is mined. Below the
+    height the node ignores the statement, so the kit always signs one. It adds 490 weight units (122.5 vbytes) to a transaction whose
+    expiry is 32,768 or more, as on the testnet, and 486 (121.5 vbytes) below:
+    on an `elementsregtest` chain a join (the record from the staking key's
+    coin, no change) measures 368 to 369 vbytes and a move 411 to 412, the
+    spread being the length of the coin's DER signature. The builders put the record at
+    output 0 and its statement at output 1. `parse_record_statement()` reads
+    one back.
+  - Also `parse_stake_script()`, `key_coin_script()` and `find_key_coins()`.
 - `src/seqob_covenant.rs` (feature `sequentia`): the raw-Elements FILL and
   REFUND transaction assemblers for a resting SeqOB passive-CLOB covenant
   order (`build_covenant_fill_tx()`, `build_covenant_refund_tx()`). The
@@ -563,12 +691,22 @@ Changes by file:
   delegation created with the controller's coin, a re-point, a reclaim, a
   payout announcement and its withdrawal, and an unbond in two steps; then a
   chain crossing `pos_records_v2_height` at block 12, signed the legacy way
-  below it and the second-generation way at it. Each wrong case (a record from
-  wallet coins alone, a spend signed for the other generation, a claim before
-  the unbonding depth) is refused by the mempool and by a block
-  (`testproposedblock` on the node's own next block with the transaction
-  added), which accepts the right one. It needs `SEQUENTIAD_EXEC`, and runs
-  `lwk_wasm/tests/node/stake_records.js` when the node package is linked.
+  below it and the second-generation way at it. `record_statements_in_blocks`
+  creates and moves a record, each with its statement, and refuses each
+  wrong statement (none, another key's, one over another script, one over
+  another chain, an expired one); `statements_below_the_height` confirms the
+  forms with and without a statement below the stake-authorization height;
+  `record_from_before_the_rule_moved_in_its_first_block` moves a record made
+  with no statement in the first block that needs one, where the same move
+  with no statement is refused. `record_statements_in_blocks` also mines a
+  move whose statement has an expiry of 32,768 (78 bytes, as on the testnet).
+  Each wrong case (a record from wallet coins alone, a spend signed for the
+  other generation, a claim before the unbonding depth, a wrong statement) is
+  refused by the mempool and by a block (`testproposedblock` on the node's own
+  next block with the transaction added), which accepts the right one. It
+  needs `SEQUENTIAD_EXEC`, takes its ports from `TEST_RUNNER_PORT_MIN` upwards
+  when that is set, and runs `lwk_wasm/tests/node/stake_records.js`, so it
+  also needs the node package linked, and fails without it.
 - `examples/rescue_test.rs`: live functional test of bump/replace/CPFP against
   the testnet (needs a funded wallet).
 
@@ -661,7 +799,11 @@ The fork is not published to npm; consumers build `pkg/` with `wasm-pack`.
 - `src/tx_builder.rs`: `feeAsset()` (any-asset fees), `addExplicitRecipient()`,
   `addDataOutput()`, `addStakeOutput()`, `sequentiaStakeScript()`, `addRecordAuthorization()`,
   `addDelegationOutput()`.
-- `src/wollet.rs`: explicit-UTXO and rescue (bump/replace/CPFP) bindings.
+- `src/wollet.rs`: explicit-UTXO and rescue (bump/replace/CPFP) bindings;
+  `new Wollet(network, descriptor, stakingPublicKey?, coinbaseMaturity?)`,
+  `spendableUtxos()`, `stakingKeyCoins()`, `stakingKeyScript()` and
+  `checkStakingKey(signer)` for the staking key's coins (`WolletBuilder`:
+  `withStakingKey`, `withCoinbaseMaturity`); `WalletTxOut.isStakingKey()`.
 - `src/network.rs`: `Network.regtestWithGenesis(policyAsset, genesisHash)`, a
   regtest network for a chain started with its own parameters, whose genesis
   hash a signer must know.
@@ -791,13 +933,27 @@ The fork is not published to npm; consumers build `pkg/` with `wasm-pack`.
 - `src/sequentia_delegation.rs`: `sequentiaDelegationScript`,
   `parseDelegationScript`, `findDelegationRecords`, `buildDelegationCreateTx`,
   `buildDelegationSpendTx`, `stakeRecordSigning`. The builders take the chain
-  tip (`tipHeight`, defaulting to `locktime`) and sign for the block after it.
+  tip as `locktime`, the chain's height, and sign for the block after it;
+  `tipHeight` is optional and, when given, must be the same height (a
+  different one is refused, as the transaction has one tip). The tip must be a
+  block height above 0: 500,000,000 or more is a time and refused. A join and a move sign
+  the staking key's statement over the new record for the network's genesis
+  (refused for a Liquid genesis, which `Network.regtest` and
+  `Network.regtestDefault` carry: a custom chain takes
+  `Network.regtestWithGenesis`), valid up to `expiryHeight` (default 144
+  blocks past the tip, at most 10,080), and return that `expiryHeight`. Past
+  it the node refuses the transaction: build it again with the current tip
+  rather than re-broadcasting it.
 - `src/sequentia_stake_records.rs`: `buildUnbondTx` and `buildUnbondClaimTx`
   (the two steps of unbonding), `sequentiaUnbondScript`, `unbondFeeCap`.
 - `tests/node/stake_records.js`: the wasm half of
   `lwk_wollet/tests/sequentia_stake_records.rs`: every recipe the test's
   confirmed transactions came from, through the bindings, must give the same
-  transaction byte for byte.
+  transaction byte for byte, and `Transaction.vsize()` and `weight()` must
+  give each one's size as the node's `decoderawtransaction` does.
+- `src/blockdata/transaction.rs`: `Transaction.vsize()` and `weight()`, the
+  sizes a fee rate is counted against, as the node's `decoderawtransaction`
+  reports them, so a wallet sizes a fee from the transaction it built.
 - `src/coinjoin.rs`: `coinjoinSignInputs`, `coinjoinUnblindOutputs`.
 - `src/openamp.rs`: the `Openamp` client class (`registerUser`, `getUser`,
   `enclaveAddress`, `assetInfo`, `createTransfer`, `completeTransfer`) and
@@ -827,7 +983,7 @@ purposes (BIP44 `44'`, BIP49 `49'`, BIP84 `84'`, BIP86 `86'`, AMP2 `87'`):
 
 | Path | Key |
 |---|---|
-| `m/2/0` | The staking key: stake bonding and unbonding, staking-pool delegation (with the `P2WPKH` coin that authorises a record), and messages signed as the staker |
+| `m/2/0` | The staking key: stake bonding and unbonding, staking-pool delegation (with the `P2WPKH` coin that authorises a record), messages signed as the staker, and its `P2WPKH`, where pool payouts and block rewards land, as part of a wallet built with it |
 | `m/3/0` | The SeqDEX HTLC key (`htlcKeypair`), and the cross-chain swap's Sequentia claim key in its legacy relative mode; the cross-chain swap's own keys are at `m/84'/1'/0'/2/0` (BTC refund), `/3/0` (Sequentia claim) and `/4/0` (BTC claim) |
 | `m/5/0` | The OpenAMP enclave key, which signs raw 32-byte digests (`openampSignSighash`); the secret of a swap the wallet pays BTC for is a tagged hash of it and the swap's nonce (`swapSecret`) |
 | `m/6'/<account>'/c1'/c2'/c3'/c4'` | Arca leaf keys, one per leaf, from the leaf's owner nonce (`ark::keys`) |

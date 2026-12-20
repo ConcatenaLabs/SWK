@@ -8,20 +8,19 @@ mod amp0;
 
 mod adaptor;
 mod amp2;
+mod ark;
+mod ark_spend;
 mod balance;
 mod bip;
 mod blockdata;
 mod boltz;
 mod btc_wallet;
-mod xchain;
 mod coinjoin;
 mod contract;
 mod contract_engine;
-mod ark;
-mod ark_spend;
-mod csfs;
 #[cfg(feature = "simplicity")]
 mod control_block;
+mod csfs;
 mod descriptor;
 mod error;
 mod esplora;
@@ -51,6 +50,7 @@ mod secret_key;
 mod seqdex_htlc;
 mod seqob_covenant;
 mod swap_htlc;
+mod xchain;
 // SEQUENTIA staking pools: join, move between, and (the half a descriptor wallet
 // cannot do alone) leave one.
 mod sequentia_delegation;
@@ -58,11 +58,11 @@ mod sequentia_delegation;
 mod sequentia_stake_records;
 // SEQUENTIA staking rewards: which coins a staker was PAID, and which of them
 // to convert. Shared by every light wallet so the two decisions cannot drift.
-mod staking_rewards;
 mod seqdex_swap;
 #[cfg(all(feature = "serial", target_arch = "wasm32"))]
 mod serial;
 mod signer;
+mod staking_rewards;
 mod store;
 mod tapscript;
 #[cfg(feature = "simplicity")]
@@ -84,12 +84,12 @@ mod xpub;
 #[cfg(feature = "simplicity")]
 mod simplicity;
 
+pub use adaptor::{adaptor_complete, adaptor_extract, adaptor_sign, adaptor_verify};
 #[cfg(all(feature = "serial", target_arch = "wasm32"))]
 pub use amp0::{Amp0, Amp0Pset};
 pub use amp2::{Amp2, Amp2Descriptor};
 pub use balance::Balance;
 pub use bip::Bip;
-pub use btc_wallet::{BtcPrepared, BtcScan, BtcWallet};
 pub use blockdata::address::{Address, AddressResult};
 #[cfg(feature = "simplicity")]
 pub use blockdata::asset_id::{
@@ -121,11 +121,12 @@ pub use blockdata::wallet_tx::WalletTx;
 pub use blockdata::wallet_tx_out::{OptionWalletTxOut, WalletTxOut};
 pub use boltz::LightningPayment;
 pub use boltz::{BoltzSession, BoltzSessionBuilder, Invoice};
+pub use btc_wallet::{BtcPrepared, BtcScan, BtcWallet};
 pub use contract::Contract;
 pub use contract_engine::{ContractApproval, ContractInstance, ContractSpend, ContractTemplate};
-pub use csfs::{csfs_describe, csfs_digest};
 #[cfg(feature = "simplicity")]
 pub use control_block::ControlBlock;
+pub use csfs::{csfs_describe, csfs_digest};
 pub use descriptor::WolletDescriptor;
 pub(crate) use error::Error;
 pub use error::MagicRoutingHint;
@@ -139,10 +140,7 @@ pub use jade_websocket::JadeWebSocket;
 pub use keypair::Keypair;
 pub use mnemonic::Mnemonic;
 pub use network::Network;
-pub use adaptor::{adaptor_complete, adaptor_extract, adaptor_sign, adaptor_verify};
-pub use openamp::{
-    compute_aid, decode_enclave_spend, enclave_sighash, tagged_hash, Openamp,
-};
+pub use openamp::{compute_aid, decode_enclave_spend, enclave_sighash, tagged_hash, Openamp};
 pub use pos::PosConfig;
 pub use precision::Precision;
 pub use prices::{ExchangeRates, PricesFetcher, PricesFetcherBuilder};
@@ -159,6 +157,7 @@ pub use seqdex_htlc::{
     build_seq_htlc_claim_tx, build_seq_htlc_redeem_script, build_seq_htlc_refund_tx,
     generate_swap_secret_js,
 };
+pub use seqdex_swap::SwapRequest;
 pub use seqob_covenant::{build_covenant_fill_tx_js, script_to_address};
 pub use sequentia_delegation::{
     build_delegation_create_tx_js, build_delegation_spend_tx_js, find_delegation_records_js,
@@ -167,12 +166,11 @@ pub use sequentia_delegation::{
 pub use sequentia_stake_records::{
     build_unbond_claim_tx_js, build_unbond_tx_js, sequentia_unbond_script_js, unbond_fee_cap_js,
 };
+pub use signer::Signer;
 pub use staking_rewards::{
     attribute_staking_rewards_js, decide_reward_conversion_js, plan_reward_batches_js,
     sequentia_coinbase_maturity_js,
 };
-pub use seqdex_swap::SwapRequest;
-pub use signer::Signer;
 pub use store::{JsStorage, JsStoreLink, JsTestStore};
 pub use tapscript::tapscript_sighash;
 #[cfg(feature = "simplicity")]
@@ -241,7 +239,7 @@ mod tests {
     async fn balance_test(desc: &str, network: Network, expected_at_least: u64) {
         let descriptor = WolletDescriptor::new(desc).unwrap();
         let mut client = network.default_esplora_client();
-        let mut wollet = Wollet::new(&network, &descriptor).unwrap();
+        let mut wollet = Wollet::new(&network, &descriptor, None, None).unwrap();
         let update = client.full_scan(&wollet).await.unwrap().unwrap();
         wollet.apply_update(&update).unwrap();
         let balance = wollet.balance().unwrap().entries().unwrap();
@@ -264,7 +262,7 @@ mod tests {
         let descriptor = signer.wpkh_slip77_descriptor().unwrap();
         let expected = include_str!("../test_data/update_with_mnemonic/descriptor.txt");
         assert_eq!(format!("{}", descriptor), expected);
-        let mut wollet = Wollet::new(&Network::testnet(), &descriptor).unwrap();
+        let mut wollet = Wollet::new(&Network::testnet(), &descriptor, None, None).unwrap();
         let address = wollet.address(None).unwrap().address();
         let expected = "tlq1qqwql6y6tswwhdx5423yraz27fghllv04tutsgwje6sumc34ux8pmpv2n9ruj4sy23my2yvwz5cknhlcacjkavu07vn5fr5e8s";
         assert_eq!(address.to_string(), expected);
@@ -289,7 +287,7 @@ mod tests {
         let descriptor = signer.wpkh_slip77_descriptor().unwrap();
         let expected = include_str!("../test_data/update_with_mnemonic/descriptor2.txt");
         assert_eq!(format!("{}", descriptor), expected);
-        let mut wollet = Wollet::new(&Network::testnet(), &descriptor).unwrap();
+        let mut wollet = Wollet::new(&Network::testnet(), &descriptor, None, None).unwrap();
         let address = wollet.address(None).unwrap().address();
         let expected = "tlq1qqge8nc4myrnfhczje9axcu8agchucgllvcnrvc5ezufqt9guq00vwer0jdryetd8z9dkqjh25yr50vun7qd0yc6g6nv63n0ak";
         assert_eq!(address.to_string(), expected);

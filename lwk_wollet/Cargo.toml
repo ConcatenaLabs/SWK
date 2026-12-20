@@ -193,6 +193,21 @@ path = "tests/sequentia_stake_records.rs"
 required-features = ["sequentia"]
 
 [[test]]
+name = "sequentia_staking_key"
+path = "tests/sequentia_staking_key.rs"
+required-features = ["sequentia", "esplora"]
+
+[[test]]
+name = "sequentia_staking_key_offline"
+path = "tests/sequentia_staking_key_offline.rs"
+required-features = ["sequentia", "esplora"]
+
+[[test]]
+name = "sequentia_own_send_offline"
+path = "tests/sequentia_own_send_offline.rs"
+required-features = ["sequentia", "esplora"]
+
+[[test]]
 name = "sequentia_sizes"
 path = "tests/sequentia_sizes.rs"
 required-features = ["sequentia"]

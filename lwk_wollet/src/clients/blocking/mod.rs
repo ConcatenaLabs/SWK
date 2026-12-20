@@ -51,6 +51,19 @@ pub trait BlockchainBackend {
     /// Get the transactions involved in a list of scripts
     fn get_scripts_history(&self, scripts: &[&Script]) -> Result<Vec<Vec<History>>, Error>;
 
+    /// Every transaction involving `script`, however many pages the backend
+    /// answers in. The wallet's staking key is read this way
+    /// ([`crate::staking_key`]): a transaction missing from a scan is deleted
+    /// from the wallet. A backend whose [`Self::get_scripts_history`] already
+    /// answers whole histories (Electrum) keeps this default.
+    fn get_script_history_complete(&self, script: &Script) -> Result<Vec<History>, Error> {
+        Ok(self
+            .get_scripts_history(&[script])?
+            .into_iter()
+            .next()
+            .unwrap_or_default())
+    }
+
     /// Return the set of [`Capability`] supported by this backend
     fn capabilities(&self) -> HashSet<Capability> {
         HashSet::new()
@@ -181,15 +194,7 @@ pub trait BlockchainBackend {
         }
         let descriptor = state.descriptor();
 
-        let Data {
-            txid_height,
-            scripts,
-            last_unused,
-            height_blockhash,
-            height_timestamp: _height_timestamp,
-            tip: _,
-            unspent,
-        } = if self.capabilities().contains(&Capability::Waterfalls) {
+        let mut data = if self.capabilities().contains(&Capability::Waterfalls) {
             match self.get_history_waterfalls(&descriptor, state, index) {
                 Ok(d) => d,
                 Err(Error::UsingWaterfallsWithElip151) => {
@@ -200,6 +205,21 @@ pub trait BlockchainBackend {
         } else {
             self.get_history(&descriptor, state, index, state.last_unused())?
         };
+        // The staking key's script, beside the descriptor's on either path: a
+        // transaction of the wallet's that no scan returns is deleted from it.
+        if let Some(script) = state.staking_key_script() {
+            let history = self.get_script_history_complete(&script)?;
+            data.add_history(history);
+        }
+        let Data {
+            txid_height,
+            scripts,
+            last_unused,
+            height_blockhash,
+            height_timestamp: _height_timestamp,
+            tip: _,
+            unspent,
+        } = data;
 
         let tip = self.tip()?;
 
@@ -220,7 +240,25 @@ pub trait BlockchainBackend {
         let last_unused_changed = cache_last_unused_external != last_unused.external
             || cache_last_unused_internal != last_unused.internal;
 
+        let txid_height_new: Vec<_> = txid_height
+            .iter()
+            .filter(|(k, v)| match state.heights().get(*k) {
+                Some(e) => e != *v,
+                None => true,
+            })
+            .map(|(k, v)| (*k, *v))
+            .collect();
+        let txid_height_delete: Vec<_> = state
+            .heights()
+            .keys()
+            .filter(|k| !txid_height.contains_key(*k))
+            .cloned()
+            .collect();
+        // A transaction that left the chain and the mempool, or changed its height,
+        // is a change even when nothing else moved (the tip included).
         let changed = !new_txs.txs.is_empty()
+            || !txid_height_new.is_empty()
+            || !txid_height_delete.is_empty()
             || last_unused_changed
             || !scripts.is_empty()
             || !timestamps.is_empty()
@@ -229,20 +267,6 @@ pub trait BlockchainBackend {
         if changed {
             log::debug!("something changed: !new_txs.txs.is_empty():{} last_unused_changed:{} !scripts.is_empty():{} !timestamps.is_empty():{}", !new_txs.txs.is_empty(), last_unused_changed, !scripts.is_empty(), !timestamps.is_empty() );
 
-            let txid_height_new: Vec<_> = txid_height
-                .iter()
-                .filter(|(k, v)| match state.heights().get(*k) {
-                    Some(e) => e != *v,
-                    None => true,
-                })
-                .map(|(k, v)| (*k, *v))
-                .collect();
-            let txid_height_delete: Vec<_> = state
-                .heights()
-                .keys()
-                .filter(|k| !txid_height.contains_key(*k))
-                .cloned()
-                .collect();
             let wollet_status = state.wollet_status();
 
             let scripts_with_blinding_pubkey: Vec<(_, _, _, _)> = scripts

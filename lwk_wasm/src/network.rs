@@ -57,7 +57,10 @@ impl Network {
         lwk_common::Network::sequentia_testnet().into()
     }
 
-    /// Creates a regtest `Network``
+    /// Creates a regtest `Network` with Liquid's regtest genesis hash. A
+    /// Sequentia custom chain has a genesis of its own, which anything signed
+    /// for one chain names: use [`Self::regtest_with_genesis`] for it. The kit
+    /// refuses to sign a stake statement for this network.
     pub fn regtest(policy_asset: &AssetId) -> Network {
         lwk_common::Network::CustomElements(
             lwk_common::ElementsParamsBuilder::new()
@@ -90,6 +93,8 @@ impl Network {
     }
 
     /// Creates the default regtest `Network` with the policy asset `5ac9f65c0efcc4775e0baec4ec03abdde22473cd3cf33c0419ca290e0751b225`
+    /// and Liquid's regtest genesis hash. As with [`Self::regtest`], the kit
+    /// refuses to sign a stake statement for it.
     #[wasm_bindgen(js_name = regtestDefault)]
     pub fn regtest_default() -> Network {
         lwk_common::Network::default_regtest().into()

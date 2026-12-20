@@ -74,6 +74,14 @@ impl WalletTxOut {
         self.inner.wildcard_index
     }
 
+    /// Whether this output pays the wallet's staking key (m/2/0) rather than an
+    /// address of its descriptor. Its `wildcardIndex()` is then 2147483648, a
+    /// hardened index no descriptor derives.
+    #[wasm_bindgen(js_name = isStakingKey)]
+    pub fn is_staking_key(&self) -> bool {
+        self.inner.is_staking_key()
+    }
+
     /// Return the chain of this `WalletTxOut`. Can be "Chain::External" or "Chain::Internal" (change).
     #[wasm_bindgen(js_name = extInt)]
     pub fn ext_int(&self) -> Chain {

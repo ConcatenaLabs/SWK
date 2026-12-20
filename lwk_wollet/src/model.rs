@@ -27,6 +27,9 @@ pub struct WalletTxOut {
     pub unblinded: TxOutSecrets,
 
     /// The wildcard index of the address of this output.
+    ///
+    /// [`crate::staking_key::STAKING_KEY_WILDCARD_INDEX`] for a coin of the
+    /// wallet's staking key, which no descriptor derives.
     pub wildcard_index: u32,
 
     /// The chain of the output. Can be "external" or "internal" (change).
@@ -37,6 +40,15 @@ pub struct WalletTxOut {
 
     /// The address receiving this output.
     pub address: Address,
+}
+
+impl WalletTxOut {
+    /// Whether this output pays the wallet's staking key (`m/2/0`) rather than
+    /// a script of its descriptor ([`crate::staking_key`]).
+    pub fn is_staking_key(&self) -> bool {
+        self.ext_int == Chain::External
+            && self.wildcard_index == crate::staking_key::STAKING_KEY_WILDCARD_INDEX
+    }
 }
 
 /// A UTXO owned by another wallet

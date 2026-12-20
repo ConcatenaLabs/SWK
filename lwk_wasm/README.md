@@ -172,12 +172,33 @@ unbond in two steps) on both sides of the chain's `pos_records_v2_height`, and
 then runs `tests/node/stake_records.js`, which builds each of them again
 through the bindings from the recipe a wallet would pass and must get the same
 transaction byte for byte. The wasm half needs the node package above, linked
-or installed as `lwk_node` in `tests/node/node_modules`, and is skipped, with a
-line saying so, without it:
+or installed as `lwk_node` in `tests/node/node_modules`, and the tests that run
+it fail without it:
 
 ```shell
 SEQUENTIAD_EXEC=/path/to/sequentiad cargo test -p lwk_wollet \
   --features sequentia --test sequentia_stake_records -- --nocapture
+```
+
+### The staking key's coins on regtest
+
+`lwk_wollet/tests/sequentia_staking_key.rs` builds a wallet with its staking
+key and scans it with the kit's `EsploraClient` against
+`lwk_wollet/tests/node_esplora.py`, a small esplora answering from a
+`sequentiad`'s RPC. A split pool pays the wallet at its staking key in two
+assets, joins leave and use coins at the key, a record the network drops
+gives its coin back, someone else pays the key in the clear and in
+confidence, and a block reward there waits out its maturity: each is
+counted and spent by ordinary sends, mined in blocks the node produces.
+`lwk_wollet/tests/sequentia_staking_key_offline.rs` and
+`lwk_wollet/tests/sequentia_own_send_offline.rs` run the cases that need no
+node against a backend held in memory and a mock waterfalls server. It then runs `tests/node/staking_key.js`, which makes the browser
+wallets' calls through the bindings against the same chain. It needs the node
+package above linked as `lwk_node`, `python3`, and a `sequentiad`:
+
+```shell
+SEQUENTIAD_EXEC=/path/to/sequentiad cargo test -p lwk_wollet \
+  --features sequentia,esplora --test sequentia_staking_key -- --nocapture
 ```
 
 ### Arca signers on regtest

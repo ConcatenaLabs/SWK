@@ -94,6 +94,8 @@ impl Amp0 {
         Ok(crate::Wollet::new(
             &self.network,
             &self.inner.wollet_descriptor().into(),
+            None,
+            None,
         )?)
     }
 

@@ -45,6 +45,13 @@ pub struct Cache {
     /// unblinded values
     unblinded: HashMap<OutPoint, TxOutSecrets>,
 
+    /// Secrets of outputs that are not on a script the descriptor derives: the
+    /// staking key's (`crate::staking_key`), whether an update carried them or
+    /// the wallet read them itself. Kept apart from `unblinded` and out of the
+    /// state hash, so that a wallet built with the key and one built without
+    /// it reach the same state from the same updates, in any order.
+    key_unblinded: HashMap<OutPoint, TxOutSecrets>,
+
     /// height and hash of tip of the blockchain
     pub tip: (Height, BlockHash),
 
@@ -69,6 +76,7 @@ impl Default for Cache {
             sorted_txids: vec![],
             unspent: HashMap::new(),
             unblinded: HashMap::default(),
+            key_unblinded: HashMap::default(),
             tip: (0, BlockHash::all_zeros()),
             last_unused_internal: 0.into(),
             last_unused_external: 0.into(),
@@ -83,12 +91,25 @@ impl std::hash::Hash for Cache {
         vec.sort();
         vec.hash(state);
 
-        let mut vec: Vec<_> = self.paths.iter().collect();
+        // A hardened slot is the staking key's (crate::staking_key), which the
+        // wallet holds from how it was built, not from what it scanned. Leaving
+        // it out keeps the state, and so an update's status, the same with or
+        // without the key.
+        let mut vec: Vec<_> = self
+            .paths
+            .iter()
+            .filter(|(_, (_, child))| child.is_normal())
+            .collect();
         vec.sort();
         vec.hash(state);
 
         // We don't hash the blinding public key for backward compatibility reasons
-        let mut vec: Vec<_> = self.scripts.iter().map(|(k, v)| (k, &v.0)).collect();
+        let mut vec: Vec<_> = self
+            .scripts
+            .iter()
+            .filter(|(k, _)| k.1.is_normal())
+            .map(|(k, v)| (k, &v.0))
+            .collect();
         vec.sort();
         vec.hash(state);
 
@@ -314,6 +335,7 @@ impl Cache {
         let outputs_new: Vec<(OutPoint, Script)> = self
             .unblinded
             .keys()
+            .chain(self.key_unblinded.keys())
             .filter(|op| txids_new.contains(&op.txid))
             .filter_map(|op| {
                 self.outpoint_script(op, new_txs)
@@ -334,7 +356,7 @@ impl Cache {
             // when the resulting update marks its txid as deleted.
             .filter_map(|txid| self.tx_as_fallback(txid, new_txs))
             .flat_map(|tx| tx.input.into_iter().map(|i| i.previous_output))
-            .filter(|op| self.unblinded.contains_key(op))
+            .filter(|op| self.get_unblinded(op).is_some())
             .filter_map(|op| {
                 self.outpoint_script(&op, new_txs)
                     .map(|script| (op, script))
@@ -413,11 +435,25 @@ impl Cache {
     }
 
     pub fn get_unblinded(&self, outpoint: &OutPoint) -> Option<&TxOutSecrets> {
-        self.unblinded.get(outpoint)
+        self.unblinded
+            .get(outpoint)
+            .or_else(|| self.key_unblinded.get(outpoint))
     }
 
-    pub fn all_unblinded(&self) -> &HashMap<OutPoint, TxOutSecrets> {
-        &self.unblinded
+    /// Every output secret the wallet holds, the staking key's included.
+    pub fn all_unblinded(&self) -> HashMap<OutPoint, TxOutSecrets> {
+        let mut all = self.key_unblinded.clone();
+        all.extend(self.unblinded.iter().map(|(k, v)| (*k, *v)));
+        all
+    }
+
+    /// Add secrets of outputs not on a script the descriptor derives
+    /// (`key_unblinded`).
+    pub(crate) fn extend_key_unblinded(
+        &mut self,
+        unblinded: impl IntoIterator<Item = (OutPoint, TxOutSecrets)>,
+    ) {
+        self.key_unblinded.extend(unblinded);
     }
 
     pub fn extend_unblinded(

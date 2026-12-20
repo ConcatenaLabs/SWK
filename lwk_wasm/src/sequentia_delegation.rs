@@ -1,23 +1,45 @@
 //! SEQUENTIA staking pools, for the browser and mobile wallets: join a pool,
 //! move between pools, and leave one.
 //!
-//! Joining takes two transactions, mined together, because the network accepts
-//! a delegation record only from a transaction that spends a coin of its
-//! controller (the wallet's staking key, m/2/0), and the wallet's descriptor
-//! coins are not that key's:
+//! The network accepts a delegation record only from a transaction that spends
+//! a coin of its controller (the wallet's staking key, m/2/0, at its `P2WPKH`).
+//! A wallet built with its staking key (`new Wollet(network, descriptor,
+//! stakerPublicKey)`) lists those coins (`Wollet.stakingKeyCoins()`), so a join
+//! is:
 //!
-//! 1. `TxBuilder.addRecordAuthorization(stakerPublicKey, recordAtoms + feeAtoms)`,
-//!    an ordinary wallet payment to the staking key's `P2WPKH`, signed and
-//!    broadcast the usual way;
-//! 2. `buildDelegationCreateTx`, the record, funded by that coin and nothing
-//!    else; broadcast it straight after, unconfirmed parent and all.
+//! 1. a confirmed, spendable, explicit Sequence token coin at the key that
+//!    holds at least a full join and its fee, and at most twice that: the
+//!    record spends it whole (one input, the record, its statement, the fee;
+//!    no change);
+//! 2. or, when no coin there is used, `TxBuilder.addRecordAuthorization(
+//!    stakerPublicKey, recordAtoms + feeAtoms)`, an ordinary wallet payment
+//!    to the staking key's `P2WPKH`, then the record, funded by that payment's
+//!    coin; both are signed before either is sent, and the record is sent
+//!    straight after the payment.
 //!
-//! Spending a record (`buildDelegationSpendTx`) moves to another pool or
-//! leaves. A bare script matches no descriptor, so the wallet's own signer will
-//! not touch either the record or the staking key's coin; this module signs
-//! both. Its signature is the one the chain wants at the next block, chosen
-//! from the chain tip (`tipHeight`): stake record spends commit to the amount
-//! from `pos_records_v2_height`, 163,000 on the testnet.
+//! `buildDelegationCreateTx` signs the record's coin with the staking key from
+//! the phrase. Spending a record (`buildDelegationSpendTx`) moves to another
+//! pool or leaves; a record is a bare script, which matches no descriptor and
+//! which the wallet never holds as a coin, so this module signs it. The
+//! staking key's `P2WPKH` coins are the wallet's like any other, and
+//! `Signer.sign` signs them in any transaction `TxBuilder.finish(wollet)`
+//! builds. Its signature is the one the chain wants at the next block, chosen
+//! from the chain tip (`locktime`, the chain's height; `tipHeight`, if given,
+//! must be the same): stake record spends commit to the amount from
+//! `pos_records_v2_height`, 163,000 on the testnet.
+//!
+//! Every record either builder creates (a join, and the new record of a move)
+//! carries the staking key's statement over it in the next output: the chain
+//! refuses a new record without one from its stake-authorization height. The
+//! statement is signed for the network's genesis, so the network must carry
+//! its chain's genesis (`Network.regtestWithGenesis` on a custom chain;
+//! `Network.regtest` and `Network.regtestDefault` carry Liquid's, and are
+//! refused). It is valid up to `expiryHeight`, by default 144 blocks past the
+//! tip and at most 10,080. The node refuses a transaction while the chain is
+//! past its expiry; build it again with the current tip rather than
+//! broadcasting a stored one. The rebuilt transaction spends the same coin,
+//! so if a reorganization brings the chain back below the old expiry at most
+//! one of the two is mined.
 //!
 //! Note what is deliberately NOT here: announcing a payout policy, which is what
 //! turns a staker into a pool anyone should join. That binds every block a key
@@ -159,10 +181,11 @@ struct DelegationSpendRecipeJson {
     reclaim_address: Option<String>,
     /// Network fee in atoms, taken out of the record.
     fee_atoms: String,
-    /// nLockTime, normally the current tip.
+    /// nLockTime: the chain's height, the tip the spend is built against. It
+    /// decides the signature and, for a move, bounds the statement's expiry.
     locktime: u32,
-    /// The chain tip the spend is built against, which decides its signature.
-    /// Defaults to `locktime`, which wallets set to the tip.
+    /// The chain tip, the same height as `locktime`. Optional: a different
+    /// one is refused, since the spend has one tip.
     #[serde(default)]
     tip_height: Option<u32>,
     /// The height the chain signs record spends the second-generation way
@@ -170,6 +193,10 @@ struct DelegationSpendRecipeJson {
     /// set it only for a custom chain started with `-posrecordsv2height`.
     #[serde(default)]
     records_v2_height: Option<u32>,
+    /// A move only: the last block height the new record's statement may be
+    /// mined in. Defaults to 144 blocks past the tip; at most 10,080 past it.
+    #[serde(default)]
+    expiry_height: Option<u32>,
 }
 
 #[derive(Serialize)]
@@ -185,6 +212,73 @@ struct BuiltDelegationTx {
     repointed: bool,
     /// The signature it carries: `"legacy"` or `"segwitV0"`.
     signing: &'static str,
+    /// A move: the last block height it can be mined in, which its statement
+    /// sets. Absent for a reclaim, which carries none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    expiry_height: Option<u32>,
+}
+
+/// The first nLockTime value that is a time, not a block height.
+const LOCKTIME_THRESHOLD: u32 = 500_000_000;
+
+/// The tip a transaction is built against: its `locktime`, which must be the
+/// chain's height. A `tip_height` given as well must be the same height: the
+/// native signer bounds the statement by the lock time, so two different tips
+/// would build a transaction other than the one asked for. Either must be a
+/// block height: a time lock (500,000,000 and above) is not one.
+fn tip_of(tip_height: Option<u32>, locktime: u32) -> Result<u32, Error> {
+    let tip = match tip_height {
+        Some(t) if t != locktime => {
+            return Err(Error::Generic(format!(
+                "tipHeight {t} and locktime {locktime} differ: both must be the chain's height, the tip the transaction is built against"
+            )))
+        }
+        Some(t) => t,
+        None if locktime > 0 => locktime,
+        None => {
+            return Err(Error::Generic(
+                "the chain tip is needed (locktime, the chain's height): it decides the signature and the statement's expiry"
+                    .into(),
+            ))
+        }
+    };
+    if tip >= LOCKTIME_THRESHOLD {
+        return Err(Error::Generic(format!(
+            "{tip} is a time, not the chain's height: the chain tip is needed (locktime), as a block height"
+        )));
+    }
+    Ok(tip)
+}
+
+/// The expiry of a statement built against `tip`: `expiry_height` if given,
+/// otherwise 144 blocks past the tip. One at or below the tip could never be
+/// mined, and one more than 10,080 blocks past it is more than the node itself
+/// signs for, so both are refused here rather than at broadcast.
+fn statement_expiry(expiry_height: Option<u32>, tip: u32) -> Result<u32, Error> {
+    let expiry = expiry_height
+        .unwrap_or_else(|| lwk_wollet::sequentia_stake_records::record_statement_expiry(tip));
+    if expiry <= tip {
+        return Err(Error::Generic(format!(
+            "an expiry of {expiry} has passed: the next block is {}; build the transaction again with the current tip",
+            tip.saturating_add(1)
+        )));
+    }
+    let max = lwk_wollet::RECORD_STATEMENT_MAX_EXPIRY_BLOCKS;
+    if expiry > tip.saturating_add(max) {
+        return Err(Error::Generic(format!(
+            "an expiry of {expiry} is more than {max} blocks past the tip {tip}"
+        )));
+    }
+    Ok(expiry)
+}
+
+/// The network's genesis hash, which every statement signs. A Liquid genesis,
+/// which `Network.regtest` and `Network.regtestDefault` carry, is refused: no
+/// Sequentia node would accept the statement.
+fn genesis_of(network: &Network) -> Result<lwk_wollet::elements::BlockHash, Error> {
+    let genesis = lwk_common::Network::from(network).genesis_hash();
+    lwk_wollet::check_statement_genesis(genesis)?;
+    Ok(genesis)
 }
 
 /// The staking key's secret, m/2/0: the key `Signer.stakerPublicKey()` hands
@@ -207,24 +301,15 @@ pub(crate) fn staker_secret(
         .map_err(|e| Error::Generic(format!("invalid staking key: {e}")))
 }
 
-/// The signature a record spend built against `tip_height` (or, without one,
-/// `locktime`, which wallets set to the tip) needs in the next block.
+/// The signature a record spend built against its tip ([`tip_of`]) needs in
+/// the next block.
 pub(crate) fn record_signing(
     network: &Network,
     tip_height: Option<u32>,
     locktime: u32,
     records_v2_height: Option<u32>,
 ) -> Result<StakeRecordSigning, Error> {
-    let tip = match tip_height {
-        Some(t) => t,
-        None if locktime > 0 => locktime,
-        None => {
-            return Err(Error::Generic(
-                "the chain tip is needed to choose the signature (tipHeight); it changes at the network's fork height"
-                    .into(),
-            ))
-        }
-    };
+    let tip = tip_of(tip_height, locktime)?;
     let v2 =
         records_v2_height.unwrap_or_else(|| lwk_wollet::pos_records_v2_height(&network.into()));
     Ok(StakeRecordSigning::for_next_block(tip, v2))
@@ -245,7 +330,8 @@ pub(crate) fn atoms(value: &str, what: &str) -> Result<u64, Error> {
 }
 
 /// Build and sign the spend of a delegation record. Returns
-/// `{ rawHex, txid, outValue, repointed, signing }`.
+/// `{ rawHex, txid, outValue, repointed, signing, expiryHeight }`, the last
+/// only for a move.
 #[wasm_bindgen(js_name = buildDelegationSpendTx)]
 pub fn build_delegation_spend_tx_js(recipe: JsValue, network: &Network) -> Result<JsValue, Error> {
     let r: DelegationSpendRecipeJson = serde_wasm_bindgen::from_value(recipe)?;
@@ -270,6 +356,13 @@ pub fn build_delegation_spend_tx_js(recipe: JsValue, network: &Network) -> Resul
         }
     };
 
+    let expiry_height = match rotate_to {
+        Some(_) => Some(statement_expiry(
+            r.expiry_height,
+            tip_of(r.tip_height, r.locktime)?,
+        )?),
+        None => None,
+    };
     let plan = DelegationSpendPlan {
         record_txid: delegation_txid_from_hex(&r.record_txid)?,
         record_vout: r.record_vout,
@@ -286,6 +379,13 @@ pub fn build_delegation_spend_tx_js(recipe: JsValue, network: &Network) -> Resul
         dust_floor: 1_000,
         locktime: r.locktime,
         signing,
+        // A reclaim creates no record, so signs no statement and names no
+        // chain.
+        genesis_hash: match rotate_to {
+            Some(_) => genesis_of(network)?,
+            None => lwk_common::Network::from(network).genesis_hash(),
+        },
+        expiry_height: expiry_height.unwrap_or(1),
     };
     let out_value = plan.record_value.saturating_sub(plan.fee_atoms);
     let (raw_hex, txid) = build_delegation_spend_tx(&plan)?;
@@ -295,6 +395,7 @@ pub fn build_delegation_spend_tx_js(recipe: JsValue, network: &Network) -> Resul
         out_value: out_value.to_string(),
         repointed: rotate_to.is_some(),
         signing: signing_name(signing),
+        expiry_height,
     })?)
 }
 
@@ -332,8 +433,17 @@ struct DelegationCreateRecipeJson {
     change_address: Option<String>,
     /// Network fee in atoms, taken out of the coin.
     fee_atoms: String,
-    /// nLockTime, normally the current tip.
+    /// nLockTime: the chain's height, the tip the record is built against. It
+    /// bounds the statement's expiry.
     locktime: u32,
+    /// The chain tip, the same height as `locktime`. Optional: a different
+    /// one is refused, since the record has one tip.
+    #[serde(default)]
+    tip_height: Option<u32>,
+    /// The last block height the record's statement may be mined in. Defaults
+    /// to 144 blocks past the tip; at most 10,080 past it.
+    #[serde(default)]
+    expiry_height: Option<u32>,
 }
 
 #[derive(Serialize)]
@@ -345,11 +455,14 @@ struct BuiltDelegationCreateTx {
     record_value: String,
     /// What went back to `changeAddress`, atoms, as a string ("0" for none).
     change_value: String,
+    /// The last block height it can be mined in, which its statement sets.
+    expiry_height: u32,
 }
 
 /// Build and sign the transaction that creates a delegation record, funded by
-/// a coin of the wallet's staking key and nothing else. Returns
-/// `{ rawHex, txid, recordValue, changeValue }`.
+/// a coin of the wallet's staking key and nothing else, the record at output 0
+/// and the staking key's statement over it at output 1. Returns
+/// `{ rawHex, txid, recordValue, changeValue, expiryHeight }`.
 ///
 /// Broadcast it right after the transaction holding the coin; it may spend
 /// that coin unconfirmed, and the two are mined together.
@@ -407,13 +520,17 @@ pub fn build_delegation_create_tx_js(recipe: JsValue, network: &Network) -> Resu
         fee_atoms,
         dust_floor: 1_000,
         locktime: r.locktime,
+        genesis_hash: genesis_of(network)?,
+        expiry_height: statement_expiry(r.expiry_height, tip_of(r.tip_height, r.locktime)?)?,
     };
+    let expiry_height = plan.expiry_height;
     let (raw_hex, txid) = build_delegation_create_tx(&plan)?;
     Ok(serde_wasm_bindgen::to_value(&BuiltDelegationCreateTx {
         raw_hex,
         txid: txid.to_string(),
         record_value: record_value.to_string(),
         change_value: change.to_string(),
+        expiry_height,
     })?)
 }
 

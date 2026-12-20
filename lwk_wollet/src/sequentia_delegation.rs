@@ -36,6 +36,13 @@
 //! delegators to that key's `P2WPKH`) passes that coin to the second step and
 //! skips the first.
 //!
+//! Every record the kit creates, here or by a re-point, also carries the
+//! controller's **statement** over it, in the next output: the chain refuses a
+//! new record without one from its stake-authorization height
+//! ([`crate::sequentia_stake_records`], "The statement a new record carries").
+//! The plans therefore name the chain (`genesis_hash`) and the last height the
+//! statement may be mined at (`expiry_height`).
+//!
 //! # Spending a record
 //!
 //! Two spends, one shape ([`build_delegation_spend_tx`]):
@@ -48,7 +55,8 @@
 //!   delegation broadcast as two loose transactions could be mined in the order
 //!   that leaves two live records, which invalidates the block carrying the
 //!   second. One transaction cannot be mis-ordered against itself. The record
-//!   it spends is the controller's, which is what authorises the new one.
+//!   it spends is the controller's coin, and the controller's statement over
+//!   the new record is signed for that spend: together they authorise it.
 //!
 //! The record pays its own fee out of its own value, so neither spend needs to
 //! select a wallet coin, which is what keeps this independent of the PSET path.
@@ -58,6 +66,7 @@
 use elements::encode::serialize_hex;
 use elements::hex::FromHex;
 use elements::secp256k1_zkp::{Secp256k1, SecretKey};
+use elements::BlockHash;
 use elements::{
     confidential, opcodes, AssetId, LockTime, OutPoint, Script, Sequence, Transaction, TxIn,
     TxInWitness, TxOut, TxOutWitness, Txid,
@@ -66,7 +75,8 @@ use std::str::FromStr;
 
 use crate::error::Error;
 use crate::sequentia_stake_records::{
-    key_coin_script, sign_stake_record_input, RecordCreatePlan, StakeRecordSigning,
+    explicit_output, key_coin_script, record_statement_script, sign_stake_record_input,
+    RecordCreatePlan, StakeRecordSigning,
 };
 
 /// The record's marker, byte for byte the node's `DELEGATION_MARKER`.
@@ -119,18 +129,30 @@ pub struct DelegationSpendPlan {
     /// with barely more than the floor has nothing left after one fee, so this
     /// is a reachable refusal rather than a theoretical one. 0 disables it.
     pub dust_floor: u64,
-    /// nLockTime, normally the current tip (anti-fee-sniping).
+    /// nLockTime, normally the current tip (anti-fee-sniping). A re-point's
+    /// statement is bounded by it as the tip, so for a re-point it must be the
+    /// chain's height, above 0.
     pub locktime: u32,
     /// The signature the next block wants
     /// ([`StakeRecordSigning::for_next_block`]).
     pub signing: StakeRecordSigning,
+    /// The chain's genesis hash, which the new record's statement signs.
+    /// Unused by a reclaim, which creates no record.
+    pub genesis_hash: BlockHash,
+    /// The last block height the new record's statement may be mined in,
+    /// normally [`crate::sequentia_stake_records::record_statement_expiry`] of
+    /// the tip, and at most
+    /// [`crate::sequentia_stake_records::RECORD_STATEMENT_MAX_EXPIRY_BLOCKS`]
+    /// past it. Unused by a reclaim.
+    pub expiry_height: u32,
 }
 
 /// Build and sign the spend of a delegation record. Returns `(raw_hex, txid)`.
 ///
-/// The transaction is self-contained: one input (the record), one output (the
-/// new record when re-pointing, otherwise the reclaimed coins), and the explicit
-/// fee output Elements requires.
+/// The transaction is self-contained: one input (the record) and the explicit
+/// fee output Elements requires, beside, for a reclaim, the reclaimed coins
+/// (index 0), and, for a re-point, the new record (index 0) and the
+/// controller's statement over it (index 1).
 pub fn build_delegation_spend_tx(plan: &DelegationSpendPlan) -> Result<(String, Txid), Error> {
     let secp = Secp256k1::new();
 
@@ -174,6 +196,7 @@ pub fn build_delegation_spend_tx(plan: &DelegationSpendPlan) -> Result<(String, 
         output: vec![],
     };
 
+    let mut statement = None;
     let destination = match &plan.rotate_to {
         Some(new_signer) => {
             if new_signer.as_slice() == plan.current_signer.as_slice() {
@@ -188,7 +211,18 @@ pub fn build_delegation_spend_tx(plan: &DelegationSpendPlan) -> Result<(String, 
                         .into(),
                 ));
             }
-            sequentia_delegation_script(&controller_bytes, new_signer)
+            let new_record = sequentia_delegation_script(&controller_bytes, new_signer);
+            // Signed for this spend: its first (and only) input is the record.
+            statement = Some(record_statement_script(
+                &plan.controller_secret,
+                &new_record,
+                plan.genesis_hash,
+                tx.input[0].previous_output,
+                plan.locktime,
+                plan.expiry_height,
+                0,
+            )?);
+            new_record
         }
         None => plan.reclaim_spk.clone(),
     };
@@ -199,6 +233,9 @@ pub fn build_delegation_spend_tx(plan: &DelegationSpendPlan) -> Result<(String, 
         script_pubkey: destination,
         witness: TxOutWitness::default(),
     });
+    if let Some(statement) = statement {
+        tx.output.push(explicit_output(plan.asset, 0, statement));
+    }
     tx.output.push(TxOut::new_fee(plan.fee_atoms, plan.asset));
 
     // The scriptSig is nothing but the signature push, over the hash the next
@@ -244,16 +281,26 @@ pub struct DelegationCreatePlan {
     /// The dust floor the record and any change must clear to relay. 0
     /// disables it.
     pub dust_floor: u64,
-    /// nLockTime, normally the current tip.
+    /// nLockTime: the chain's tip height, above 0, which bounds the record's
+    /// statement ([`crate::sequentia_stake_records::RecordCreatePlan::locktime`]).
     pub locktime: u32,
+    /// The chain's genesis hash, which the record's statement signs.
+    pub genesis_hash: BlockHash,
+    /// The last block height the record's statement may be mined in,
+    /// normally [`crate::sequentia_stake_records::record_statement_expiry`] of
+    /// the tip, and at most
+    /// [`crate::sequentia_stake_records::RECORD_STATEMENT_MAX_EXPIRY_BLOCKS`]
+    /// past it.
+    pub expiry_height: u32,
 }
 
 /// Build and sign the transaction that creates a delegation record, funded by
 /// a coin of its controller and nothing else. Returns `(raw_hex, txid)`.
 ///
-/// Spending the controller's coin is what authorises the record
+/// Spending the controller's coin and the controller's statement over the
+/// record are what authorise it
 /// ([`crate::sequentia_stake_records::build_record_create_tx`]); the
-/// transaction may spend it unconfirmed.
+/// transaction may spend the coin unconfirmed.
 pub fn build_delegation_create_tx(plan: &DelegationCreatePlan) -> Result<(String, Txid), Error> {
     let secp = Secp256k1::new();
     let controller =
@@ -278,6 +325,8 @@ pub fn build_delegation_create_tx(plan: &DelegationCreatePlan) -> Result<(String
         fee_atoms: plan.fee_atoms,
         dust_floor: plan.dust_floor,
         locktime: plan.locktime,
+        genesis_hash: plan.genesis_hash,
+        expiry_height: plan.expiry_height,
     })
 }
 
@@ -456,6 +505,8 @@ mod tests {
                 dust_floor: 1_000,
                 locktime: 500,
                 signing: StakeRecordSigning::SegwitV0,
+                genesis_hash: BlockHash::from_slice(&[12u8; 32]).unwrap(),
+                expiry_height: 644,
             },
             controller,
         )
@@ -497,6 +548,17 @@ mod tests {
             parse_delegation_script(&tx.output[0].script_pubkey).expect("output 0 is a record");
         assert_eq!(c, controller);
         assert_eq!(s, new_signer);
+        // The controller's statement over the new record, for this spend.
+        assert_eq!(tx.output.len(), 3, "record, statement, fee");
+        assert!(tx.output[2].is_fee());
+        crate::sequentia_stake_records::tests::verify_statement(
+            &tx,
+            1,
+            0,
+            p.genesis_hash,
+            644,
+            &controller,
+        );
     }
 
     #[test]
@@ -673,6 +735,8 @@ mod tests {
                 fee_atoms: 1_000,
                 dust_floor: 1_000,
                 locktime: 7,
+                genesis_hash: BlockHash::from_slice(&[12u8; 32]).unwrap(),
+                expiry_height: 151,
             },
             controller,
         )
@@ -688,14 +752,22 @@ mod tests {
         assert_eq!(tx.input[0].previous_output, OutPoint::new(p.coin_txid, 2));
         assert_eq!(
             tx.output.len(),
-            2,
-            "the record and the fee: nothing left over"
+            3,
+            "the record, its statement and the fee: nothing left over"
         );
         let (c, s) = parse_delegation_script(&tx.output[0].script_pubkey).unwrap();
         assert_eq!(c, controller);
         assert_eq!(s, p.signer);
         assert_eq!(tx.output[0].value, confidential::Value::Explicit(100_000));
-        assert!(tx.output[1].is_fee());
+        crate::sequentia_stake_records::tests::verify_statement(
+            &tx,
+            1,
+            0,
+            p.genesis_hash,
+            151,
+            &controller,
+        );
+        assert!(tx.output[2].is_fee());
 
         // The witness is a P2WPKH spend of the controller's key.
         let wit = &tx.input[0].witness.script_witness;
@@ -728,18 +800,71 @@ mod tests {
     }
 
     #[test]
+    fn builders_bound_the_statement_by_their_locktime() {
+        let max = crate::sequentia_stake_records::RECORD_STATEMENT_MAX_EXPIRY_BLOCKS;
+        // A create: the locktime is the tip the expiry is bounded by.
+        let (mut p, _) = create_plan();
+        p.expiry_height = p.locktime + max;
+        assert!(build_delegation_create_tx(&p).is_ok());
+        p.expiry_height = p.locktime + max + 1;
+        let e = build_delegation_create_tx(&p).unwrap_err().to_string();
+        assert!(e.contains("more than 10080 blocks past the tip 7"), "{e}");
+        p.expiry_height = crate::RECORD_STATEMENT_MAX_EXPIRY;
+        assert!(build_delegation_create_tx(&p).is_err());
+        p.expiry_height = p.locktime;
+        let e = build_delegation_create_tx(&p).unwrap_err().to_string();
+        assert!(
+            e.contains("build the transaction again with the current tip"),
+            "{e}"
+        );
+        for locktime in [0, 500_000_000, 1_700_000_000] {
+            p.locktime = locktime;
+            p.expiry_height = locktime.saturating_add(144);
+            let e = build_delegation_create_tx(&p).unwrap_err().to_string();
+            assert!(e.contains("needs the chain's height as its tip"), "{e}");
+        }
+        // A re-point the same way.
+        let (_, new_signer) = key(11);
+        let (mut p, _) = plan(Some(new_signer));
+        p.expiry_height = p.locktime + max + 1;
+        let e = build_delegation_spend_tx(&p).unwrap_err().to_string();
+        assert!(e.contains("more than 10080 blocks past the tip 500"), "{e}");
+        p.locktime = 0;
+        p.expiry_height = 144;
+        assert!(build_delegation_spend_tx(&p).is_err());
+        // A reclaim signs no statement, so neither bound applies to it.
+        let (mut p, _) = plan(None);
+        p.locktime = 0;
+        p.expiry_height = 1;
+        assert!(build_delegation_spend_tx(&p).is_ok());
+    }
+
+    #[test]
+    fn builders_refuse_a_liquid_genesis() {
+        let (mut p, _) = create_plan();
+        p.genesis_hash = lwk_common::Network::default_regtest().genesis_hash();
+        let e = build_delegation_create_tx(&p).unwrap_err().to_string();
+        assert!(e.contains("not of a Sequentia chain"), "{e}");
+        let (_, new_signer) = key(11);
+        let (mut p, _) = plan(Some(new_signer));
+        p.genesis_hash = lwk_common::Network::Liquid.genesis_hash();
+        let e = build_delegation_spend_tx(&p).unwrap_err().to_string();
+        assert!(e.contains("not of a Sequentia chain"), "{e}");
+    }
+
+    #[test]
     fn create_returns_change_and_refuses_what_the_network_would() {
         let (mut p, controller) = create_plan();
         p.coin_value = 150_000;
         let (raw, _) = build_delegation_create_tx(&p).unwrap();
         let tx: Transaction =
             elements::encode::deserialize(&Vec::<u8>::from_hex(&raw).unwrap()).unwrap();
-        assert_eq!(tx.output.len(), 3);
+        assert_eq!(tx.output.len(), 4, "record, statement, change, fee");
         assert_eq!(
-            tx.output[1].script_pubkey,
+            tx.output[2].script_pubkey,
             p2wpkh_script_pubkey(&controller)
         );
-        assert_eq!(tx.output[1].value, confidential::Value::Explicit(49_000));
+        assert_eq!(tx.output[2].value, confidential::Value::Explicit(49_000));
 
         p.coin_value = 101_500; // 500 atoms of change, below the floor
         assert!(build_delegation_create_tx(&p)

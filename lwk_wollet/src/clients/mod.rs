@@ -204,6 +204,25 @@ pub struct Data {
     pub unspent: Vec<OutPoint>,
 }
 
+impl Data {
+    /// Add the transactions of `history`, as the descriptor's are added.
+    pub(crate) fn add_history(&mut self, history: impl IntoIterator<Item = History>) {
+        for el in history {
+            // el.height = -1 means unconfirmed with unconfirmed parents
+            // el.height =  0 means unconfirmed with confirmed parents
+            let height = el.height.max(0);
+            if height == 0 {
+                self.txid_height.insert(el.txid, None);
+            } else {
+                self.txid_height.insert(el.txid, Some(height as u32));
+                if let Some(block_hash) = el.block_hash {
+                    self.height_blockhash.insert(height as u32, block_hash);
+                }
+            }
+        }
+    }
+}
+
 /// Capabilities that can be supported by a [`blocking::BlockchainBackend`]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Capability {

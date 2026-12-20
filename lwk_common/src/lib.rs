@@ -338,6 +338,22 @@ fn is_own_xonly_key(
     own
 }
 
+/// What refuses an input of the wallet's, whether or not the wallet holds its coin in its
+/// records: a peg-in, and an issuance or reissuance whose amount or token amount is hidden (its
+/// reading would be unknown, while a signature commits to it).
+fn input_refusal(idx: usize, input: &elements::pset::Input) -> Option<Error> {
+    if input.is_pegin() {
+        return Some(Error::InputPeginUnsupported { idx });
+    }
+    if input.has_issuance() {
+        let issuance = input.asset_issuance();
+        if issuance.amount.is_confidential() || issuance.inflation_keys.is_confidential() {
+            return Some(Error::InputBlindedIssuance { idx });
+        }
+    }
+    None
+}
+
 /// Whether an input carries one of the wallet's keys in its key origins ([`is_own_key`]).
 fn carries_own_key(
     input: &elements::pset::Input,
@@ -371,13 +387,55 @@ pub fn pset_balance(
 }
 
 /// [`pset_balance`] for a wallet that knows the scripts it has derived (`own_script`): an input
-/// on one of them that carries one of the wallet's keys is the wallet's whatever path is written
-/// beside the key, and a key whose single-key script is one of them is the wallet's key.
+/// or output on one of them is the wallet's, and a key whose single-key script is one of them is
+/// the wallet's key.
 pub fn pset_balance_with_scripts(
     pset: &PartiallySignedTransaction,
     descriptor: &ConfidentialDescriptor<DescriptorPublicKey>,
     params: &'static elements::AddressParams,
     own_script: &dyn Fn(&Script) -> bool,
+) -> Result<PsetBalance, Error> {
+    pset_balance_with(
+        pset,
+        descriptor,
+        params,
+        own_script,
+        &|_| None,
+        false,
+        false,
+    )
+}
+
+/// [`pset_balance`] for a wallet that knows more than its descriptor's derivations.
+///
+/// - `held_script`: a script the wallet holds besides those the descriptor derives at the
+///   PSET's key origins (on Sequentia, its scanned scripts and its staking key's); an input or
+///   output on one is the wallet's, whatever key origins the PSET carries or omits, and a key
+///   whose single-key script is one of them is the wallet's key.
+/// - `held_coin`: the wallet's own record of a coin it holds (the stored output and its
+///   secrets), by outpoint. It is consulted first, for every input, whatever script the PSET
+///   presents: an input spending a coin the wallet holds is the wallet's, counted at the recorded
+///   asset and amount, and a PSET that presents that coin differently from the stored output
+///   (its script, asset, amount or nonce) is refused ([`Error::InputNotAsRecorded`]). Every
+///   other refusal an input of the wallet's meets ([`input_refusal`]) holds for it as well.
+/// - `explicit_ok`: an explicit (unblinded) input or output of the wallet's is counted at its
+///   explicit asset and amount, as on Sequentia, where explicit is the default; otherwise it is
+///   an error, as on Liquid.
+/// - `records_only`: an input of the wallet's whose coin `held_coin` does not know is refused
+///   ([`Error::InputNotInRecords`]) instead of being read at what the PSET states. A signature
+///   over a segwit v0 input commits to the coin's amount but not to its asset, so the PSET's word
+///   for a coin the wallet has not scanned yet is not evidence of what it spends. So is any input
+///   the records do not hold that carries one of the wallet's keys in its key origins
+///   ([`is_own_key`]), whatever script it is presented under: a signer signs by origin.
+#[allow(clippy::too_many_arguments)]
+pub fn pset_balance_with(
+    pset: &PartiallySignedTransaction,
+    descriptor: &ConfidentialDescriptor<DescriptorPublicKey>,
+    params: &'static elements::AddressParams,
+    held_script: &dyn Fn(&Script) -> bool,
+    held_coin: &dyn Fn(&elements::OutPoint) -> Option<(elements::TxOut, elements::TxOutSecrets)>,
+    explicit_ok: bool,
+    records_only: bool,
 ) -> Result<PsetBalance, Error> {
     let secp = Secp256k1::new();
     let mut balances: BTreeMap<AssetId, i64> = BTreeMap::new();
@@ -392,16 +450,39 @@ pub fn pset_balance_with_scripts(
                 });
             }
             Some(txout) => {
-                let own_key = carries_own_key(input, descriptor, own_script);
-                let mine = is_mine(
-                    &txout.script_pubkey,
-                    descriptor,
-                    &input.bip32_derivation,
-                    &input.tap_key_origins,
-                )
-                .unwrap_or(false)
-                    || (own_key && own_script(&txout.script_pubkey));
-                if !mine {
+                // The wallet's records first: a coin it holds is its own, whatever the PSET
+                // says about it, and must be presented exactly as stored.
+                let outpoint = input.previous_outpoint();
+                if let Some((stored, secrets)) = held_coin(&outpoint) {
+                    if stored.script_pubkey != txout.script_pubkey
+                        || stored.asset != txout.asset
+                        || stored.value != txout.value
+                        || stored.nonce != txout.nonce
+                    {
+                        return Err(Error::InputNotAsRecorded { idx, outpoint });
+                    }
+                    if let Some(refusal) = input_refusal(idx, input) {
+                        return Err(refusal);
+                    }
+                    *balances.entry(secrets.asset).or_default() -= secrets.value as i64;
+                    continue;
+                }
+                // Not in the records, but carrying one of the wallet's keys: a signer of the
+                // wallet would sign it whatever script it is presented under, so it is never
+                // read as someone else's.
+                let own_key = carries_own_key(input, descriptor, held_script);
+                if records_only && own_key {
+                    return Err(Error::InputNotInRecords { idx, outpoint });
+                }
+                if !held_script(&txout.script_pubkey)
+                    && !is_mine(
+                        &txout.script_pubkey,
+                        descriptor,
+                        &input.bip32_derivation,
+                        &input.tap_key_origins,
+                    )
+                    .unwrap_or(false)
+                {
                     if own_key {
                         return Err(Error::InputOwnKeyNotOwnScript { idx });
                     }
@@ -409,21 +490,24 @@ pub fn pset_balance_with_scripts(
                     continue;
                 }
 
-                if input.is_pegin() {
-                    return Err(Error::InputPeginUnsupported { idx });
+                if let Some(refusal) = input_refusal(idx, input) {
+                    return Err(refusal);
                 }
-                if input.has_issuance() {
-                    let issuance = input.asset_issuance();
-                    if issuance.amount.is_confidential()
-                        || issuance.inflation_keys.is_confidential()
-                    {
-                        return Err(Error::InputBlindedIssuance { idx });
-                    }
+
+                if records_only {
+                    return Err(Error::InputNotInRecords {
+                        idx,
+                        outpoint: input.previous_outpoint(),
+                    });
                 }
 
                 // We expect the input to be blinded
                 let (asset_comm, amount_comm) = match (txout.asset, txout.value) {
                     (Asset::Confidential(g), Value::Confidential(c)) => (g, c),
+                    (Asset::Explicit(asset), Value::Explicit(value)) if explicit_ok => {
+                        *balances.entry(asset).or_default() -= value as i64;
+                        continue;
+                    }
                     _ => return Err(Error::InputNotBlinded { idx }),
                 };
 
@@ -493,13 +577,14 @@ pub fn pset_balance_with_scripts(
             continue;
         }
 
-        if !is_mine(
-            &output.script_pubkey,
-            descriptor,
-            &output.bip32_derivation,
-            &output.tap_key_origins,
-        )
-        .unwrap_or(false)
+        if !held_script(&output.script_pubkey)
+            && !is_mine(
+                &output.script_pubkey,
+                descriptor,
+                &output.bip32_derivation,
+                &output.tap_key_origins,
+            )
+            .unwrap_or(false)
         {
             // external recipients
             let blinding_pubkey = output.blinding_key.as_ref().map(|k| k.inner);
@@ -515,6 +600,13 @@ pub fn pset_balance_with_scripts(
             recipients.push(recipient);
 
             continue;
+        }
+
+        if explicit_ok && output.asset_comm.is_none() && output.amount_comm.is_none() {
+            if let (Some(asset), Some(amount)) = (output.asset, output.amount) {
+                *balances.entry(asset).or_default() += amount as i64;
+                continue;
+            }
         }
 
         // Expect all outputs to be blinded and with blind proofs
@@ -632,11 +724,9 @@ pub fn is_blinding_carrier(txout: &elements::TxOut) -> bool {
         ),
         Asset::Null => return false,
     };
-    txout
-        .witness
-        .rangeproof
-        .as_deref()
-        .is_some_and(|proof| proves_exactly_zero(proof, commitment, &txout.script_pubkey, generator))
+    txout.witness.rangeproof.as_deref().is_some_and(|proof| {
+        proves_exactly_zero(proof, commitment, &txout.script_pubkey, generator)
+    })
 }
 
 /// [`is_blinding_carrier`] for an output of a PSET, read from the fields a PSET carries.
@@ -658,10 +748,9 @@ pub fn is_blinding_carrier_output(output: &elements::pset::Output) -> bool {
         ),
         (None, None) => return false,
     };
-    output
-        .value_rangeproof
-        .as_deref()
-        .is_some_and(|proof| proves_exactly_zero(proof, commitment, &output.script_pubkey, generator))
+    output.value_rangeproof.as_deref().is_some_and(|proof| {
+        proves_exactly_zero(proof, commitment, &output.script_pubkey, generator)
+    })
 }
 
 /// Whether `proof` is a valid range proof of `commitment`, bound to `script`, whose range is
@@ -846,31 +935,47 @@ mod test {
             .unwrap();
             (comm, proof)
         };
-        let txout = |value: Value, nonce: Nonce, script: elements::Script, proof: Option<RangeProof>| {
-            let mut out = elements::TxOut {
-                asset: Asset::Confidential(generator),
-                value,
-                nonce,
-                script_pubkey: script,
-                witness: Default::default(),
+        let txout =
+            |value: Value, nonce: Nonce, script: elements::Script, proof: Option<RangeProof>| {
+                let mut out = elements::TxOut {
+                    asset: Asset::Confidential(generator),
+                    value,
+                    nonce,
+                    script_pubkey: script,
+                    witness: Default::default(),
+                };
+                out.witness.rangeproof = proof.map(Box::new);
+                out
             };
-            out.witness.rangeproof = proof.map(Box::new);
-            out
-        };
         let (zero, zero_proof) = proved(0, true);
-        let carrier = txout(Value::Confidential(zero), Nonce::Null, script.clone(), Some(zero_proof.clone()));
+        let carrier = txout(
+            Value::Confidential(zero),
+            Nonce::Null,
+            script.clone(),
+            Some(zero_proof.clone()),
+        );
         assert!(crate::is_blinding_carrier(&carrier));
         // A committed 5 with no nonce, proved exactly or hidden: not the carrier.
         let (five, five_exact) = proved(5, true);
         let (_, five_hidden) = proved(5, false);
         for proof in [five_exact, five_hidden] {
-            let out = txout(Value::Confidential(five), Nonce::Null, script.clone(), Some(proof));
+            let out = txout(
+                Value::Confidential(five),
+                Nonce::Null,
+                script.clone(),
+                Some(proof),
+            );
             assert!(!crate::is_blinding_carrier(&out));
         }
         // A commitment to 0 without its proof, or with another commitment's proof.
         let out = txout(Value::Confidential(zero), Nonce::Null, script.clone(), None);
         assert!(!crate::is_blinding_carrier(&out));
-        let out = txout(Value::Confidential(five), Nonce::Null, script.clone(), Some(zero_proof.clone()));
+        let out = txout(
+            Value::Confidential(five),
+            Nonce::Null,
+            script.clone(),
+            Some(zero_proof.clone()),
+        );
         assert!(!crate::is_blinding_carrier(&out));
         // A null value, an explicit value (a burn), data after 6a, a nonce.
         let out = txout(Value::Null, Nonce::Null, script.clone(), None);
@@ -878,32 +983,69 @@ mod test {
         let out = txout(Value::Explicit(1000), Nonce::Null, script.clone(), None);
         assert!(!crate::is_blinding_carrier(&out));
         let data = elements::Script::from(vec![0x6a, 0x01, 0x00]);
-        let out = txout(Value::Confidential(zero), Nonce::Null, data, Some(zero_proof.clone()));
+        let out = txout(
+            Value::Confidential(zero),
+            Nonce::Null,
+            data,
+            Some(zero_proof.clone()),
+        );
         assert!(!crate::is_blinding_carrier(&out));
         let pk = elements::secp256k1_zkp::PublicKey::from_secret_key(&secp, &sk);
-        let out = txout(Value::Confidential(zero), Nonce::from(pk), script.clone(), Some(zero_proof.clone()));
+        let out = txout(
+            Value::Confidential(zero),
+            Nonce::from(pk),
+            script.clone(),
+            Some(zero_proof.clone()),
+        );
         assert!(!crate::is_blinding_carrier(&out));
 
         // With an explicit asset, the commitment is to the unblinded generator.
         let plain = Generator::new_unblinded(&secp, Tag::from(asset.into_inner().0));
         let comm = PedersenCommitment::new(&secp, 0, vbf, plain);
-        let proof = RangeProof::new(&secp, 0, comm, 0, vbf, &[], script.as_bytes(), sk, -1, 0, plain)
-            .unwrap();
-        let mut out = txout(Value::Confidential(comm), Nonce::Null, script.clone(), Some(proof));
+        let proof = RangeProof::new(
+            &secp,
+            0,
+            comm,
+            0,
+            vbf,
+            &[],
+            script.as_bytes(),
+            sk,
+            -1,
+            0,
+            plain,
+        )
+        .unwrap();
+        let mut out = txout(
+            Value::Confidential(comm),
+            Nonce::Null,
+            script.clone(),
+            Some(proof),
+        );
         out.asset = Asset::Explicit(asset);
         assert!(crate::is_blinding_carrier(&out));
 
         // The PSET form reads the same from the PSET's fields.
-        let pset_out = |comm: Option<PedersenCommitment>, proof: Option<RangeProof>| elements::pset::Output {
-            script_pubkey: script.clone(),
-            amount_comm: comm,
-            asset_comm: Some(generator),
-            value_rangeproof: proof.map(Box::new),
-            ..Default::default()
-        };
-        assert!(crate::is_blinding_carrier_output(&pset_out(Some(zero), Some(zero_proof.clone()))));
-        assert!(!crate::is_blinding_carrier_output(&pset_out(Some(five), Some(proved(5, true).1))));
-        assert!(!crate::is_blinding_carrier_output(&pset_out(Some(zero), None)));
+        let pset_out =
+            |comm: Option<PedersenCommitment>, proof: Option<RangeProof>| elements::pset::Output {
+                script_pubkey: script.clone(),
+                amount_comm: comm,
+                asset_comm: Some(generator),
+                value_rangeproof: proof.map(Box::new),
+                ..Default::default()
+            };
+        assert!(crate::is_blinding_carrier_output(&pset_out(
+            Some(zero),
+            Some(zero_proof.clone())
+        )));
+        assert!(!crate::is_blinding_carrier_output(&pset_out(
+            Some(five),
+            Some(proved(5, true).1)
+        )));
+        assert!(!crate::is_blinding_carrier_output(&pset_out(
+            Some(zero),
+            None
+        )));
         assert!(!crate::is_blinding_carrier_output(&pset_out(None, None)));
         let mut with_key = pset_out(Some(zero), Some(zero_proof.clone()));
         with_key.blinding_key = Some(elements::bitcoin::PublicKey::new(pk));

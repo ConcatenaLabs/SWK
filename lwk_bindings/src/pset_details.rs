@@ -288,6 +288,77 @@ mod tests {
         let network = Network::regtest_default();
         let wollet = Wollet::new(&network, &descriptor, None).unwrap();
 
+        {
+            use elements::hashes::Hash;
+            let mut wallet = wollet.inner_wollet().unwrap();
+            let scripts = [lwk_wollet::Chain::External, lwk_wollet::Chain::Internal]
+                .into_iter()
+                .map(|chain| {
+                    let script = wallet.wollet_descriptor().script_pubkey(chain, 0).unwrap();
+                    (
+                        chain,
+                        elements::bitcoin::bip32::ChildNumber::Normal { index: 0 },
+                        script,
+                        None,
+                    )
+                })
+                .collect();
+            let update = lwk_wollet::Update {
+                version: 4,
+                wollet_status: wallet.status(),
+                new_txs: Default::default(),
+                txid_height_new: vec![],
+                txid_height_delete: vec![],
+                timestamps: vec![],
+                scripts_with_blinding_pubkey: scripts,
+                tip: elements::BlockHeader {
+                    version: 0,
+                    prev_blockhash: elements::BlockHash::all_zeros(),
+                    merkle_root: elements::TxMerkleNode::all_zeros(),
+                    time: 0,
+                    height: 0,
+                    ext: Default::default(),
+                    bitcoin_anchor: Some((0, elements::BlockHash::all_zeros())),
+                },
+                unspent: vec![],
+                last_unused: Default::default(),
+            };
+            wallet.apply_update(update).unwrap();
+        }
+        // Record the fixture's funding outputs before reading its inputs.
+        // The on-chain funding output carries its rangeproof even when the PSET
+        // fixture omits `in_utxo_rangeproof` (as `pset_with_input_blind_proofs`
+        // does); pull the funding output's rangeproof from the sibling fixture
+        // when absent on the PSET input.
+        let sibling = Pset::new(include_str!("../test_data/pset_details/pset.base64"))
+            .unwrap()
+            .inner();
+        let mut inner = pset.inner();
+        for (idx, input) in inner.inputs_mut().iter_mut().enumerate() {
+            let mut utxo = input.witness_utxo.clone().unwrap();
+            if utxo.witness.rangeproof.is_none() {
+                utxo.witness.rangeproof = input.in_utxo_rangeproof.clone().or_else(|| {
+                    sibling
+                        .inputs()
+                        .get(idx)
+                        .and_then(|s| s.in_utxo_rangeproof.clone())
+                });
+            }
+            let funding = elements::Transaction {
+                version: 2,
+                lock_time: elements::LockTime::ZERO,
+                input: vec![],
+                output: vec![utxo],
+            };
+            input.previous_txid = funding.txid();
+            input.previous_output_index = 0;
+            wollet
+                .inner_wollet()
+                .unwrap()
+                .apply_transaction(funding)
+                .unwrap();
+        }
+        let pset = Pset::from(inner);
         let details = wollet.pset_details(&pset).unwrap();
         assert_eq!(details.balance().fee(), 254);
         assert_eq!(details.balance().fees_in(&network.policy_asset()), 254);

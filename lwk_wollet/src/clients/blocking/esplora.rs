@@ -32,6 +32,12 @@ pub struct EsploraClient {
 }
 
 impl EsploraClient {
+    /// Avoid encrypting the descriptor when calling the waterfalls endpoint,
+    /// as the asynchronous client's [`asyncr::EsploraClient::avoid_encryption`].
+    pub fn avoid_encryption(&mut self) {
+        self.client.avoid_encryption();
+    }
+
     /// Create a new Esplora client
     pub fn new(url: &str, network: Network) -> Result<Self, Error> {
         Ok(Self {
@@ -109,6 +115,11 @@ impl BlockchainBackend for EsploraClient {
     // https://blockstream.info/liquidtestnet/api/scripthash/b50a2a798d876db54acfa0d8dfdc49154ea8defed37b225ec4c9ec7415358ba3/txs
     fn get_scripts_history(&self, scripts: &[&Script]) -> Result<Vec<Vec<History>>, Error> {
         self.rt.block_on(self.client.get_scripts_history(scripts))
+    }
+
+    fn get_script_history_complete(&self, script: &Script) -> Result<Vec<History>, Error> {
+        self.rt
+            .block_on(self.client.get_script_history_complete(script))
     }
 
     fn capabilities(&self) -> HashSet<Capability> {

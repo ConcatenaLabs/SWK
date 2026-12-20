@@ -111,21 +111,21 @@ mod tx_details;
 #[cfg(feature = "prices")]
 mod pos;
 
-mod pset_create;
 #[cfg(feature = "adaptor")]
 pub mod adaptor;
 #[cfg(feature = "openamp")]
-pub mod openamp;
-#[cfg(feature = "openamp")]
-pub mod swap_htlc;
-#[cfg(feature = "openamp")]
 pub mod gated_order;
+#[cfg(feature = "openamp")]
+pub mod openamp;
+mod pset_create;
 #[cfg(feature = "registry")]
 pub mod registry;
 #[cfg(feature = "sequentia")]
 mod seqdex_htlc;
 #[cfg(feature = "sequentia")]
 mod seqob_covenant;
+#[cfg(feature = "openamp")]
+pub mod swap_htlc;
 // SEQUENTIA staking pools: build a delegation record, and (the part a descriptor
 // wallet cannot do on its own) spend one to re-point or leave a pool.
 #[cfg(feature = "sequentia")]
@@ -139,6 +139,8 @@ pub mod sequentia_stake_records;
 // convert. Pure; the light wallets share this rather than each inventing one.
 #[cfg(feature = "sequentia")]
 pub mod staking_rewards;
+// The wallet's staking key, tracked as part of the wallet.
+pub mod staking_key;
 // SEQUENTIA coinjoin: sign the coordinator's round transaction for our own inputs.
 #[cfg(feature = "sequentia")]
 mod coinjoin;
@@ -159,6 +161,10 @@ mod wollet;
 #[cfg(feature = "prices")]
 pub mod prices;
 
+#[cfg(feature = "adaptor")]
+pub use crate::adaptor::{
+    adaptor_complete, adaptor_extract, adaptor_sign, adaptor_verify, PRESIG_LEN, SIG_LEN,
+};
 pub use crate::clients::electrum_url::ElectrumUrl;
 pub use crate::clients::{Capability, History};
 pub use crate::contract::{asset_ids, issuance_ids, Contract, Entity};
@@ -169,13 +175,6 @@ pub use crate::model::{
     AddressResult, ExternalUtxo, IssuanceDetails, Recipient, UnvalidatedRecipient, WalletTx,
     WalletTxOut,
 };
-pub use crate::pegin::fed_peg_script;
-#[cfg(feature = "adaptor")]
-pub use crate::adaptor::{
-    adaptor_complete, adaptor_extract, adaptor_sign, adaptor_verify, PRESIG_LEN, SIG_LEN,
-};
-#[cfg(feature = "registry")]
-pub use crate::registry::RegistryAssetData;
 #[cfg(feature = "openamp")]
 pub use crate::openamp::{
     compute_aid, decode_enclave_spend, enclave_sighash, prevouts_to_txouts, tagged_hash,
@@ -183,12 +182,27 @@ pub use crate::openamp::{
     EnclaveSpendEffects, OpenampClient, OpenampUser, ToSign, TransferDraft, TransferResult,
     TAG_CHALLENGE, TAG_DOCUMENT,
 };
+pub use crate::pegin::fed_peg_script;
+#[cfg(feature = "registry")]
+pub use crate::registry::RegistryAssetData;
 pub use crate::tx_details::{TxDetails, TxOpt, TxOutDetails, TxsOpt};
 pub use crate::wollet::DirectoryIdHash;
 
 // Re-export store types from lwk_common
-pub use crate::tx_builder::{
-    data_output_script, BuiltTx, TxBuilder, WolletTxBuilder, MAX_DATA_OUTPUT_BYTES,
+#[cfg(feature = "sequentia")]
+pub use crate::coinjoin::{sign_coinjoin_inputs, CoinjoinInput};
+#[cfg(feature = "sequentia")]
+pub use crate::seqdex_htlc::{
+    build_claim_tx, build_htlc_redeem_script, build_refund_tx, generate_swap_secret,
+    pubkey_for_secret, secret_from_hex, SeqHtlcSpend, SwapSecret,
+};
+#[cfg(feature = "sequentia")]
+pub use crate::seqdex_swap::{SeqdexSwapRequest, SeqdexSwapRequestOpts, SeqdexUnblindedInput};
+#[cfg(feature = "sequentia")]
+pub use crate::seqob_covenant::{
+    build_covenant_fill_tx, build_covenant_refund_tx, covenant_secret_from_hex,
+    maker_payout_program, CovenantFillPlan, CovenantInput, CovenantRefundInput, CovenantRefundPlan,
+    FillCredit, FillRemainder, TakerFundingInput,
 };
 #[cfg(feature = "sequentia")]
 pub use crate::sequentia_delegation::{
@@ -197,11 +211,20 @@ pub use crate::sequentia_delegation::{
 };
 #[cfg(feature = "sequentia")]
 pub use crate::sequentia_stake_records::{
-    build_record_create_tx, build_unbond_claim_tx, build_unbond_tx, parse_stake_script,
-    parse_unbond_script, pos_records_v2_height, sequentia_unbond_script, sign_stake_record_input,
-    stake_record_sighash, ParsedStakeScript, RecordCreatePlan, StakeOutput, StakeRecordSigning,
-    UnbondClaimPlan, UnbondPlan, UnbondingOutput, SEQUENTIA_TESTNET_POS_RECORDS_V2_HEIGHT,
+    build_record_create_tx, build_unbond_claim_tx, build_unbond_tx, check_statement_genesis,
+    parse_record_statement, parse_stake_script, parse_unbond_script, pos_records_v2_height,
+    record_statement_expiry, record_statement_hash, sequentia_unbond_script, sign_key_coin_input,
+    sign_stake_record_input, stake_record_sighash, ParsedStakeScript, RecordCreatePlan,
+    StakeOutput, StakeRecordSigning, UnbondClaimPlan, UnbondPlan, UnbondingOutput,
+    RECORD_STATEMENT_EXPIRY_BLOCKS, RECORD_STATEMENT_MAX_EXPIRY,
+    RECORD_STATEMENT_MAX_EXPIRY_BLOCKS, RECORD_STATEMENT_MAX_VOUT,
+    RECORD_STATEMENT_THIRD_PARTY_EXPIRY_BLOCKS, SEQUENTIA_TESTNET_POS_RECORDS_V2_HEIGHT,
 };
+pub use crate::signing_scope::{
+    strip_key_origins, RelativeLock, ScopeIssuance, ScopeOutput, ScopeRefusal, SignedCoin,
+    SigningScope,
+};
+pub use crate::staking_key::{StakingKeyCoin, STAKING_KEY_PATH, STAKING_KEY_WILDCARD_INDEX};
 #[cfg(feature = "sequentia")]
 pub use crate::staking_rewards::{
     attribute_rewards, batches, decide, AutoConvertSettings, ConvertTarget, Decision, OwnedOutput,
@@ -210,25 +233,9 @@ pub use crate::staking_rewards::{
 };
 #[cfg(feature = "sequentia")]
 pub use crate::tx_builder::sequentia_stake_script;
-#[cfg(feature = "sequentia")]
-pub use crate::seqdex_htlc::{
-    build_claim_tx, build_htlc_redeem_script, build_refund_tx, generate_swap_secret,
-    pubkey_for_secret, secret_from_hex, SeqHtlcSpend, SwapSecret,
+pub use crate::tx_builder::{
+    data_output_script, BuiltTx, TxBuilder, WolletTxBuilder, MAX_DATA_OUTPUT_BYTES,
 };
-#[cfg(feature = "sequentia")]
-pub use crate::seqob_covenant::{
-    build_covenant_fill_tx, build_covenant_refund_tx, covenant_secret_from_hex,
-    maker_payout_program, CovenantFillPlan, CovenantInput, CovenantRefundInput, CovenantRefundPlan,
-    FillCredit, FillRemainder, TakerFundingInput,
-};
-pub use crate::signing_scope::{
-    strip_key_origins, RelativeLock, ScopeIssuance, ScopeOutput, ScopeRefusal, SignedCoin,
-    SigningScope,
-};
-#[cfg(feature = "sequentia")]
-pub use crate::seqdex_swap::{SeqdexSwapRequest, SeqdexSwapRequestOpts, SeqdexUnblindedInput};
-#[cfg(feature = "sequentia")]
-pub use crate::coinjoin::{sign_coinjoin_inputs, CoinjoinInput};
 pub use crate::update::{DownloadTxResult, Update};
 pub use crate::util::EC;
 pub use crate::wollet::{Tip, Wollet, WolletBuilder};
