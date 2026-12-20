@@ -598,6 +598,11 @@ transactions, a token beyond loopback),
 and the `paylock` command for every step. Its `README.md` says how to run it
 and its regtest proof.
 
+The service checks the claim against the finalized height from `getposfinality`.
+When the node reports `posfinal`, that height requires a standing anchor,
+no unresolved conflict and an operational chain. A claim block reporting
+`posfinal` also needs its own proof and the same three checks.
+
 ## `lwk_contracts`
 
 A crate of this fork: the contract engine for templates written with

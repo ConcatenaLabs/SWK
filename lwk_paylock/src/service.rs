@@ -2322,7 +2322,7 @@ pub fn tick_with(
     let finalized = seq.finalized_height()?;
     let mut pooled = None;
     for (i, c) in job.claims.iter().enumerate() {
-        let Some((tx, status)) = seq.tx(&c.txid())? else {
+        let Some((tx, status, proof)) = seq.tx_with_finality(&c.txid())? else {
             continue;
         };
         match status {
@@ -2330,7 +2330,7 @@ pub fn tick_with(
                 job.mined_at = Some(h);
                 job.tier = i;
                 note_proven(btc, job, &tx)?;
-                if h <= finalized {
+                if h <= finalized && proof != Some(false) {
                     // Final: shown at once. Watched until the payment's block and the
                     // claim's anchor are buried.
                     let anchor = seq.at(h)?.anchor_height;
