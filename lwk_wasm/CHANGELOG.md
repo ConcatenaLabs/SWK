@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+* `Signer.sign()` and `SecretKey.sign()` sign with `default` and `all` only, and refuse a PSET that asks for another hash type.
+  * To sign `single`, `all|anyonecanpay` or `single|anyonecanpay` (a PSET from `TxBuilder.liquidexMake()`), name it: `signer.signOwn(wollet, pset, ["single|anyonecanpay"])`.
+
 ## 0.18.0
 
 * deprecated `PsetBalance::fee()`, replacement `PsetBalance::fees()` and `PsetBalance::fees_in(asset_id)` ([ELIP-0204](https://github.com/ElementsProject/ELIPs/blob/main/elip-0204.mediawiki)).

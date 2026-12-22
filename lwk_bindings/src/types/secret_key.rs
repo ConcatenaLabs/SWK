@@ -54,7 +54,7 @@ impl SecretKey {
     /// `witness_utxo`, and whose script commits to the key (its P2WPKH or P2SH-P2WPKH, or a
     /// P2WSH, P2SH-P2WSH or legacy P2SH whose script holds it). This knows no wallet: it signs
     /// such an input whatever a wallet's reading made of it. An app that shows a reading signs
-    /// with `sign_inputs`.
+    /// with `sign_inputs`, which also takes the hash types to allow: this signs `all` only.
     pub fn sign(&self, pset: &Pset) -> Result<Arc<Pset>, LwkError> {
         let mut pset = pset.inner();
         lwk_signer::sign_with_seckey(self.inner, &mut pset)?;

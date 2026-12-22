@@ -1052,6 +1052,9 @@ impl TxBuilder {
 
     /// Set data to create a PSET from which you
     /// can create a LiquiDEX proposal
+    ///
+    /// The PSET asks for a `single|anyonecanpay` signature, which a software signer signs only when the caller
+    /// lists that type: `SwSigner::sign_filtered` or `AnySigner::sign_allowing`.
     pub fn liquidex_make(
         mut self,
         utxo: OutPoint,

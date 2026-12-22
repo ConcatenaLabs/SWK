@@ -24,7 +24,7 @@ signs an input when its key is listed in the input's key origins (`bip32_derivat
 has a `witness_utxo`, and that output's script commits to the key: the key's P2WPKH or
 P2SH-P2WPKH, or a P2WSH, P2SH-P2WSH or legacy P2SH whose script holds the key. A listed key under
 bare P2PKH or P2PK, or under any other script, is left unsigned. It refuses the hash types the
-software signer refuses (`none` in any combination, and `single` with no output at its index).
+software signer refuses (below).
 
 ### What the reading cannot know
 
@@ -64,6 +64,17 @@ The scoped calls, by binding:
 * Python, Kotlin, Swift and Go: `Wollet.own_inputs` names the inputs of a transaction the wallet
   built, and `Signer.sign_inputs` or `SecretKey.sign_inputs` signs only those. These bindings
   have no reading that names the inputs to sign of a PSET built by anyone else.
+
+### Hash types
+
+The PSET names the hash type of each signature. `Signer.sign` and `SecretKey.sign` sign `default`
+and `all` only, which cover every input and output; when an input they would sign asks for any
+other type they refuse, and sign nothing. `single` and `anyonecanpay` leave the rest of the
+transaction to whoever holds the PSET, so a caller that needs one names it in the calls above
+(`allow_sighash`, `allowed`), in Rust also in `AnySigner::sign_allowing`, and on the command line
+with `signer sign --allow-sighash`. A [LiquiDEX](liquidex.md) maker does. `none` in any
+combination, `single` with no output at its index, and a type with the rangeproof flag are never
+signed.
 
 The balance can be shown to the user or validated against the `Signer` expectations.
 

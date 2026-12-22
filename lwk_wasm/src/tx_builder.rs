@@ -317,6 +317,9 @@ impl TxBuilder {
 
     /// Set data to create a PSET from which you
     /// can create a LiquiDEX proposal
+    ///
+    /// The PSET asks for a `single|anyonecanpay` signature, which `Signer` signs only when the caller
+    /// lists that type: `signOwn(wollet, pset, ["single|anyonecanpay"])`.
     #[wasm_bindgen(js_name = liquidexMake)]
     pub fn liquidex_make(
         self,

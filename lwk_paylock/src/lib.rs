@@ -177,6 +177,12 @@ pub enum TxStatus {
 pub struct SeqChain {
     /// The node's RPC.
     pub rpc: Rpc,
+    /// Whether an answer without `posfinal` is read by the finalized height alone. Off
+    /// ([`SeqChain::new`]), such an answer shows nothing final: an older node, or a proxy
+    /// that drops the field, would otherwise skip every check that comes with it. On, for a
+    /// chain below the height its finality proofs start at, whose node has none to report.
+    /// It never loosens the reading of an answer that has the field.
+    pub allow_unreported_finality: bool,
 }
 
 fn chain_allows_finality(v: &Value) -> bool {
@@ -185,9 +191,25 @@ fn chain_allows_finality(v: &Value) -> bool {
         && v["chain_operational"].as_bool() == Some(true)
 }
 
-fn finalized_height_from(v: &Value) -> u32 {
-    // An unproved tip can still report a finalized ancestor.
-    if v.get("posfinal").is_some() && !chain_allows_finality(v) {
+/// What a block's header says of its finality.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Finality {
+    /// Proved final, on a chain in order.
+    Proved,
+    /// Reported, and not final.
+    NotProved,
+    /// Not reported: the answer has no `posfinal`.
+    Unreported,
+}
+
+fn finalized_height_from(v: &Value, allow_unreported: bool) -> u32 {
+    let readable = match &v["posfinal"] {
+        Value::Null => allow_unreported,
+        // An unproved tip can still report a finalized ancestor.
+        Value::Bool(_) => chain_allows_finality(v),
+        _ => false,
+    };
+    if !readable {
         return 0;
     }
     v.get("finalized_height")
@@ -196,17 +218,28 @@ fn finalized_height_from(v: &Value) -> u32 {
         .max(0) as u32
 }
 
-// Legacy claims use the finalized height alone. An explicit proof must
-// belong to the block containing the claim.
-fn explicit_finality(h: &Value) -> Option<bool> {
-    (!h["posfinal"].is_null()).then(|| {
-        h["posfinal"].as_bool() == Some(true)
-            && chain_allows_finality(h)
-            && h["anchordepth"].as_i64().is_some_and(|d| d >= 1)
-    })
+// The proof must belong to the block containing the claim.
+fn block_finality(h: &Value) -> Finality {
+    let proved = h["posfinal"].as_bool() == Some(true)
+        && chain_allows_finality(h)
+        && h["anchordepth"].as_i64().is_some_and(|d| d >= 1);
+    match &h["posfinal"] {
+        Value::Null => Finality::Unreported,
+        _ if proved => Finality::Proved,
+        _ => Finality::NotProved,
+    }
 }
 
 impl SeqChain {
+    /// The reads over `rpc`, taking nothing as final that the node does not report as
+    /// proved ([`SeqChain::allow_unreported_finality`] off).
+    pub fn new(rpc: Rpc) -> Self {
+        SeqChain {
+            rpc,
+            allow_unreported_finality: false,
+        }
+    }
+
     /// The active chain's height.
     pub fn height(&self) -> Result<u32, Error> {
         let v = self.rpc.call("getblockcount", json!([]))?;
@@ -274,7 +307,7 @@ impl SeqChain {
     fn tx_with_finality(
         &self,
         txid: &Txid,
-    ) -> Result<Option<(Transaction, TxStatus, Option<bool>)>, Error> {
+    ) -> Result<Option<(Transaction, TxStatus, Finality)>, Error> {
         match self
             .rpc
             .call("getrawtransaction", json!([txid.to_string(), true]))
@@ -285,22 +318,19 @@ impl SeqChain {
                     .and_then(Value::as_str)
                     .ok_or_else(|| err("hex"))?;
                 let tx: Transaction = deserialize(&hex_decode(hex)?).map_err(err)?;
-                let (status, proof) = match v.get("blockhash").and_then(Value::as_str) {
-                    None => (TxStatus::Pooled, None),
+                let (status, finality) = match v.get("blockhash").and_then(Value::as_str) {
+                    None => (TxStatus::Pooled, Finality::NotProved),
                     Some(bh) => {
                         let h = self.rpc.call("getblockheader", json!([bh, true]))?;
                         let conf = h.get("confirmations").and_then(Value::as_i64).unwrap_or(-1);
                         if conf < 1 {
-                            (TxStatus::Unknown, None)
+                            (TxStatus::Unknown, Finality::NotProved)
                         } else {
-                            (
-                                TxStatus::Mined(u32_of(&h, "height")?),
-                                explicit_finality(&h),
-                            )
+                            (TxStatus::Mined(u32_of(&h, "height")?), block_finality(&h))
                         }
                     }
                 };
-                Ok(Some((tx, status, proof)))
+                Ok(Some((tx, status, finality)))
             }
             Err(RpcError::Rpc { code: -5, .. }) => Ok(None),
             Err(e) => Err(e.into()),
@@ -405,10 +435,11 @@ impl SeqChain {
         })
     }
 
-    /// The highest height the node holds final (`getposfinality`).
+    /// The highest height the node holds final (`getposfinality`); 0 when the answer does
+    /// not report `posfinal`, unless [`SeqChain::allow_unreported_finality`].
     pub fn finalized_height(&self) -> Result<u32, Error> {
         let v = self.rpc.call("getposfinality", json!([]))?;
-        Ok(finalized_height_from(&v))
+        Ok(finalized_height_from(&v, self.allow_unreported_finality))
     }
 
     /// Submits a transaction. A transaction the node already pools under the same id
@@ -2287,8 +2318,33 @@ mod tests {
     use super::*;
 
     #[test]
-    fn finalized_height_requires_a_standing_operational_chain_after_activation() {
-        assert_eq!(finalized_height_from(&json!({"finalized_height": 42})), 42);
+    fn finalized_height_without_posfinal_is_read_only_when_allowed() {
+        // Absent, or null, whatever else the answer says.
+        for v in [
+            json!({"finalized_height": 42}),
+            json!({"finalized_height": 42, "posfinal": null}),
+            json!({"finalized_height": 42, "poscertified": true, "anchorstatus": "standing",
+                "unresolvedconflict": false, "chain_operational": true}),
+        ] {
+            assert_eq!(finalized_height_from(&v, false), 0, "{v}");
+            assert_eq!(finalized_height_from(&v, true), 42, "{v}");
+        }
+        // The setting loosens nothing once the field is there.
+        for v in [
+            json!({"finalized_height": 42, "posfinal": true}),
+            json!({"finalized_height": 42, "posfinal": "true", "anchorstatus": "standing",
+                "unresolvedconflict": false, "chain_operational": true}),
+            json!({"finalized_height": 42, "posfinal": true, "anchorstatus": "standing",
+                "unresolvedconflict": true, "chain_operational": true}),
+        ] {
+            assert_eq!(finalized_height_from(&v, false), 0, "{v}");
+            assert_eq!(finalized_height_from(&v, true), 0, "{v}");
+        }
+    }
+
+    #[test]
+    fn finalized_height_requires_a_standing_operational_chain() {
+        let finalized_height_from = |v: &Value| finalized_height_from(v, false);
         let mut tip = json!({
             "finalized_height": 500, "posfinal": false, "anchorstatus": "standing",
             "unresolvedconflict": false, "chain_operational": true
@@ -2316,25 +2372,31 @@ mod tests {
     }
 
     #[test]
-    fn explicit_finality_checks_the_claim_header() {
-        assert_eq!(explicit_finality(&json!({"poscertified": true})), None);
+    fn block_finality_checks_the_claim_header() {
+        use Finality::{NotProved, Proved, Unreported};
+        for h in [
+            json!({"poscertified": true}),
+            json!({"posfinal": null, "anchordepth": 1}),
+        ] {
+            assert_eq!(block_finality(&h), Unreported, "{h}");
+        }
         let mut h = json!({
             "poscertified": false, "posfinal": true, "anchorstatus": "standing",
             "unresolvedconflict": false, "chain_operational": true
         });
-        assert_eq!(explicit_finality(&h), Some(false));
+        assert_eq!(block_finality(&h), NotProved);
         for depth in [json!(-1), json!(0), json!("x")] {
             h["anchordepth"] = depth;
-            assert_eq!(explicit_finality(&h), Some(false));
+            assert_eq!(block_finality(&h), NotProved);
         }
         h["anchordepth"] = json!(1);
-        assert_eq!(explicit_finality(&h), Some(true));
+        assert_eq!(block_finality(&h), Proved);
         h["poscertified"] = json!(true);
         h["posfinal"] = json!(false);
-        assert_eq!(explicit_finality(&h), Some(false));
+        assert_eq!(block_finality(&h), NotProved);
         h["posfinal"] = json!(true);
         h["unresolvedconflict"] = Value::Null;
-        assert_eq!(explicit_finality(&h), Some(false));
+        assert_eq!(block_finality(&h), NotProved);
     }
 
     #[test]

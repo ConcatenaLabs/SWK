@@ -666,7 +666,11 @@ fn test_liquidex() {
     let pset = get_str(&result, "pset");
     let pset_unsigned: PartiallySignedTransaction = pset.parse().unwrap();
 
-    let r = sh(&format!("{cli} signer sign --signer s1 --pset {pset}"));
+    // The maker signs `single|anyonecanpay`, which has to be allowed by name
+    sh_err(&format!("{cli} signer sign --signer s1 --pset {pset}"));
+    let r = sh(&format!(
+        "{cli} signer sign --signer s1 --pset {pset} --allow-sighash 'single|anyonecanpay'"
+    ));
     let pset = r.get("pset").unwrap().as_str().unwrap();
     let pset_signed: PartiallySignedTransaction = pset.parse().unwrap();
     assert_ne!(pset_signed, pset_unsigned);

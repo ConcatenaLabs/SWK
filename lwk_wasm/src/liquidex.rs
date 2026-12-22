@@ -195,7 +195,10 @@ mod tests {
             .finish(&wollet)
             .unwrap();
 
-        let signed_pset_maker = signer.sign(pset_maker).unwrap();
+        assert!(signer.sign(pset_maker.clone()).is_err());
+        let signed_pset_maker = signer
+            .sign_own(&wollet, pset_maker, vec!["single|anyonecanpay".to_string()])
+            .unwrap();
 
         // TODO How do lwk_wasm users securely extract amounts and assets from the proposal?
         let proposal = UnvalidatedLiquidexProposal::from_pset(signed_pset_maker).unwrap();

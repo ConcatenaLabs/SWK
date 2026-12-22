@@ -333,6 +333,7 @@ mod tests {
 
     // Claim and refund keys MUST differ (distinct derivation paths) so one leaked key
     // can never unlock both HTLC branches.
+    #[cfg(any(feature = "btc-blocking", feature = "btc-async"))]
     #[test]
     fn claim_key_distinct_from_refund_key() {
         use crate::btc::addr::ChainAddressParams;

@@ -242,6 +242,12 @@ pub struct SignerSign {
 
     /// The PSET in base64
     pub pset: String,
+
+    /// The hash types a software signer may sign with besides `all`: `single`,
+    /// `all|anyonecanpay`, `single|anyonecanpay` (which a LiquiDEX maker's PSET asks for).
+    /// Such a signature leaves part of the transaction free to change. None by default.
+    #[serde(default)]
+    pub allow_sighash: Vec<String>,
 }
 
 /// Request to broadcast a transaction

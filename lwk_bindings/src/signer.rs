@@ -96,7 +96,9 @@ impl Signer {
         Ok(Arc::new(Self { inner }))
     }
 
-    /// Sign the given `pset`
+    /// Sign the given `pset`, with the hash type `all` (or `default`) only: a PSET that asks for
+    /// any other is refused, signing nothing. To sign `single`, `all|anyonecanpay` or
+    /// `single|anyonecanpay`, name it in `sign_inputs`.
     ///
     /// Note from an API perspective it would be better to consume the `pset` parameter so it would
     /// be clear the signed PSET is the returned one, but it's not possible with uniffi bindings

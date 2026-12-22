@@ -737,9 +737,13 @@ and the `paylock` command for every step. Its `README.md` says how to run it
 and its regtest proof.
 
 The service checks the claim against the finalized height from `getposfinality`.
-When the node reports `posfinal`, that height requires a standing anchor,
-no unresolved conflict and an operational chain. A claim block reporting
-`posfinal` also needs its own proof and the same three checks.
+That height counts only when the answer reports `posfinal`, a standing anchor,
+no unresolved conflict and an operational chain. The claim's block needs its own
+proof (`posfinal` true), the same three checks and an anchor at least one block deep.
+An answer without `posfinal` shows nothing final, and the claim stays `mined`.
+`paylock serve --allow-unreported-finality` (`SeqChain::allow_unreported_finality`)
+reads the finalized height alone where the field is missing: it is for a chain below
+the height its finality proofs start at, and it is logged at start.
 
 ## `lwk_contracts`
 
@@ -837,7 +841,9 @@ The fork is not published to npm; consumers build `pkg/` with `wasm-pack`.
   the application to word. `Signer.signScoped(wollet, pset, allowSighash, digest)` reads it
   again, signs only those coins when the reading gives `digest`, and returns it with no key
   origin. `Signer.signOwn(wollet, pset, allowSighash)` signs a PSET the wallet built itself,
-  for its own unspent coins only. Every signer refuses `none`, and `single` with no output at
+  for its own unspent coins only. `Signer.sign` and `SecretKey.sign` sign `default` and
+  `all` only; `single` and `anyonecanpay` are signed where the caller names them
+  (`allowSighash`). Every signer refuses `none`, and `single` with no output at
   its index (`SwSigner::sign_filtered`); a builder whose script needs such a signature
   computes the signature hash itself and signs it with a key from `SwSigner::derive_xprv`.
 - `src/tapscript.rs`: `tapscriptSighash(...)`, the same signature hash without a

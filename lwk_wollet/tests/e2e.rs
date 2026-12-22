@@ -2710,7 +2710,12 @@ fn liquidex<C: BlockchainBackend>(
     assert_eq!(from_details_send, -(sats_send as i64)); // ANCHOR: ignore
     assert_eq!(from_details_recv, sats_recv as i64); // ANCHOR: ignore
 
-    wallet_maker.sign(signer_maker, &mut pset);
+    // The maker signs its own input and output only, a hash type it has to allow by value
+    let single_anyonecanpay = elements::EcdsaSighashType::SinglePlusAnyoneCanPay.as_u32();
+    let sigs = signer_maker
+        .sign_allowing(&mut pset, &[single_anyonecanpay])
+        .unwrap();
+    assert!(sigs > 0); // ANCHOR: ignore
     let proposal = LiquidexProposal::from_pset(&pset).unwrap();
     // ANCHOR_END: liquidex_make
 
@@ -3485,10 +3490,12 @@ fn test_finalize_diff_sighashes() {
     // Signer 2 signs with a different sighash ("single | anyonecanpay")
     let input = &mut pset.inputs_mut()[0];
     use elements::{pset::PsbtSighashType, EcdsaSighashType};
-    input.sighash_type = Some(PsbtSighashType::from_u32(
-        EcdsaSighashType::SinglePlusAnyoneCanPay.as_u32(),
-    ));
-    let sigs = s2.sign(&mut pset).unwrap();
+    let single_anyonecanpay = EcdsaSighashType::SinglePlusAnyoneCanPay.as_u32();
+    input.sighash_type = Some(PsbtSighashType::from_u32(single_anyonecanpay));
+    assert!(s2.sign(&mut pset).is_err(), "not signed unless allowed");
+    let sigs = s2
+        .sign_filtered(&mut pset, None, Some(&[single_anyonecanpay]))
+        .unwrap();
     assert!(sigs > 0);
 
     let tx = wallet.wollet.finalize(&mut pset).unwrap();

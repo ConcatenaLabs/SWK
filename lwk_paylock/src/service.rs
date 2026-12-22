@@ -109,7 +109,7 @@ use serde_json::{json, Value};
 pub use crate::CANCEL_KEEP_BLOCKS;
 use crate::{
     http, outpoint, prove_claim, proven_payment, refused_for_weight, script_key, Accept, Advance,
-    BlockCache, BtcChain, Candidate, Capacity, Completion, Error, Floors, Found, Passed,
+    BlockCache, BtcChain, Candidate, Capacity, Completion, Error, Finality, Floors, Found, Passed,
     PaymentScan, Refusal, Retry, SeqChain, Settled, TxStatus,
 };
 
@@ -2322,7 +2322,7 @@ pub fn tick_with(
     let finalized = seq.finalized_height()?;
     let mut pooled = None;
     for (i, c) in job.claims.iter().enumerate() {
-        let Some((tx, status, proof)) = seq.tx_with_finality(&c.txid())? else {
+        let Some((tx, status, finality)) = seq.tx_with_finality(&c.txid())? else {
             continue;
         };
         match status {
@@ -2330,7 +2330,12 @@ pub fn tick_with(
                 job.mined_at = Some(h);
                 job.tier = i;
                 note_proven(btc, job, &tx)?;
-                if h <= finalized && proof != Some(false) {
+                let proved = match finality {
+                    Finality::Proved => true,
+                    Finality::NotProved => false,
+                    Finality::Unreported => seq.allow_unreported_finality,
+                };
+                if h <= finalized && proved {
                     // Final: shown at once. Watched until the payment's block and the
                     // claim's anchor are buried.
                     let anchor = seq.at(h)?.anchor_height;
@@ -2347,7 +2352,15 @@ pub fn tick_with(
                     job.state = State::Mined;
                     job.decided_at = None;
                     job.buried = false;
-                    job.note = format!("the claim {} is mined at {h}, not final yet", tx.txid());
+                    job.note = if finality == Finality::Unreported && !seq.allow_unreported_finality
+                    {
+                        format!(
+                            "the claim {} is mined at {h}; the node does not report whether its block is final (no posfinal)",
+                            tx.txid()
+                        )
+                    } else {
+                        format!("the claim {} is mined at {h}, not final yet", tx.txid())
+                    };
                 }
                 return Ok(());
             }

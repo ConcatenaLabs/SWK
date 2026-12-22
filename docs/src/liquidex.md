@@ -32,7 +32,8 @@ A `LiquidexProposal` represents a swap offer. It comes in two states:
 
 ## Creating a Swap Proposal (Maker)
 
-The maker creates a swap proposal by building a transaction with `liquidex_make()`, signing it, and converting it to a proposal:
+The maker creates a swap proposal by building a transaction with `liquidex_make()`, signing it, and converting it to a proposal.
+The maker's signature covers only its own input and output, so that the taker can add the rest: its hash type is `single|anyonecanpay`, which a software signer makes only when asked by name.
 
 <custom-tabs category="lang">
 <div slot="title">Rust</div>

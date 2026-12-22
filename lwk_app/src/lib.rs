@@ -719,7 +719,14 @@ fn inner_method_handler(request: Request, state: Arc<Mutex<State>>) -> Result<Re
 
             let mut pset = PartiallySignedTransaction::from_str(&r.pset)?;
 
-            signer.sign(&mut pset)?;
+            let allowed = r
+                .allow_sighash
+                .iter()
+                .map(|n| lwk_common::allowed_sighash_from_name(n))
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| Error::Generic(e.to_string()))?;
+
+            signer.sign_allowing(&mut pset, &allowed)?;
 
             // TODO we may want to return other details such as if signatures have been added
 
