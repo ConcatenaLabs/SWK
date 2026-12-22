@@ -338,6 +338,12 @@ pub enum SignerCommand {
 
         #[arg(long)]
         pset: String,
+
+        /// A hash type to sign with besides `all`, if the PSET asks for it: `single`,
+        /// `all|anyonecanpay` or `single|anyonecanpay` (needed for `liquidex make`).
+        /// Can be repeated. Such a signature leaves part of the transaction free to change
+        #[arg(long)]
+        allow_sighash: Vec<String>,
     },
 
     ///  Prints a singlesig descriptor using this signer key

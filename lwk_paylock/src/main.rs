@@ -21,6 +21,7 @@
 //!                    [--fee-pot | --fee-coin TXID:VOUT [--change SPK] [--wallet-signed HEX]]
 //! paylock serve      --data DIR --listen HOST:PORT [--interval SECS] [--token-file F] [--max-jobs N]
 //!                    [--jobs-per-client 50] [--watch-depth 6] [--watch-every 30]
+//!                    [--allow-unreported-finality]
 //! ```
 //!
 //! `T` is a terms file, or the terms' JSON itself.
@@ -33,6 +34,10 @@
 //! fee in an asset the node does not accept. With `--fee-coin`, `sign-claim` first answers
 //! the unsigned `templates`; the buyer's wallet signs the coin's input of each, and the
 //! same command with `--wallet-signed` adds the claim's own signature.
+//!
+//! `serve` takes a claim as final only when the node reports it proved (`posfinal`).
+//! `--allow-unreported-finality` is for a chain below the height its finality proofs start
+//! at: there, where the node leaves the field out, the finalized height alone decides.
 
 use std::collections::HashMap;
 use std::process::ExitCode;
@@ -61,7 +66,11 @@ fn parse(args: &[String]) -> Result<Args, Error> {
         let k = args[i]
             .strip_prefix("--")
             .ok_or_else(|| Error(format!("unexpected argument {}", args[i])))?;
-        if k == "send" || k == "despite-payment" || k == "fee-pot" {
+        if k == "send"
+            || k == "despite-payment"
+            || k == "fee-pot"
+            || k == "allow-unreported-finality"
+        {
             m.insert(k.to_string(), "1".to_string());
             i += 1;
             continue;
@@ -113,7 +122,7 @@ fn rpc_with(prefix: &str, timeout: Duration) -> Result<Rpc, Error> {
 }
 
 fn seq() -> Result<SeqChain, Error> {
-    Ok(SeqChain { rpc: rpc("SEQ")? })
+    Ok(SeqChain::new(rpc("SEQ")?))
 }
 
 fn btc() -> Result<BtcChain, Error> {
@@ -669,23 +678,27 @@ fn run(cmd: &str, a: &Args) -> Result<Value, Error> {
             // round; the cancel thread and intake give up after 3 s, so no send holds a
             // cancel back and no check holds intake for long.
             let (t, tc) = (Duration::from_secs(15), Duration::from_secs(3));
+            let allow_unreported_finality = a.contains_key("allow-unreported-finality");
+            if allow_unreported_finality {
+                eprintln!("paylock: --allow-unreported-finality: where the Sequentia node does not report posfinal, a claim is taken as final by the finalized height alone");
+            }
+            let seq_with = |timeout| -> Result<SeqChain, Error> {
+                Ok(SeqChain {
+                    rpc: rpc_with("SEQ", timeout)?,
+                    allow_unreported_finality,
+                })
+            };
             service::serve(
                 service::Clients {
-                    seq: SeqChain {
-                        rpc: rpc_with("SEQ", t)?,
-                    },
+                    seq: seq_with(t)?,
                     btc: BtcChain {
                         rpc: rpc_with("BTC", t)?,
                     },
-                    seq_cancels: SeqChain {
-                        rpc: rpc_with("SEQ", tc)?,
-                    },
+                    seq_cancels: seq_with(tc)?,
                     btc_cancels: BtcChain {
                         rpc: rpc_with("BTC", tc)?,
                     },
-                    seq_intake: SeqChain {
-                        rpc: rpc_with("SEQ", tc)?,
-                    },
+                    seq_intake: seq_with(tc)?,
                     btc_intake: BtcChain {
                         rpc: rpc_with("BTC", tc)?,
                     },

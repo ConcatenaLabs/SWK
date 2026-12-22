@@ -616,7 +616,11 @@ fn swap(
         .unwrap()
         .finish(&maker.wollet)
         .unwrap();
-    maker.signer.sign(&mut make).unwrap();
+    let single_anyonecanpay = elements::EcdsaSighashType::SinglePlusAnyoneCanPay.as_u32();
+    maker
+        .signer
+        .sign_filtered(&mut make, None, Some(&[single_anyonecanpay]))
+        .unwrap();
     let proposal = LiquidexProposal::from_pset(&make)
         .unwrap()
         .insecure_validate()

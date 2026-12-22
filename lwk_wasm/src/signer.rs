@@ -76,7 +76,9 @@ impl Signer {
             .map(|t| t.as_str().to_string())
     }
 
-    /// Sign and consume the given PSET, returning the signed one
+    /// Sign and consume the given PSET, returning the signed one. Signs with the hash type `all`
+    /// (or `default`) only: a PSET that asks for any other is refused, signing nothing. To sign
+    /// `single`, `all|anyonecanpay` or `single|anyonecanpay`, name it in `signOwn` or `signScoped`.
     pub fn sign(&self, pset: Pset) -> Result<Pset, Error> {
         let mut pset: PartiallySignedTransaction = pset.into();
         let added = lwk_common::Signer::sign(&self.inner, &mut pset)?;

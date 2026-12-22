@@ -133,7 +133,12 @@ func main() {
 		panic("expected sighash 131") // ANCHOR: ignore
 	} // ANCHOR: ignore
 
-	signedPset, err := signer.Sign(pset)
+	// The maker signs its own input and output only, a hash type it has to allow by name
+	ownInputs, err := maker.OwnInputs(pset)
+	if err != nil {
+		log.Fatal(err)
+	}
+	signedPset, err := signer.SignInputs(pset, ownInputs, []string{"single|anyonecanpay"})
 	if err != nil {
 		log.Fatal(err)
 	}

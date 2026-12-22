@@ -92,8 +92,17 @@ transaction index (`-txindex=1`).
 PAYLOCK_SEQ_URL=http://127.0.0.1:<port> PAYLOCK_SEQ_COOKIE=<datadir>/<chain>/.cookie \
 PAYLOCK_BTC_URL=http://127.0.0.1:<port> PAYLOCK_BTC_COOKIE=<datadir>/.cookie \
   paylock serve --data <dir> --listen 127.0.0.1:<port> [--token-file <file>] [--max-jobs 1000] \
-    [--jobs-per-client 50] [--watch-depth 6] [--watch-every 30]
+    [--jobs-per-client 50] [--watch-depth 6] [--watch-every 30] \
+    [--allow-unreported-finality]
 ```
+
+A claim is `final` only when the node reports its block proved final (`posfinal`),
+on a chain in order. A node older than that field, or a proxy that drops it, shows
+nothing final: the claim is still sent and mined, its job stays `mined`, and the
+job's note says the field is missing. A Sequentia node also leaves the field out
+below the height its chain's finality proofs start at. For such a chain only,
+`--allow-unreported-finality` takes the finalized height alone where the field is
+missing; the service says so on standard error when it starts.
 
 Beyond loopback it refuses to start without `--token-file`; every request then
 carries `Authorization: Bearer <token>`. A request's client is the peer's

@@ -3,8 +3,9 @@
 //! A signature commits to the parts of a transaction its hash type names and to nothing else, so
 //! a signer makes a type only when what the signature leaves free can be said. Every caller is
 //! refused a type that covers no output: `none` in any combination, and `single` on an input that
-//! has no output at its index (a segwit v0 signature then hashes no output). A caller that lists
-//! the types it allows gets `default` (taproot), `all` and those types only.
+//! has no output at its index (a segwit v0 signature then hashes no output); and a type that
+//! carries the rangeproof flag or is not defined, listed or not. A caller that lists the types it
+//! allows gets `default` (taproot), `all` and those types only; the default signing calls list none.
 //!
 //! Each refusal carries a stable code ([`SighashRefusal::code`]) so that an application can put its
 //! own words on it; the [`std::fmt::Display`] text is a neutral sentence.
@@ -178,7 +179,8 @@ pub fn allowed_sighash_from_name(name: &str) -> Result<u32, SighashNameRefusal> 
 
 /// Why a signer refuses to sign input `input` with hash type `t` in a transaction of `n_outputs`
 /// outputs, or `None` when it signs it. `allowed`: the types the caller allows besides `default`
-/// and `all`; `None` allows every type not refused for all callers.
+/// and `all` (an empty list allows those two only); `None` allows every type not refused for all
+/// callers, so `single`, `all|anyonecanpay` and `single|anyonecanpay` too.
 pub fn sighash_refusal(
     input: usize,
     t: u32,
@@ -192,17 +194,15 @@ pub fn sighash_refusal(
     if t <= 0xff && (t & 0x1f) == 0x03 && input >= n_outputs {
         return Some(SighashRefusal::NoOutputAtIndex { input, sighash });
     }
-    let allowed = allowed?;
-    if t == 0x00 || t == 0x01 || allowed.contains(&t) {
-        return None;
+    match t {
+        0x00 | 0x01 => None,
+        0x03 | 0x81 | 0x83 => match allowed {
+            Some(list) if !list.contains(&t) => Some(SighashRefusal::NotAllowed { input, sighash }),
+            _ => None,
+        },
+        0x41 | 0x43 | 0xc1 | 0xc3 => Some(SighashRefusal::RangeproofFlag { input, sighash }),
+        _ => Some(SighashRefusal::Unsupported { input, sighash }),
     }
-    Some(if matches!(t, 0x03 | 0x81 | 0x83) {
-        SighashRefusal::NotAllowed { input, sighash }
-    } else if t <= 0xff && t & !0xc3 == 0 && t & 0x40 != 0 && matches!(t & 0x1f, 0x01 | 0x03) {
-        SighashRefusal::RangeproofFlag { input, sighash }
-    } else {
-        SighashRefusal::Unsupported { input, sighash }
-    })
 }
 
 #[cfg(test)]
@@ -211,7 +211,9 @@ mod tests {
 
     #[test]
     fn every_type() {
-        let code = |i, t, n, a| sighash_refusal(i, t, n, a).map(|r| r.code());
+        fn code(i: usize, t: u32, n: usize, a: Option<&[u32]>) -> Option<&'static str> {
+            sighash_refusal(i, t, n, a).map(|r| r.code())
+        }
         // refused for every caller
         for t in [0x02, 0x82, 0x42, 0xc2] {
             assert_eq!(code(0, t, 2, None), Some("sighash-covers-no-output"));
@@ -232,19 +234,29 @@ mod tests {
         }
         assert_eq!(code(0, 0x03, 2, Some(list)), Some("sighash-not-allowed"));
         assert_eq!(code(0, 0x81, 2, Some(list)), Some("sighash-not-allowed"));
-        for t in [0x41, 0xc1, 0xc3] {
+        // an empty list: all and default only
+        for t in [0x00, 0x01] {
+            assert_eq!(code(0, t, 2, Some(&[])), None, "{t:#x}");
+        }
+        for t in [0x03, 0x81, 0x83] {
             assert_eq!(
-                code(0, t, 2, Some(list)),
-                Some("sighash-rangeproof-flag"),
+                code(0, t, 2, Some(&[])),
+                Some("sighash-not-allowed"),
                 "{t:#x}"
             );
         }
+        // the rangeproof flag and undefined values: every caller, listed or not
+        for t in [0x41, 0x43, 0xc1, 0xc3] {
+            let listed = [t];
+            for a in [None, Some(list), Some(&listed)] {
+                assert_eq!(code(0, t, 2, a), Some("sighash-rangeproof-flag"), "{t:#x}");
+            }
+        }
         for t in [0x04, 0x80, 0xff, 0x61, 0x101] {
-            assert_eq!(
-                code(0, t, 2, Some(list)),
-                Some("sighash-unsupported"),
-                "{t:#x}"
-            );
+            let listed = [t];
+            for a in [None, Some(list), Some(&listed)] {
+                assert_eq!(code(0, t, 2, a), Some("sighash-unsupported"), "{t:#x}");
+            }
         }
         let r = sighash_refusal(1, 0x03, 2, Some(list)).unwrap();
         assert_eq!((r.input(), r.sighash()), (1, 0x03));

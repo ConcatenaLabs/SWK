@@ -352,7 +352,8 @@ pub struct InputIssuance {
 ///   schema.
 /// - A malformed `"external"` payload can contain internally inconsistent
 ///   `pubkey`/`address`/argument binding. Untrusted handles SHOULD be validated
-///   with [`TaprootPubkeyGen::build_from_str`] before embedding.
+///   with [`TaprootPubkeyGen::build_from_str`] before embedding: it also refuses an external
+///   key that is not provably unspendable, whose holder could spend past the program.
 /// - [`Self::get_x_only_pubkey`] is extraction-only and performs no consistency
 ///   checks against `address` or Simplicity program arguments.
 ///
@@ -382,7 +383,8 @@ impl InternalKeySource {
     /// - `External` returns x-only pubkey material from `key.pubkey`
     ///
     /// This method does **not** validate that `External.key.address` matches the
-    /// extracted pubkey or the declared Simplicity program/arguments.
+    /// extracted pubkey or the declared Simplicity program/arguments, nor that the
+    /// key path is closed ([`TaprootPubkeyGen::is_key_path_closed`]).
     pub fn get_x_only_pubkey(&self) -> XOnlyPublicKey {
         match self {
             Self::Bip0341 => bip_0341_example_internal_key(),

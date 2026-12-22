@@ -315,6 +315,8 @@ struct Seq {
     max_fee: usize,
     /// When set, the pooled claim is mined at the tip with this proof.
     mined: Option<Value>,
+    /// Leaves `posfinal` out of `getposfinality`, as an older node does.
+    unreported: bool,
 }
 
 fn fake_seq(state: Arc<Mutex<Seq>>, btc: Arc<Mutex<Btc>>) -> String {
@@ -372,7 +374,13 @@ fn fake_seq(state: Arc<Mutex<Seq>>, btc: Arc<Mutex<Btc>>) -> String {
                 None => Err((-5, "No such mempool or blockchain transaction".into())),
             },
             "getposfinality" if s.mined.is_some() => {
-                Ok(json!({"finalized_height": s.anchors.len() - 1}))
+                let mut v = json!({"finalized_height": s.anchors.len() - 1,
+                    "anchorstatus": "standing", "unresolvedconflict": false,
+                    "chain_operational": true});
+                if !s.unreported {
+                    v["posfinal"] = json!(true);
+                }
+                Ok(v)
             }
             "getposfinality" => {
                 if !s.tick_delay.is_zero() {
@@ -568,12 +576,13 @@ fn world(
         refused_before_pooled: None,
         max_fee: 0,
         mined: None,
+        unreported: false,
     }));
     let (su, bu) = (fake_seq(seq.clone(), btc.clone()), fake_btc(btc.clone()));
     World {
         seq,
         btc,
-        seq_chain: SeqChain { rpc: rpc(&su) },
+        seq_chain: SeqChain::new(rpc(&su)),
         btc_chain: BtcChain { rpc: rpc(&bu) },
         seq_url: su,
         btc_url: bu,
@@ -1535,9 +1544,7 @@ fn a_buyer_mined_during_background_retries_is_not_kept_behind_them() {
     let worker = {
         let (store, stop) = (Arc::new(store), stop.clone());
         let (seq, btc) = (
-            SeqChain {
-                rpc: rpc(&w.seq_url),
-            },
+            SeqChain::new(rpc(&w.seq_url)),
             BtcChain {
                 rpc: rpc(&w.btc_url),
             },
@@ -1802,6 +1809,7 @@ fn seq_like(s: &Seq) -> Seq {
         refused_before_pooled: None,
         max_fee: 0,
         mined: None,
+        unreported: false,
     }
 }
 
@@ -1916,9 +1924,7 @@ fn a_buyer_mined_during_the_upkeep_of_pooled_claims_is_not_kept_behind_it() {
     let worker = {
         let (store, stop) = (Arc::new(store), stop.clone());
         let (seq, btc) = (
-            SeqChain {
-                rpc: rpc(&w.seq_url),
-            },
+            SeqChain::new(rpc(&w.seq_url)),
             BtcChain {
                 rpc: rpc(&w.btc_url),
             },
@@ -2008,6 +2014,48 @@ fn explicit_claim_requires_positive_anchor_depth() {
         w.seq.lock().unwrap().mined = Some(proof);
         tick(&w, &mut j).unwrap();
         assert_eq!(j.state, expected, "depth {depth:?}");
+    }
+}
+
+/// A node that does not report `posfinal`, on the claim's block or on its finalized height,
+/// shows no claim final, however high that height: the claim stays mined and watched. Only
+/// the setting for such a node reads the height alone, and it loosens nothing where the
+/// node does report.
+#[test]
+fn a_claim_is_not_final_where_the_node_does_not_report_it() {
+    use service::State::{Final, Mined};
+
+    let proof = |posfinal: Value| {
+        json!({"posfinal": posfinal, "anchorstatus": "standing", "anchordepth": 3,
+            "chain_operational": true, "unresolvedconflict": false})
+    };
+    let absent = json!({"poscertified": true});
+    for (header, unreported, allowed, expected) in [
+        (absent.clone(), true, false, Mined),
+        (absent.clone(), false, false, Mined),
+        (proof(Value::Null), false, false, Mined),
+        (proof(json!(true)), true, false, Mined),
+        (proof(json!(true)), false, false, Final),
+        (absent.clone(), true, true, Final),
+        (absent.clone(), false, true, Final),
+        (proof(json!(true)), true, true, Final),
+        (proof(json!(false)), true, true, Mined),
+    ] {
+        let case = format!("{header}, height unreported {unreported}, allowed {allowed}");
+        let (mut w, mut j, _) = buyer_world();
+        w.seq_chain.allow_unreported_finality = allowed;
+        until_pooled(&w, &mut j, 3);
+        {
+            let mut s = w.seq.lock().unwrap();
+            s.unreported = unreported;
+            s.mined = Some(header.clone());
+        }
+        tick(&w, &mut j).unwrap();
+        assert_eq!(j.state, expected, "{case}");
+        // The operator is told when it is the field that is missing.
+        let note = j.public_json()["note"].as_str().unwrap().to_string();
+        let missing = header["posfinal"].is_null() && !allowed;
+        assert_eq!(note.contains("no posfinal"), missing, "{case}: {note}");
     }
 }
 

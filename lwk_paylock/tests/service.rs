@@ -334,7 +334,7 @@ fn a_stalled_round_does_not_hold_back_a_due_cancel() {
         let t = Instant::now();
         let n = service::work_round(
             &st2,
-            &SeqChain { rpc: rpc(&su, 15) },
+            &SeqChain::new(rpc(&su, 15)),
             &BtcChain { rpc: rpc(&bu, 15) },
             &l2,
         );
@@ -350,9 +350,7 @@ fn a_stalled_round_does_not_hold_back_a_due_cancel() {
         &BtcChain {
             rpc: rpc(&btc_url, 3),
         },
-        &SeqChain {
-            rpc: rpc(&seq_url, 3),
-        },
+        &SeqChain::new(rpc(&seq_url, 3)),
         &limits,
     )
     .unwrap();
@@ -1169,11 +1167,11 @@ fn intake_is_bounded_and_needs_a_token_beyond_loopback() {
     let dead = || Rpc::new("http://127.0.0.1:1", "u", "p").unwrap();
     let e = service::serve(
         service::Clients {
-            seq: SeqChain { rpc: dead() },
+            seq: SeqChain::new(dead()),
             btc: BtcChain { rpc: dead() },
-            seq_cancels: SeqChain { rpc: dead() },
+            seq_cancels: SeqChain::new(dead()),
             btc_cancels: BtcChain { rpc: dead() },
-            seq_intake: SeqChain { rpc: dead() },
+            seq_intake: SeqChain::new(dead()),
             btc_intake: BtcChain { rpc: dead() },
         },
         &dir,
@@ -1226,9 +1224,7 @@ fn judging_daemon(pooled: Vec<bitcoin::Transaction>) -> String {
 fn intake_with(btc_url: &str, locks: Locks) -> Intake {
     let seq_url = fake_seq(locks, Arc::new(true.into()));
     Intake::new(
-        SeqChain {
-            rpc: rpc(&seq_url, 3),
-        },
+        SeqChain::new(rpc(&seq_url, 3)),
         BtcChain {
             rpc: rpc(btc_url, 3),
         },
@@ -1482,9 +1478,7 @@ fn a_node_without_a_transaction_index_drops_no_cancel() {
         &BtcChain {
             rpc: rpc(&btc_url, 3),
         },
-        &SeqChain {
-            rpc: rpc(&seq_url, 3),
-        },
+        &SeqChain::new(rpc(&seq_url, 3)),
         &Limits::default(),
     )
     .unwrap();
@@ -2668,9 +2662,7 @@ fn jobs_sharing_a_payment_cost_one_cancel_send() {
         &BtcChain {
             rpc: rpc(&btc_url, 3),
         },
-        &SeqChain {
-            rpc: rpc(&seq_url, 3),
-        },
+        &SeqChain::new(rpc(&seq_url, 3)),
         &limits,
     )
     .unwrap();

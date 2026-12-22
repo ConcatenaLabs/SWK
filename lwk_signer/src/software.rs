@@ -406,8 +406,10 @@ fn p2pkh(xpub: &Xpub) -> bitcoin::Address {
 
 impl SwSigner {
     /// Sign as [`Signer::sign`] does, limited to the inputs in `only` (all of them when `None`),
-    /// with the hash types `allowed` lists besides `default` and `all` (any but the refused ones
-    /// when `None`). An index in `only` the PSET does not have is refused
+    /// with the hash types `allowed` lists besides `default` and `all`. This is how a caller opts
+    /// in to a type that leaves part of the transaction free (`single`, `all|anyonecanpay`,
+    /// `single|anyonecanpay`): [`Signer::sign`] lists none. `None` allows all three, so it is not
+    /// for a PSET someone else built. An index in `only` the PSET does not have is refused
     /// ([`SignError::InputIndexOutOfRange`]), signing nothing; an index named twice is signed
     /// once.
     ///
@@ -415,8 +417,8 @@ impl SwSigner {
     /// ([`lwk_common::sighash_refusal`]): the error names the input and the type.
     ///
     /// `none` in any combination, and `single` on an input with no output at its index, are refused
-    /// for every caller, [`Signer::sign`] included: such a signature covers no output. A builder
-    /// whose script needs one computes the signature hash itself
+    /// for every caller: such a signature covers no output. So are a type with the rangeproof flag
+    /// and one that is not defined. A builder whose script needs one computes the signature hash itself
     /// (`elements_miniscript::psbt::PsbtExt::sighash_msg`) and signs it with a key from
     /// [`SwSigner::derive_xprv`], outside this signer.
     pub fn sign_filtered(
@@ -553,8 +555,11 @@ impl SwSigner {
 impl Signer for SwSigner {
     type Error = SignError;
 
+    /// Signs every input the signer can, with `default` and `all` only. The hash type is the
+    /// PSET's to name, so any other is refused, signing nothing; a caller that wants one lists it
+    /// in [`SwSigner::sign_filtered`].
     fn sign(&self, pset: &mut PartiallySignedTransaction) -> Result<u32, Self::Error> {
-        self.sign_filtered(pset, None, None)
+        self.sign_filtered(pset, None, Some(&[]))
     }
 
     fn derive_xpub(&self, path: &DerivationPath) -> Result<Xpub, Self::Error> {
@@ -651,13 +656,13 @@ fn script_binds_key(
 /// [`sign_with_seckey_filtered`], given the inputs that reading named.
 ///
 /// The kit's hash-type rule applies as it does to [`Signer::sign`] ([`lwk_common::sighash_refusal`]
-/// with no list of allowed types): `none` in any combination, and `single` on an input with no
-/// output at its index, are refused, and nothing is signed.
+/// with an empty list of allowed types): any type but `default` and `all` is refused, and nothing is
+/// signed. A caller that wants another lists it in [`sign_with_seckey_filtered`].
 pub fn sign_with_seckey(
     seckey: bitcoin::secp256k1::SecretKey,
     pset: &mut PartiallySignedTransaction,
 ) -> Result<u32, SignError> {
-    sign_with_seckey_filtered(seckey, pset, None, None)
+    sign_with_seckey_filtered(seckey, pset, None, Some(&[]))
 }
 
 /// [`sign_with_seckey`] limited to the inputs at the indices in `only` (every input it can, when
@@ -679,8 +684,8 @@ pub fn sign_with_seckey_filtered(
     let signing_pk = bitcoin::key::PublicKey::new(signing_pk);
 
     let tx = pset.extract_tx()?;
-    // The kit's hash-type rule, as `Signer::sign` applies it when its caller gives no list:
-    // nothing is signed when an input this would sign asks for a type it refuses.
+    // The kit's hash-type rule: nothing is signed when an input this would sign asks for a type
+    // it refuses.
     let signs = |i: usize, input: &elements_miniscript::elements::pset::Input| {
         wanted(i)
             && script_binds_key(input, &signing_pk)
@@ -887,8 +892,8 @@ mod tests {
     }
 
     /// The hash types a signer makes: `none` never, `single` with no output at the input's index
-    /// never, for every caller; with a list, only `all` and the listed types; and only the inputs
-    /// a caller names. Nothing is signed when one input is refused.
+    /// never, for every caller; by default and with a list, only `all` and the listed types; and
+    /// only the inputs a caller names. Nothing is signed when one input is refused.
     #[test]
     fn sign_filtered_refuses_what_covers_nothing_and_what_is_not_allowed() {
         use elements_miniscript::elements::{
@@ -943,9 +948,50 @@ mod tests {
         // single at input 1 with one output: covers nothing
         let mut p = make(None, Some(0x83));
         refused(signer.sign(&mut p), "sighash-no-output-at-index");
-        // single at input 0 has its output: signed without a list
-        let mut p = make(Some(0x83), None);
+        // by default only `all`, named or not, for either signer
+        let secret = signer.derive_xprv(&path).unwrap().private_key;
+        let mut p = make(Some(0x01), None);
         assert_eq!(signer.sign(&mut p).unwrap(), 2);
+        let mut p = make(Some(0x01), None);
+        assert_eq!(sign_with_seckey(secret, &mut p).unwrap(), 2);
+        // any other type the PSET names is refused, though it has an output to cover
+        for (t, code) in [
+            (0x03, "sighash-not-allowed"),
+            (0x81, "sighash-not-allowed"),
+            (0x83, "sighash-not-allowed"),
+            (0x41, "sighash-rangeproof-flag"),
+            (0xc3, "sighash-rangeproof-flag"),
+            (0x04, "sighash-unsupported"),
+            (0x101, "sighash-unsupported"),
+        ] {
+            let mut p = make(Some(t), None);
+            refused(signer.sign(&mut p), code);
+            refused(sign_with_seckey(secret, &mut p), code);
+            assert!(
+                p.inputs().iter().all(|i| i.partial_sigs.is_empty()),
+                "{t:#x}: nothing signed"
+            );
+        }
+        // opted in: signed, with the type named
+        for t in [0x03, 0x81, 0x83] {
+            let mut p = make(Some(t), None);
+            assert_eq!(signer.sign_filtered(&mut p, None, Some(&[t])).unwrap(), 2);
+            let sig = p.inputs()[0].partial_sigs.values().next().unwrap();
+            assert_eq!(sig.last().copied().map(u32::from), Some(t));
+            let mut p = make(Some(t), None);
+            assert_eq!(
+                sign_with_seckey_filtered(secret, &mut p, None, Some(&[t])).unwrap(),
+                2
+            );
+        }
+        // the flag and undefined values are not signed even when listed
+        for t in [0x41, 0x04] {
+            let mut p = make(Some(t), None);
+            assert!(matches!(
+                signer.sign_filtered(&mut p, None, Some(&[t])),
+                Err(SignError::SighashRefused(_))
+            ));
+        }
         // with a list: refused unless listed
         let mut p = make(Some(0x83), None);
         refused(
@@ -990,6 +1036,80 @@ mod tests {
                 .unwrap(),
             1
         );
+    }
+
+    /// A taproot key-path input: `default` and `all` are signed, any other type is refused unless
+    /// the caller lists it, through [`AnySigner`](crate::AnySigner) as well.
+    #[test]
+    fn a_taproot_input_is_signed_with_default_and_all_only() {
+        use elements_miniscript::elements::{
+            confidential, pset::PsbtSighashType, AssetId, LockTime, OutPoint, Script, Sequence,
+            Transaction, TxIn, TxOut, Txid,
+        };
+        let signer = SwSigner::new(lwk_test_util::TEST_MNEMONIC, false).unwrap();
+        let path: DerivationPath = "m/86'/1'/0'/0/0".parse().unwrap();
+        let xonly = signer
+            .derive_xpub(&path)
+            .unwrap()
+            .public_key
+            .x_only_public_key()
+            .0;
+        let asset = AssetId::from_slice(&[9; 32]).unwrap();
+        let make = |t: Option<u32>| {
+            let tx = Transaction {
+                version: 2,
+                lock_time: LockTime::ZERO,
+                input: vec![TxIn {
+                    previous_output: OutPoint::new(Txid::from_byte_array([7; 32]), 0),
+                    sequence: Sequence::MAX,
+                    ..Default::default()
+                }],
+                output: vec![TxOut::new_fee(10_000, asset)],
+            };
+            let mut pset = PartiallySignedTransaction::from_tx(tx);
+            let inp = &mut pset.inputs_mut()[0];
+            inp.witness_utxo = Some(TxOut {
+                asset: confidential::Asset::Explicit(asset),
+                value: confidential::Value::Explicit(10_000),
+                nonce: confidential::Nonce::Null,
+                script_pubkey: Script::new_v1_p2tr(&signer.secp, xonly, None),
+                witness: Default::default(),
+            });
+            inp.tap_internal_key = Some(xonly);
+            inp.tap_key_origins
+                .insert(xonly, (vec![], (signer.fingerprint(), path.clone())));
+            inp.sighash_type = t.map(PsbtSighashType::from_u32);
+            pset
+        };
+        for t in [None, Some(0x00), Some(0x01)] {
+            assert_eq!(signer.sign(&mut make(t)).unwrap(), 1, "{t:?}");
+        }
+        let any = crate::AnySigner::Software(signer.clone());
+        for t in [0x02, 0x03, 0x81, 0x82, 0x83] {
+            let mut p = make(Some(t));
+            assert!(
+                matches!(signer.sign(&mut p), Err(SignError::SighashRefused(_))),
+                "{t:#x}"
+            );
+            assert!(
+                matches!(any.sign(&mut p), Err(crate::SignerError::SighashRefused(_))),
+                "{t:#x}"
+            );
+            assert!(
+                matches!(
+                    any.sign_allowing(&mut p, &[]),
+                    Err(crate::SignerError::SighashRefused(_))
+                ),
+                "{t:#x}"
+            );
+            assert!(p.inputs()[0].tap_key_sig.is_none(), "{t:#x}: not signed");
+        }
+        for t in [0x03, 0x81, 0x83] {
+            let mut p = make(Some(t));
+            assert_eq!(any.sign_allowing(&mut p, &[t]).unwrap(), 1);
+            let sig = p.inputs()[0].tap_key_sig.unwrap();
+            assert_eq!(sig.hash_ty as u32, t);
+        }
     }
 
     /// A caller holding a whole transaction signs it through a PSET made

@@ -35,7 +35,8 @@ utxo = maker.utxos()[0].outpoint()
 builder.liquidex_make(utxo, maker.address(None).address(), issued_asset_units, asset)
 pset = builder.finish(maker)
 assert pset.inputs()[0].sighash() == 131 # ANCHOR: ignore
-signed_pset = signer.sign(pset)
+# The maker signs its own input and output only, a hash type it has to allow by name
+signed_pset = signer.sign_inputs(pset, maker.own_inputs(pset), ["single|anyonecanpay"])
 
 # (maker) Create the proposal  and convert it to string to pass it to the taker
 proposal = UnvalidatedLiquidexProposal.from_pset(signed_pset)

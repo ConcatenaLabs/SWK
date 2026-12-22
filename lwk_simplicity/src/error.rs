@@ -67,6 +67,13 @@ pub enum ProgramError {
         utxo_count: usize,
     },
 
+    /// Returned when the UTXOs given are not one per transaction input, in input order.
+    #[error("Expected one UTXO per transaction input: {input_count} inputs, {utxo_count} UTXOs")]
+    UtxoCountMismatch {
+        input_count: usize,
+        utxo_count: usize,
+    },
+
     /// Returned when the UTXO's script does not match the expected program address.
     #[error("Script pubkey mismatch: expected hash {expected_hash}, got {actual_hash}")]
     ScriptPubkeyMismatch {

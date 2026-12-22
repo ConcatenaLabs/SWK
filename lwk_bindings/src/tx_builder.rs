@@ -228,6 +228,9 @@ impl TxBuilder {
 
     /// Set data to create a PSET from which you
     /// can create a LiquiDEX proposal
+    ///
+    /// The PSET asks for a `single|anyonecanpay` signature, which `Signer` signs only when the caller
+    /// lists that type: `sign_inputs(pset, wollet.own_inputs(pset), ["single|anyonecanpay"])`.
     pub fn liquidex_make(
         &self,
         utxo: &OutPoint,
