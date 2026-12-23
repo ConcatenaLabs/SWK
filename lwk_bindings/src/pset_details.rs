@@ -319,6 +319,7 @@ mod tests {
                     height: 0,
                     ext: Default::default(),
                     bitcoin_anchor: Some((0, elements::BlockHash::all_zeros())),
+                    pos_witness: None,
                 },
                 unspent: vec![],
                 last_unused: Default::default(),

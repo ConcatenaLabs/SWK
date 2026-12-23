@@ -222,8 +222,26 @@ pub struct BlockHeader {
     /// feature, where it is also committed in the block hash (the proof solution
     /// stays excluded). The hash is a Bitcoin block hash held as a `BlockHash`.
     pub bitcoin_anchor: Option<(u32, BlockHash)>,
+    /// SEQUENTIA: optional PoS finality round witness (`CProof::pos_witness`,
+    /// 0 or 114 bytes) appended after `proof` on non-dynafed headers once
+    /// `POS_FINALITY_HEIGHT` is active. Excluded from `block_hash()`.
+    pub pos_witness: Option<Vec<u8>>,
 }
-serde_struct_impl!(BlockHeader, version, prev_blockhash, merkle_root, time, height, ext, bitcoin_anchor);
+serde_struct_impl!(BlockHeader, version, prev_blockhash, merkle_root, time, height, ext, bitcoin_anchor; optional: pos_witness);
+
+/// SEQUENTIA: activation height for PoS finality round witnesses appended to
+/// non-dynafed block headers (`CProof::WriteWitness` / `ReadWitness`, 0 or 114
+/// bytes). Defaults to `265_500` (Sequentia public testnet activation); set to
+/// `0` to disable or to another height for custom/mainnet chains.
+#[cfg(feature = "sequentia")]
+pub static POS_FINALITY_HEIGHT: core::sync::atomic::AtomicU32 =
+    core::sync::atomic::AtomicU32::new(265_500);
+
+#[cfg(feature = "sequentia")]
+fn pos_finality_active_at(height: u32) -> bool {
+    let activation = POS_FINALITY_HEIGHT.load(core::sync::atomic::Ordering::Relaxed);
+    activation > 0 && height >= activation
+}
 
 impl BlockHeader {
     /// Return the block hash.
@@ -281,6 +299,9 @@ impl BlockHeader {
                 signblock_witness.clear();
             },
         }
+        if let Some(ref mut witness) = self.pos_witness {
+            witness.clear();
+        }
     }
 
     /// Calculate the root of the dynafed params. Returns [None] when not dynafed.
@@ -337,6 +358,16 @@ impl Encodable for BlockHeader {
             len += anchor_hash.consensus_encode(&mut s)?;
         }
         len += self.ext.consensus_encode(&mut s)?;
+        #[cfg(feature = "sequentia")]
+        if !matches!(self.ext, ExtData::Dynafed { .. }) && pos_finality_active_at(self.height) {
+            let witness = self.pos_witness.as_deref().unwrap_or(&[]);
+            if !witness.is_empty() && witness.len() != 114 {
+                return Err(encode::Error::ParseFailed("invalid round witness"));
+            }
+            len += VarInt(witness.len() as u64).consensus_encode(&mut s)?;
+            s.write_all(witness)?;
+            len += witness.len();
+        }
         Ok(len)
     }
 }
@@ -351,34 +382,51 @@ impl Decodable for BlockHeader {
             false
         };
 
+        let prev_blockhash = Decodable::consensus_decode(&mut d)?;
+        let merkle_root = Decodable::consensus_decode(&mut d)?;
+        let time = Decodable::consensus_decode(&mut d)?;
+        let height = Decodable::consensus_decode(&mut d)?;
+        #[cfg(feature = "sequentia")]
+        let bitcoin_anchor = {
+            let anchor_height: u32 = Decodable::consensus_decode(&mut d)?;
+            let anchor_hash: BlockHash = Decodable::consensus_decode(&mut d)?;
+            Some((anchor_height, anchor_hash))
+        };
+        #[cfg(not(feature = "sequentia"))]
+        let bitcoin_anchor: Option<(u32, BlockHash)> = None;
+        let ext = if is_dyna {
+            ExtData::Dynafed {
+                current: Decodable::consensus_decode(&mut d)?,
+                proposed: Decodable::consensus_decode(&mut d)?,
+                signblock_witness: Decodable::consensus_decode(&mut d)?,
+            }
+        } else {
+            ExtData::Proof {
+                challenge: Decodable::consensus_decode(&mut d)?,
+                solution: Decodable::consensus_decode(&mut d)?,
+            }
+        };
+        #[cfg(feature = "sequentia")]
+        let pos_witness = if !is_dyna && pos_finality_active_at(height) {
+            let witness: Vec<u8> = Decodable::consensus_decode(&mut d)?;
+            if !witness.is_empty() && witness.len() != 114 {
+                return Err(encode::Error::ParseFailed("invalid round witness"));
+            }
+            Some(witness)
+        } else {
+            None
+        };
+        #[cfg(not(feature = "sequentia"))]
+        let pos_witness: Option<Vec<u8>> = None;
         Ok(BlockHeader {
             version,
-            prev_blockhash: Decodable::consensus_decode(&mut d)?,
-            merkle_root: Decodable::consensus_decode(&mut d)?,
-            time: Decodable::consensus_decode(&mut d)?,
-            height: Decodable::consensus_decode(&mut d)?,
-            // SEQUENTIA: struct-literal fields evaluate in written order, so the
-            // anchor is read from the stream after `height` and before `ext`.
-            #[cfg(feature = "sequentia")]
-            bitcoin_anchor: {
-                let anchor_height: u32 = Decodable::consensus_decode(&mut d)?;
-                let anchor_hash: BlockHash = Decodable::consensus_decode(&mut d)?;
-                Some((anchor_height, anchor_hash))
-            },
-            #[cfg(not(feature = "sequentia"))]
-            bitcoin_anchor: None,
-            ext: if is_dyna {
-                ExtData::Dynafed {
-                    current: Decodable::consensus_decode(&mut d)?,
-                    proposed: Decodable::consensus_decode(&mut d)?,
-                    signblock_witness: Decodable::consensus_decode(&mut d)?,
-                }
-            } else {
-                ExtData::Proof {
-                    challenge: Decodable::consensus_decode(&mut d)?,
-                    solution: Decodable::consensus_decode(&mut d)?,
-                }
-            },
+            prev_blockhash,
+            merkle_root,
+            time,
+            height,
+            bitcoin_anchor,
+            ext,
+            pos_witness,
         })
     }
 }
@@ -869,5 +917,63 @@ mod tests {
 
         let bytes = Vec::<u8>::from_hex(block_str).unwrap();
         let _block = encode::deserialize::<Block>(&bytes).unwrap();
+    }
+
+    #[cfg(feature = "sequentia")]
+    #[test]
+    fn sequentia_pos_finality_header_witness_roundtrip() {
+        use core::sync::atomic::Ordering;
+
+        // Live Sequentia public testnet activation block 265,500 header (with 114-byte pos_witness).
+        const RAW_265500: &str = "\
+            0000002093f42d8a90b187469e2f1bba3aeec26744181d87b191ae5a9f103ef2\
+            562a0da0afee7b81f1753f211232162d9af4883f0ca3afd17196b4ac70737b5b\
+            cd2cc1d039122b6b1c0d0400818f0200015832d5d8f12d16b1789fcbb50f4123\
+            7c5b2939a85056aeffaeda0e00000000235221026ae9311ddfc97c4b3de9e93b\
+            290957b24aa955e20a7e77e4da40d8a04e2d2da2b24630440220775fa7577a1f\
+            7390c40a710293783ab508611dbd96f3053e9029392ffc87eb6a0220710bd559\
+            8dd544edfb745e37c9186f0504c5fb92a6bf5dee833521119acb538804010000\
+            004c608620b2176043f5e04080406b61dc2161305450c7452c23b4c31a9ba265\
+            8fe3e089f3d002361a393641d471cad8e201110ebe4e9e4ca307372e77eb8deb\
+            aa682f9b18068da85b1bda2807c4cad41147ad10336645438034392088bd36f7\
+            ecd6a4021d0f6072030161c55b3c97ba1375497be5d91c2716f409efdf45c735\
+            8a2b2cb75f554df6c603ecdeacb9531954280f61ca54609310430a2539ac6811\
+            2768bb1a85f0328c011bda68c9c4e6aff55da2a1b4f87b111f9b123ae553b3e1\
+            6c9e8c6087048c1ff37f4b1f37b751b5eb0cf69eeb158caf9fd3";
+
+        let prev_height = POS_FINALITY_HEIGHT.swap(265_500, Ordering::Relaxed);
+        let bytes = Vec::<u8>::from_hex(RAW_265500).unwrap();
+        let header: BlockHeader = encode::deserialize(&bytes).unwrap();
+        assert_eq!(header.height, 265_500);
+        assert_eq!(
+            header.block_hash().to_string(),
+            "52bb8db79ccd8407aa72f5d1d14a02da7b4ed31d8bdfa79528331103e4adafae"
+        );
+        assert_eq!(header.pos_witness.as_ref().map(|w| w.len()), Some(114));
+        assert_eq!(serialize(&header), bytes);
+
+        let mut cleared = header.clone();
+        cleared.clear_witness();
+        assert_eq!(cleared.block_hash(), header.block_hash());
+        assert_eq!(cleared.pos_witness, Some(Vec::new()));
+        let cleared_bytes = serialize(&cleared);
+        assert_eq!(encode::deserialize::<BlockHeader>(&cleared_bytes).unwrap(), cleared);
+
+        // Non-0, non-114 witness lengths fail closed.
+        let mut bad = cleared_bytes.clone();
+        *bad.last_mut().unwrap() = 1;
+        bad.push(0xaa);
+        assert!(encode::deserialize::<BlockHeader>(&bad).is_err());
+
+        // Pre-activation height decodes without consuming a pos_witness trailer.
+        POS_FINALITY_HEIGHT.store(265_501, Ordering::Relaxed);
+        let without_witness = &bytes[..bytes.len() - 115];
+        let pre: BlockHeader = encode::deserialize(without_witness).unwrap();
+        assert_eq!(pre.height, 265_500);
+        assert_eq!(pre.pos_witness, None);
+        assert_eq!(pre.block_hash(), header.block_hash());
+        assert_eq!(serialize(&pre), without_witness);
+
+        POS_FINALITY_HEIGHT.store(prev_height, Ordering::Relaxed);
     }
 }

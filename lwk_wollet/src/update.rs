@@ -394,6 +394,7 @@ pub(crate) fn default_blockheader() -> BlockHeader {
         // SEQUENTIA: a zero anchor keeps this placeholder a valid Sequentia
         // header (encode/hash under the `sequentia` feature require Some).
         bitcoin_anchor: Some((0, BlockHash::all_zeros())),
+        pos_witness: None,
     }
 }
 

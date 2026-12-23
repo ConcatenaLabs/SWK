@@ -396,6 +396,7 @@ fn register_scripts(wollet: &mut Wollet) {
             height: 0,
             ext: BlockExtData::default(),
             bitcoin_anchor: Some((0, BlockHash::all_zeros())),
+            pos_witness: None,
         },
         unspent: vec![],
         last_unused: LastUnused::default(),
