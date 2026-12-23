@@ -45,6 +45,7 @@ fn header(height: u32) -> BlockHeader {
         height,
         ext: BlockExtData::default(),
         bitcoin_anchor: Some((0, BlockHash::all_zeros())),
+        pos_witness: None,
     }
 }
 
