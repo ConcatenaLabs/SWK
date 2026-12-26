@@ -19,15 +19,18 @@
 //! unconfidential form receives explicitly (Sequentia's default), its
 //! confidential form receives blinded.
 //!
-//! Before signing the maker's returned `SwapAccept` PSET, the taker checks it
-//! against its own request with `Wollet.seqdexVerifyAccept`; it then signs with
-//! the existing `Signer.sign(pset)` and finalizes and broadcasts it.
+//! Before signing the maker's returned `SwapAccept` PSET, the taker verifies and
+//! signs it with `Signer.signSeqdexAccept(wollet, request, accept)` (which runs
+//! `Wollet.seqdexVerifyAccept`, strips any maker-supplied key origins, attaches
+//! derivations only for the request's own inputs, signs only those inputs over
+//! the whole transaction, and strips key origins again), or checks it first with
+//! `Wollet.seqdexVerifyAccept`.
 
 use lwk_wollet::SeqdexSwapRequestOpts;
 use serde::Serialize;
 use wasm_bindgen::prelude::*;
 
-use crate::{Address, AssetId, Error, Pset, Wollet};
+use crate::{Address, AssetId, Error, Pset, Signer, Wollet};
 
 /// The taker half of a SeqDEX same-chain swap, ready to POST to the daemon's
 /// `/v1/trade/propose` as a `SwapRequest`.
@@ -169,15 +172,13 @@ impl Wollet {
     ///
     /// Returns a [`SwapRequest`] carrying the unsigned/unblinded PSETv2 + the
     /// revealed `unblinded_inputs`. POST it to the daemon's `ProposeTrade`
-    /// (`/v1/trade/propose`). To complete: the daemon returns a SwapAccept; check
-    /// it with [`Wollet::seqdex_verify_accept`] before anything else. Its
-    /// PSET contains the taker's input but, being a bare PSET, no bip32
-    /// derivation — so before `Signer.sign` works on it, re-attach the taker
-    /// input's keypath locally with `Wollet.psetDetails`/`add_details` (the lwk
-    /// signer signs via the PSET bip32 derivation). After signing, the extra
-    /// bip32/global-xpub fields must be removed again (the daemon's go-elements
-    /// parser rejects them) before POSTing to `CompleteTrade`
-    /// (`/v1/trade/complete`); the partial signature itself is preserved.
+    /// (`/v1/trade/propose`). To complete: the daemon returns a SwapAccept; sign
+    /// it with [`Signer::sign_seqdex_accept`] (`signer.signSeqdexAccept(wollet,
+    /// request, accept)`), which checks it with [`Wollet::seqdex_verify_accept`],
+    /// attaches derivations strictly for the request's own inputs, signs only
+    /// those inputs over the whole transaction, and strips all key origins again
+    /// (the daemon's go-elements parser rejects them) before POSTing to
+    /// `CompleteTrade` (`/v1/trade/complete`).
     #[allow(clippy::too_many_arguments)]
     #[wasm_bindgen(js_name = seqdexSwapRequest)]
     pub fn seqdex_swap_request(
@@ -205,15 +206,45 @@ impl Wollet {
     }
 
     /// Check the maker's co-signed `SwapAccept` PSET against this wallet's own
-    /// `request` before signing it. Throws, naming the reason, unless every input
-    /// the request spent is there unchanged and signed over the whole transaction,
-    /// no other coin of this wallet is spent, and every output the request put in
-    /// pays the same script the same asset and amount, explicit where the request
-    /// asked explicit and blinded to this wallet's key where it asked blinded.
+    /// `request` before signing it. Expects an unsigned taker half. Throws,
+    /// naming the reason, unless every input the request spent is there
+    /// unchanged and signed over the whole transaction, no other coin of this
+    /// wallet is spent and no extra input carries a key origin or fingerprint
+    /// this wallet's signer could sign (or any key origin at all when the
+    /// wallet's descriptor omits key origins), any genesis hash matches this
+    /// wallet's network, and every output the request put in pays the same
+    /// script the same asset and amount, explicit where the request asked
+    /// explicit and blinded to this wallet's key where it asked blinded.
     #[wasm_bindgen(js_name = seqdexVerifyAccept)]
     pub fn seqdex_verify_accept(&self, request: &SwapRequest, accept: &Pset) -> Result<(), Error> {
         Ok(self
             .inner()
             .seqdex_verify_accept(&request.inner, accept.inner())?)
+    }
+}
+
+#[wasm_bindgen]
+impl Signer {
+    /// Verify the maker's co-signed `SwapAccept` PSET against this wallet's
+    /// `request` (`Wollet.seqdexVerifyAccept`), strip any maker-supplied key
+    /// origins, attach derivations strictly for the request's own inputs, sign
+    /// only those inputs with `all` (or taproot `default`), and return the
+    /// signed PSET with all key origins stripped.
+    ///
+    /// Nothing is signed unless verification passes; inputs outside the request
+    /// are never signed, whatever key origins the maker attached.
+    #[wasm_bindgen(js_name = signSeqdexAccept)]
+    pub fn sign_seqdex_accept(
+        &self,
+        wollet: &Wollet,
+        request: &SwapRequest,
+        accept: &Pset,
+    ) -> Result<Pset, Error> {
+        let signed = wollet.inner().seqdex_sign_accept_with(
+            &request.inner,
+            accept.inner(),
+            |p, only, allowed| self.inner.sign_filtered(p, Some(only), Some(allowed)),
+        )?;
+        Ok(signed.into())
     }
 }

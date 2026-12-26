@@ -623,12 +623,19 @@ Changes by file:
   (unconfidential) swap inputs, the PSET explicit-asset and explicit-value
   fields are dropped so `go-elements` (used by the SeqDEX daemon, which
   requires a matching proof whenever those fields are present) accepts the
-  proposal. Also `Wollet::seqdex_verify_accept`, which the taker runs
-  on the maker's co-signed answer before signing it. It refuses an answer that
-  drops, changes or adds to the taker's inputs, asks for a sighash type that
-  leaves outputs unsigned, or pays any output of the taker's half a different
-  script, asset or amount, or in a different form (explicit or blinded to the
-  taker's key) than the taker asked for.
+  proposal. Also `Wollet::seqdex_verify_accept` / `Wollet::seqdex_accept_inputs`,
+  which the taker runs on the maker's co-signed answer before signing it. It
+  refuses an answer that drops, changes, or alters key origins/scripts on the
+  taker's inputs, spends another coin of the wallet or carries a key origin or
+  master fingerprint the wallet's signer could sign (including the staking key
+  or any other derivation under the same seed) on any extra input, asks for a
+  sighash type that leaves outputs unsigned, or pays any output of the taker's
+  half a different script, asset or amount, or in a different form (explicit or
+  blinded to the taker's key) than the taker asked for.
+  `Wollet::seqdex_sign_accept_with` verifies the answer, strips maker-supplied
+  key origins, attaches derivations strictly for the request's inputs, signs
+  only those inputs with `all` (or taproot `default`), verifies no other input
+  was signed, and strips key origins before returning the signed PSET.
 - `src/seqdex_htlc.rs` (feature `sequentia`): the cross-chain HTLC's Sequentia
   leg: `build_htlc_redeem_script()` (the single redeemScript source for BOTH
   legs, byte-identical to the daemon's), `build_claim_tx()`,
@@ -796,8 +803,10 @@ The fork is not published to npm; consumers build `pkg/` with `wasm-pack`.
   (`lwk_contracts::statement`). Values cross as JSON text.
 - `build-web.sh`: the browser build (`wasm-pack build --target web
   --release`) with every build-machine path remapped, failing if one remains.
-- `src/seqdex_swap.rs`: `SwapRequest` (same-chain SeqDEX swap proposal) and
-  `Wollet.seqdexVerifyAccept` (the check of the maker's answer before signing).
+- `src/seqdex_swap.rs`: `SwapRequest` (same-chain SeqDEX swap proposal),
+  `Wollet.seqdexVerifyAccept` (the check of the maker's answer before signing),
+  and `Signer.signSeqdexAccept` (scoped verification and signing of only the
+  request's own inputs).
 - `src/seqdex_htlc.rs`: `generateSwapSecret`, `htlcKeypair`,
   `buildSeqHtlcRedeemScript`, `buildSeqHtlcClaimTx`, `buildSeqHtlcRefundTx`.
 - `src/tx_builder.rs`: `feeAsset()` (any-asset fees), `addExplicitRecipient()`,
