@@ -51,7 +51,7 @@ pub struct PathInfo {
     pub name: String,
     pub who: String,
     pub effect: String,
-    /// `simplicity`, `tapscript` or `key`.
+    /// `simplicity`, `tapscript`, `unreadable` or `key`.
     pub kind: String,
     /// The leaf it spends; `None` for the key path.
     pub leaf: Option<String>,
@@ -212,19 +212,20 @@ impl Template {
                 None,
                 None,
             ),
-            Some(Node::Tapscript { items, .. }) => {
-                let keys = tapscript_keys(items);
-                let witness = keys
-                    .iter()
-                    .rev()
-                    .map(|k| WitnessNeed {
-                        name: format!("signature of {k}"),
-                        ty: "Signature".into(),
-                        source: format!("signature:{k}"),
-                    })
-                    .collect();
-                let (s, l) = tapscript_locks(items);
-                ("tapscript", witness, s, l)
+            Some(Node::Tapscript { name, items }) => {
+                if let Some((key, s, l)) = self.read_tapscript_leaf(name, items) {
+                    let witness = key
+                        .into_iter()
+                        .map(|k| WitnessNeed {
+                            name: format!("signature of {k}"),
+                            ty: "Signature".into(),
+                            source: format!("signature:{k}"),
+                        })
+                        .collect();
+                    ("tapscript", witness, s, l)
+                } else {
+                    ("unreadable", Vec::new(), None, None)
+                }
             }
             _ => ("key", Vec::new(), None, None),
         };
@@ -244,6 +245,68 @@ impl Template {
     pub fn has_key_path(&self) -> bool {
         self.model.internal_key != NUMS_KEY
     }
+
+    fn is_pubkey_param(&self, name: &str) -> bool {
+        self.model
+            .params
+            .iter()
+            .any(|p| p.name == name && p.ty == "Pubkey" && p.role == "pubkey")
+    }
+
+    fn is_sequence_param(&self, name: &str) -> bool {
+        self.model
+            .params
+            .iter()
+            .any(|p| p.name == name && p.ty == "u32" && p.role == "sequence")
+    }
+
+    fn is_lock_time_param(&self, name: &str) -> bool {
+        self.model.params.iter().any(|p| {
+            p.name == name
+                && p.ty == "u32"
+                && matches!(p.role.as_str(), "height" | "time" | "number")
+        })
+    }
+
+    /// Reads a tapscript leaf as `(signing_key, sequence_param, lock_time_param)`
+    /// when it matches one of the exact whole-script forms in [`read_tapscript`]
+    /// (with a `Pubkey` parameter of role `pubkey` for the key, a `u32`
+    /// parameter of role `sequence` for a relative lock, and a `u32` parameter
+    /// of role `height`, `time`, or `number` for a lock time) or a carried
+    /// covenant leaf. Returns `None` for any other script.
+    pub(crate) fn read_tapscript_leaf(
+        &self,
+        leaf_name: &str,
+        items: &[ScriptItem],
+    ) -> Option<(Option<String>, Option<String>, Option<String>)> {
+        match read_tapscript(items) {
+            Some(ReadableTapscript::Key(k)) if self.is_pubkey_param(k) => {
+                Some((Some(k.to_string()), None, None))
+            }
+            Some(ReadableTapscript::RelativeLockThenKey { sequence, key })
+                if self.is_sequence_param(sequence) && self.is_pubkey_param(key) =>
+            {
+                Some((Some(key.to_string()), Some(sequence.to_string()), None))
+            }
+            Some(ReadableTapscript::LockTimeThenKey { lock_time, key })
+                if self.is_lock_time_param(lock_time) && self.is_pubkey_param(key) =>
+            {
+                Some((Some(key.to_string()), None, Some(lock_time.to_string())))
+            }
+            _ => crate::known::tapscript_leaf(self.hash(), leaf_name).and_then(|entry| {
+                let key_ok = entry.key.is_none_or(|p| self.is_pubkey_param(p));
+                let seq_ok = entry.sequence.is_none_or(|p| self.is_sequence_param(p));
+                let lock_ok = entry.lock_time.is_none_or(|p| self.is_lock_time_param(p));
+                (key_ok && seq_ok && lock_ok).then(|| {
+                    (
+                        entry.key.map(str::to_string),
+                        entry.sequence.map(str::to_string),
+                        entry.lock_time.map(str::to_string),
+                    )
+                })
+            }),
+        }
+    }
 }
 
 fn need(w: &WitnessValue) -> WitnessNeed {
@@ -258,38 +321,89 @@ fn need(w: &WitnessValue) -> WitnessNeed {
     }
 }
 
-/// The parameters a tapscript pushes as keys checked by a signature opcode:
-/// each `push` immediately followed by `OP_CHECKSIG`, `OP_CHECKSIGVERIFY`
-/// or `OP_CHECKSIGADD`.
-pub fn tapscript_keys(items: &[ScriptItem]) -> Vec<String> {
-    let mut out = Vec::new();
-    for (i, item) in items.iter().enumerate() {
-        if let ScriptItem::Push(p) = item {
-            if let Some(ScriptItem::Bytes(next)) = items.get(i + 1) {
-                if matches!(next.first(), Some(0xac | 0xad | 0xba)) {
-                    out.push(p.clone());
-                }
-            }
-        }
-    }
-    out
+/// The exact whole-script forms of a tapscript leaf the reader recognises,
+/// byte for byte, with `OP_CHECKSIG` (`0xac`) only:
+///
+/// - `<KEY> OP_CHECKSIG`
+/// - `<SEQ> OP_CHECKSEQUENCEVERIFY OP_DROP <KEY> OP_CHECKSIG`
+/// - `<LOCK> OP_CHECKLOCKTIMEVERIFY OP_DROP <KEY> OP_CHECKSIG`
+///
+/// Any other script is unreadable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReadableTapscript<'a> {
+    /// `<KEY> OP_CHECKSIG`.
+    Key(&'a str),
+    /// `<SEQ> OP_CHECKSEQUENCEVERIFY OP_DROP <KEY> OP_CHECKSIG`.
+    RelativeLockThenKey { sequence: &'a str, key: &'a str },
+    /// `<LOCK> OP_CHECKLOCKTIMEVERIFY OP_DROP <KEY> OP_CHECKSIG`.
+    LockTimeThenKey { lock_time: &'a str, key: &'a str },
 }
 
-/// The parameters a tapscript checks as a relative lock (`num` then
-/// `OP_CHECKSEQUENCEVERIFY`) and as a lock time (`num` then
-/// `OP_CHECKLOCKTIMEVERIFY`).
-pub fn tapscript_locks(items: &[ScriptItem]) -> (Option<String>, Option<String>) {
-    let (mut seq, mut lock) = (None, None);
-    for (i, item) in items.iter().enumerate() {
-        if let ScriptItem::Num(p) = item {
-            match items.get(i + 1) {
-                Some(ScriptItem::Bytes(b)) if b.first() == Some(&0xb2) => seq = Some(p.clone()),
-                Some(ScriptItem::Bytes(b)) if b.first() == Some(&0xb1) => lock = Some(p.clone()),
-                _ => {}
-            }
+/// Recognises a tapscript leaf only as an exact whole-script descriptor item
+/// sequence, byte for byte, with `OP_CHECKSIG` (`0xac`) only:
+///
+/// - `[Push(key), Bytes([0xac])]`
+/// - `[Num(seq), Bytes([0xb2, 0x75]), Push(key), Bytes([0xac])]`
+/// - `[Num(lock), Bytes([0xb1, 0x75]), Push(key), Bytes([0xac])]`
+///
+/// Descriptor item boundaries are significant (matching `sequentia-contracts`):
+/// split opcode items such as `["b2", "75"]` and any other script return `None`.
+pub fn read_tapscript(items: &[ScriptItem]) -> Option<ReadableTapscript<'_>> {
+    use ScriptItem::{Bytes, Num, Push};
+    match items {
+        [Push(key), Bytes(op)] if op.as_slice() == [0xac] => Some(ReadableTapscript::Key(key)),
+        [Num(seq), Bytes(lock_op), Push(key), Bytes(sig_op)]
+            if lock_op.as_slice() == [0xb2, 0x75] && sig_op.as_slice() == [0xac] =>
+        {
+            Some(ReadableTapscript::RelativeLockThenKey { sequence: seq, key })
         }
+        [Num(lock), Bytes(lock_op), Push(key), Bytes(sig_op)]
+            if lock_op.as_slice() == [0xb1, 0x75] && sig_op.as_slice() == [0xac] =>
+        {
+            Some(ReadableTapscript::LockTimeThenKey {
+                lock_time: lock,
+                key,
+            })
+        }
+        _ => None,
     }
-    (seq, lock)
+}
+
+/// The signing key parameter of a readable tapscript leaf, or empty when the
+/// script is not one of the exact whole-script forms recognised by
+/// [`read_tapscript`].
+///
+/// This inspects raw script items only (without parameter type/role checks or
+/// carried covenant entries); use [`Template::paths`] for the authoritative
+/// path classification and witness requirements.
+pub fn tapscript_keys(items: &[ScriptItem]) -> Vec<String> {
+    match read_tapscript(items) {
+        Some(
+            ReadableTapscript::Key(k)
+            | ReadableTapscript::RelativeLockThenKey { key: k, .. }
+            | ReadableTapscript::LockTimeThenKey { key: k, .. },
+        ) => vec![k.to_string()],
+        None => Vec::new(),
+    }
+}
+
+/// The `(sequence_param, lock_time_param)` of a readable tapscript leaf, or
+/// `(None, None)` when the script is not one of the exact whole-script forms
+/// recognised by [`read_tapscript`].
+///
+/// This inspects raw script items only (without parameter type/role checks or
+/// carried covenant entries); use [`Template::paths`] for the authoritative
+/// path classification and lock parameters.
+pub fn tapscript_locks(items: &[ScriptItem]) -> (Option<String>, Option<String>) {
+    match read_tapscript(items) {
+        Some(ReadableTapscript::RelativeLockThenKey { sequence, .. }) => {
+            (Some(sequence.to_string()), None)
+        }
+        Some(ReadableTapscript::LockTimeThenKey { lock_time, .. }) => {
+            (None, Some(lock_time.to_string()))
+        }
+        Some(ReadableTapscript::Key(_)) | None => (None, None),
+    }
 }
 
 /// An instance: a template hash, its values and its chain.
@@ -520,5 +634,364 @@ pub fn show_duration(secs: u64) -> String {
         (0, 0, _) => format!("{m} min {s} s"),
         (0, _, _) => format!("{h} h {m} min"),
         _ => format!("{d} d {h} h {m} min"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bytes(h: &str) -> ScriptItem {
+        ScriptItem::Bytes(crate::hex::unhex_any(h).unwrap())
+    }
+    fn push(name: &str) -> ScriptItem {
+        ScriptItem::Push(name.into())
+    }
+    fn num(name: &str) -> ScriptItem {
+        ScriptItem::Num(name.into())
+    }
+
+    #[test]
+    fn exact_whole_script_forms_are_read() {
+        // 1. Key alone: <KEY> OP_CHECKSIG
+        let key_only = [push("KEY"), bytes("ac")];
+        assert_eq!(
+            read_tapscript(&key_only),
+            Some(ReadableTapscript::Key("KEY"))
+        );
+        assert_eq!(tapscript_keys(&key_only), vec!["KEY"]);
+        assert_eq!(tapscript_locks(&key_only), (None, None));
+
+        // 2. Relative lock then key: <DELAY> OP_CSV OP_DROP <KEY> OP_CHECKSIG
+        let csv_key = [num("DELAY"), bytes("b275"), push("KEY"), bytes("ac")];
+        assert_eq!(
+            read_tapscript(&csv_key),
+            Some(ReadableTapscript::RelativeLockThenKey {
+                sequence: "DELAY",
+                key: "KEY",
+            })
+        );
+        assert_eq!(tapscript_keys(&csv_key), vec!["KEY"]);
+        assert_eq!(tapscript_locks(&csv_key), (Some("DELAY".into()), None));
+
+        // 3. Lock time then key: <CLOSE> OP_CLTV OP_DROP <KEY> OP_CHECKSIG
+        let cltv_key = [num("CLOSE"), bytes("b175"), push("KEY"), bytes("ac")];
+        assert_eq!(
+            read_tapscript(&cltv_key),
+            Some(ReadableTapscript::LockTimeThenKey {
+                lock_time: "CLOSE",
+                key: "KEY",
+            })
+        );
+        assert_eq!(tapscript_keys(&cltv_key), vec!["KEY"]);
+        assert_eq!(tapscript_locks(&cltv_key), (None, Some("CLOSE".into())));
+    }
+
+    #[test]
+    fn look_alike_tapscripts_are_refused() {
+        let cases: &[(&str, Vec<ScriptItem>)] = &[
+            // Issue #97 look-alike: <KEY> OP_CHECKSIG OP_DROP OP_1
+            (
+                "checksig_drop_true_single_item",
+                vec![push("KEY"), bytes("ac7551")],
+            ),
+            (
+                "checksig_drop_true_split_items",
+                vec![push("KEY"), bytes("ac"), bytes("7551")],
+            ),
+            // Trailing opcodes on lock forms
+            (
+                "csv_key_trailing_in_sig",
+                vec![num("DELAY"), bytes("b275"), push("KEY"), bytes("ac7551")],
+            ),
+            (
+                "cltv_key_trailing_in_sig",
+                vec![num("CLOSE"), bytes("b175"), push("KEY"), bytes("ac7551")],
+            ),
+            (
+                "csv_key_trailing_item",
+                vec![
+                    num("DELAY"),
+                    bytes("b275"),
+                    push("KEY"),
+                    bytes("ac"),
+                    bytes("51"),
+                ],
+            ),
+            (
+                "cltv_key_trailing_item",
+                vec![
+                    num("CLOSE"),
+                    bytes("b175"),
+                    push("KEY"),
+                    bytes("ac"),
+                    bytes("51"),
+                ],
+            ),
+            // Non-OP_CHECKSIG signature opcodes
+            ("checksigverify_only", vec![push("KEY"), bytes("ad")]),
+            ("checksigverify_true", vec![push("KEY"), bytes("ad51")]),
+            ("checksigadd_only", vec![push("KEY"), bytes("ba")]),
+            ("checksigadd_true", vec![push("KEY"), bytes("ba51")]),
+            (
+                "csv_checksigverify",
+                vec![num("DELAY"), bytes("b275"), push("KEY"), bytes("ad")],
+            ),
+            (
+                "cltv_checksigverify",
+                vec![num("CLOSE"), bytes("b175"), push("KEY"), bytes("ad")],
+            ),
+            (
+                "csv_checksigadd",
+                vec![num("DELAY"), bytes("b275"), push("KEY"), bytes("ba")],
+            ),
+            (
+                "cltv_checksigadd",
+                vec![num("CLOSE"), bytes("b175"), push("KEY"), bytes("ba")],
+            ),
+            // Multi-key scripts
+            (
+                "two_keys_verify_sig",
+                vec![push("A"), bytes("ad"), push("B"), bytes("ac")],
+            ),
+            (
+                "two_keys_sig_sig",
+                vec![push("A"), bytes("ac"), push("B"), bytes("ac")],
+            ),
+            // Lock look-alikes & trailing/missing opcodes
+            (
+                "csv_extra_byte",
+                vec![num("DELAY"), bytes("b27551"), push("KEY"), bytes("ac")],
+            ),
+            (
+                "cltv_extra_byte",
+                vec![num("CLOSE"), bytes("b17551"), push("KEY"), bytes("ac")],
+            ),
+            (
+                "csv_missing_drop",
+                vec![num("DELAY"), bytes("b2"), push("KEY"), bytes("ac")],
+            ),
+            (
+                "cltv_missing_drop",
+                vec![num("CLOSE"), bytes("b1"), push("KEY"), bytes("ac")],
+            ),
+            (
+                "csv_split_drop",
+                vec![
+                    num("DELAY"),
+                    bytes("b2"),
+                    bytes("75"),
+                    push("KEY"),
+                    bytes("ac"),
+                ],
+            ),
+            (
+                "cltv_split_drop",
+                vec![
+                    num("CLOSE"),
+                    bytes("b1"),
+                    bytes("75"),
+                    push("KEY"),
+                    bytes("ac"),
+                ],
+            ),
+            ("csv_without_key", vec![num("DELAY"), bytes("b275")]),
+            ("cltv_without_key", vec![num("CLOSE"), bytes("b175")]),
+            ("csv_then_true", vec![num("DELAY"), bytes("b27551")]),
+            ("cltv_then_true", vec![num("CLOSE"), bytes("b17551")]),
+            (
+                "both_csv_and_cltv",
+                vec![
+                    num("DELAY"),
+                    bytes("b275"),
+                    num("CLOSE"),
+                    bytes("b175"),
+                    push("KEY"),
+                    bytes("ac"),
+                ],
+            ),
+            // Prefix / conditional opcodes
+            (
+                "prefix_opcode_key",
+                vec![bytes("51"), push("KEY"), bytes("ac")],
+            ),
+            (
+                "prefix_opcode_csv_key",
+                vec![
+                    bytes("51"),
+                    num("DELAY"),
+                    bytes("b275"),
+                    push("KEY"),
+                    bytes("ac"),
+                ],
+            ),
+            (
+                "if_else_bypass",
+                vec![bytes("63"), push("KEY"), bytes("ac"), bytes("675168")],
+            ),
+            // Wrong item encoding (Push vs Num)
+            (
+                "push_instead_of_num_csv",
+                vec![push("DELAY"), bytes("b275"), push("KEY"), bytes("ac")],
+            ),
+            (
+                "push_instead_of_num_cltv",
+                vec![push("CLOSE"), bytes("b175"), push("KEY"), bytes("ac")],
+            ),
+            ("num_instead_of_push_key", vec![num("KEY"), bytes("ac")]),
+            // Empty / degenerate
+            ("empty_script", vec![]),
+            (
+                "empty_opcode_bytes",
+                vec![push("KEY"), ScriptItem::Bytes(vec![])],
+            ),
+            (
+                "trailing_empty_bytes",
+                vec![push("KEY"), bytes("ac"), ScriptItem::Bytes(vec![])],
+            ),
+            ("true_only", vec![bytes("51")]),
+        ];
+
+        for (label, items) in cases {
+            assert_eq!(
+                read_tapscript(items),
+                None,
+                "{label}: read_tapscript unexpectedly matched"
+            );
+            assert!(
+                tapscript_keys(items).is_empty(),
+                "{label}: tapscript_keys unexpectedly read {:?}",
+                tapscript_keys(items)
+            );
+            assert_eq!(
+                tapscript_locks(items),
+                (None, None),
+                "{label}: tapscript_locks unexpectedly read {:?}",
+                tapscript_locks(items)
+            );
+        }
+    }
+
+    #[test]
+    fn carried_templates_report_expected_tapscript_paths() {
+        let check = |hash: &str,
+                     path_name: &str,
+                     key: Option<&str>,
+                     seq: Option<&str>,
+                     lock: Option<&str>| {
+            let t = crate::known(hash).unwrap().template().unwrap();
+            let p = t
+                .paths()
+                .into_iter()
+                .find(|p| p.name == path_name)
+                .unwrap_or_else(|| panic!("missing path {path_name}"));
+            assert_eq!(p.kind, "tapscript", "{hash} {path_name}");
+            let expected_witness: Vec<WitnessNeed> = key
+                .into_iter()
+                .map(|k| WitnessNeed {
+                    name: format!("signature of {k}"),
+                    ty: "Signature".into(),
+                    source: format!("signature:{k}"),
+                })
+                .collect();
+            assert_eq!(p.witness, expected_witness, "{hash} {path_name}");
+            assert_eq!(p.sequence_param.as_deref(), seq, "{hash} {path_name}");
+            assert_eq!(p.lock_time_param.as_deref(), lock, "{hash} {path_name}");
+        };
+
+        // Exact-form leaves in carried templates
+        check(
+            crate::known::ONE_KEY_EXIT,
+            "exit",
+            Some("EXIT_KEY"),
+            Some("EXIT_DELAY"),
+            None,
+        );
+        check(
+            crate::known::FAUCET_DRIP,
+            "recover",
+            Some("TREASURY_KEY"),
+            Some("RECOVERY_DELAY"),
+            None,
+        );
+        check(
+            crate::known::CAPPED_SALE,
+            "reclaim",
+            Some("PROJECT_KEY"),
+            None,
+            Some("CLOSE"),
+        );
+
+        // Carried covenant tapscript leaves (keyed by exact template hash)
+        check(
+            crate::known::SUBSCRIPTION_ESCROW,
+            "release",
+            Some("ISSUER_KEY"),
+            None,
+            Some("CLOSE"),
+        );
+        check(
+            crate::known::SUBSCRIPTION_ESCROW,
+            "cancel",
+            Some("ISSUER_KEY"),
+            None,
+            None,
+        );
+        check(
+            crate::known::SUBSCRIPTION_ESCROW,
+            "refund",
+            None,
+            None,
+            Some("DEADLINE"),
+        );
+
+        // The generic script reader does NOT read subscription-escrow's covenant leaves.
+        let esc = crate::known(crate::known::SUBSCRIPTION_ESCROW)
+            .unwrap()
+            .template()
+            .unwrap();
+        for leaf_name in ["release", "cancel", "refund"] {
+            let Some(Node::Tapscript { items, .. }) = esc.leaf(leaf_name) else {
+                panic!("missing tapscript leaf {leaf_name}");
+            };
+            assert_eq!(read_tapscript(items), None, "escrow {leaf_name}");
+            assert!(tapscript_keys(items).is_empty(), "escrow {leaf_name}");
+            assert_eq!(tapscript_locks(items), (None, None), "escrow {leaf_name}");
+        }
+
+        // Every entry in KNOWN_TAPSCRIPT_LEAVES points to a real carried tapscript leaf.
+        for entry in crate::known::KNOWN_TAPSCRIPT_LEAVES {
+            let t = crate::known(entry.template)
+                .unwrap_or_else(|| panic!("unknown template hash {}", entry.template))
+                .template()
+                .unwrap();
+            assert!(
+                matches!(t.leaf(entry.leaf), Some(Node::Tapscript { .. })),
+                "{}: {} is not a tapscript leaf",
+                entry.template,
+                entry.leaf
+            );
+            if let Some(k) = entry.key {
+                assert!(
+                    t.is_pubkey_param(k),
+                    "{}: {k} is not a Pubkey/pubkey param",
+                    entry.template
+                );
+            }
+            if let Some(s) = entry.sequence {
+                assert!(
+                    t.is_sequence_param(s),
+                    "{}: {s} is not a u32/sequence param",
+                    entry.template
+                );
+            }
+            if let Some(l) = entry.lock_time {
+                assert!(
+                    t.is_lock_time_param(l),
+                    "{}: {l} is not a u32 lock-time param",
+                    entry.template
+                );
+            }
+        }
     }
 }

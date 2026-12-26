@@ -110,7 +110,9 @@ impl ContractTemplate {
         self.inner.summary()
     }
 
-    /// Parameters, slots, paths (with what each needs) and leaves, as JSON.
+    /// Parameters, slots, paths (with what each needs; a tapscript leaf whose
+    /// script is not a readable form has path kind `"unreadable"` while its
+    /// structural entry in `leaves` remains `"tapscript"`) and leaves, as JSON.
     pub fn describe(&self) -> Result<String, Error> {
         let t = &self.inner;
         let leaves: Vec<_> = t
@@ -194,7 +196,9 @@ impl ContractInstance {
         json(&self.inner.derived_json())
     }
 
-    /// Each spending path and what its spend needs, as JSON.
+    /// Each spending path and what its spend needs, as JSON. Check `kind`
+    /// (`"simplicity"`, `"tapscript"`, `"unreadable"`, or `"key"`) before
+    /// reading `witness`, since an `"unreadable"` path reports an empty witness.
     pub fn paths(&self) -> Result<String, Error> {
         json(&self.inner.template.paths())
     }

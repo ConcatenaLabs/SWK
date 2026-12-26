@@ -541,6 +541,12 @@ impl Spend {
                 path.name
             )));
         }
+        if path.kind == "unreadable" {
+            return Err(Error::Spend(format!(
+                "path {} is a tapscript leaf whose script the engine does not read",
+                path.name
+            )));
+        }
         let signers = path
             .witness
             .iter()
@@ -607,6 +613,12 @@ impl Spend {
         };
         let lock_time = match (&path.lock_time_param, request.lock_time) {
             (Some(p), _) => {
+                if sequence == 0xffff_ffff {
+                    return Err(Error::Spend(format!(
+                        "path {} checks the lock time {p}; sequence 0xffffffff disables lock time",
+                        path.name
+                    )));
+                }
                 u32::try_from(contract.value_u64(p)?).map_err(|e| Error::Spend(e.to_string()))?
             }
             (None, l) => l.unwrap_or(0),
@@ -1668,12 +1680,65 @@ impl Spend {
                 (cost, earned, annex.map_or(0, |a| a.len()))
             }
             "tapscript" => {
+                match self
+                    .contract
+                    .template
+                    .paths()
+                    .into_iter()
+                    .find(|p| p.name == self.path.name)
+                {
+                    Some(expected) if expected == self.path => {}
+                    _ => {
+                        return Err(Error::Spend(format!(
+                            "path {} is a tapscript leaf whose script the engine does not read",
+                            self.path.name
+                        )));
+                    }
+                }
                 let leaf = self.path.leaf.as_deref().unwrap_or_default();
                 let coins = std::iter::once((self.k, self.contract.clone()))
                     .chain(self.siblings.iter().cloned());
                 for (index, c) in coins {
-                    let script = c.leaf_script(leaf)?;
-                    let cb = c.control_block(leaf)?;
+                    let recomputed = Contract::new(c.template.clone(), c.instance.clone())?;
+                    let script = recomputed.leaf_script(leaf)?;
+                    let cb = recomputed.control_block(leaf)?;
+                    let stored_leaf = c.derived.leaves.get(leaf);
+                    let expected_leaf = recomputed.derived.leaves.get(leaf);
+                    if recomputed.derived.script_pubkey != c.derived.script_pubkey
+                        || stored_leaf.and_then(|l| l.script.as_deref())
+                            != expected_leaf.and_then(|l| l.script.as_deref())
+                        || stored_leaf.and_then(|l| l.control_block.as_deref())
+                            != expected_leaf.and_then(|l| l.control_block.as_deref())
+                    {
+                        return Err(Error::Spend(format!(
+                            "input {index}'s derived tapscript leaf does not match its template and instance"
+                        )));
+                    }
+                    let input_seq = self.tx.input[index].sequence.to_consensus_u32();
+                    if let Some(p) = &self.path.sequence_param {
+                        let need = u32::try_from(c.value_u64(p)?)
+                            .map_err(|e| Error::Spend(e.to_string()))?;
+                        if input_seq != need {
+                            return Err(Error::Spend(format!(
+                                "input {index} checks the relative lock {p} = {need:#x}; the transaction sets {input_seq:#x}"
+                            )));
+                        }
+                    }
+                    if let Some(p) = &self.path.lock_time_param {
+                        let need = u32::try_from(c.value_u64(p)?)
+                            .map_err(|e| Error::Spend(e.to_string()))?;
+                        if input_seq == 0xffff_ffff {
+                            return Err(Error::Spend(format!(
+                                "input {index} checks the lock time {p}; sequence 0xffffffff disables lock time"
+                            )));
+                        }
+                        if self.tx.lock_time.to_consensus_u32() < need {
+                            return Err(Error::Spend(format!(
+                                "input {index} checks the lock time {p} = {need}; the transaction sets {}",
+                                self.tx.lock_time.to_consensus_u32()
+                            )));
+                        }
+                    }
                     let mut stack = Vec::new();
                     if keypair.is_some() {
                         let spend = ScriptPathSpend {
@@ -1705,6 +1770,12 @@ impl Spend {
                     };
                 }
                 (0, 0, 0)
+            }
+            "unreadable" => {
+                return Err(Error::Spend(format!(
+                    "path {} is a tapscript leaf whose script the engine does not read",
+                    self.path.name
+                )))
             }
             k => {
                 return Err(Error::Spend(format!(

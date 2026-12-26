@@ -364,11 +364,17 @@ fn the_key_path_and_a_path_of_two_signatures_are_refused() {
         "{e}"
     );
     c.request.path = "both".into();
+    let both_info = c
+        .contract
+        .template
+        .paths()
+        .into_iter()
+        .find(|p| p.name == "both")
+        .unwrap();
+    assert_eq!(both_info.kind, "unreadable");
+    assert!(both_info.witness.is_empty());
     let e = refused(&c);
-    assert!(
-        e.contains("takes 2 signatures") && e.contains("multisignature path is not spent here"),
-        "{e}"
-    );
+    assert!(e.contains("whose script the engine does not read"), "{e}");
 }
 
 fn encode_bits<F: FnOnce(&mut simplicityhl::simplicity::BitWriter<&mut dyn std::io::Write>)>(
@@ -844,4 +850,650 @@ fn a_witness_bearing_foreign_program_with_annex_and_merkle_path_is_accepted() {
     assert_eq!(tx.input[2].witness.script_witness[0], witness_data.to_vec());
     assert_eq!(tx.input[2].witness.script_witness[1], prog);
     assert_eq!(tx.input[2].witness.script_witness[4], annex);
+}
+
+fn sealed_tapscript_template(
+    params: serde_json::Value,
+    tapscript: serde_json::Value,
+) -> Arc<lwk_contracts::Template> {
+    let mut doc = serde_json::json!({
+        "descriptor": 2,
+        "template": {
+            "budget": { "max": 4000050, "offset": 50, "per_witness_byte": 4 },
+            "internal_key": NUMS,
+            "name": "test/tapscript-leaf",
+            "params": params,
+            "paths": [
+                {
+                    "effect": "Spends the tapscript leaf.",
+                    "leaf": "spend",
+                    "name": "spend",
+                    "who": "the holder of KEY"
+                }
+            ],
+            "slots": [],
+            "summary": "A test tapscript template.",
+            "tree": {
+                "leaf": "spend",
+                "tapscript": tapscript
+            },
+            "version": 1
+        },
+        "chains": [
+            {
+                "name": "sequentia-testnet",
+                "genesis": GENESIS,
+                "bech32_hrp": "tb"
+            }
+        ]
+    });
+    doc["template_hash"] = sequentia_contracts::descriptor::template_hash(&doc["template"]).into();
+    let text = serde_json::to_string(&doc).unwrap();
+    Arc::new(lwk_contracts::Template::new(&text, &BTreeMap::new()).unwrap())
+}
+
+#[test]
+fn look_alike_and_mistyped_tapscript_templates_are_unreadable_and_refused() {
+    let owner = SwSigner::new(OWNER, false).unwrap();
+    let pk = Spend::key_at(&owner, &default_contract_key_path(false))
+        .unwrap()
+        .to_string();
+    let pubkey_param = serde_json::json!({
+        "label": "Signing key",
+        "name": "KEY",
+        "role": "pubkey",
+        "type": "Pubkey"
+    });
+    let u32_seq_param = serde_json::json!({
+        "label": "Relative delay",
+        "name": "DELAY",
+        "role": "sequence",
+        "type": "u32"
+    });
+    let u32_lock_param = serde_json::json!({
+        "label": "Lock time",
+        "name": "CLOSE",
+        "role": "number",
+        "type": "u32"
+    });
+
+    struct ValidCase<'a> {
+        label: &'a str,
+        params: serde_json::Value,
+        script: serde_json::Value,
+        instance_params: BTreeMap<String, String>,
+        want_seq: Option<&'a str>,
+        want_lock: Option<&'a str>,
+        expected_sequence: u32,
+        expected_lock_time: u32,
+        expected_script_prefix: &'a [u8],
+    }
+
+    let u32_height_param = serde_json::json!({
+        "label": "Unlock height",
+        "name": "CLOSE",
+        "role": "height",
+        "type": "u32"
+    });
+    let u32_time_param = serde_json::json!({
+        "label": "Unlock time",
+        "name": "CLOSE",
+        "role": "time",
+        "type": "u32"
+    });
+
+    // Control: the three exact whole-script forms are read, built, approved,
+    // and signed cleanly with the expected sequence, lock time, and leaf script.
+    let valid_cases = [
+        ValidCase {
+            label: "key_only",
+            params: serde_json::json!([pubkey_param]),
+            script: serde_json::json!([{"push": "KEY"}, "ac"]),
+            instance_params: BTreeMap::from([("KEY".into(), pk.clone())]),
+            want_seq: None,
+            want_lock: None,
+            expected_sequence: lwk_contracts::spend::DEFAULT_SEQUENCE,
+            expected_lock_time: 0,
+            expected_script_prefix: &[],
+        },
+        ValidCase {
+            label: "csv_blocks_then_key",
+            params: serde_json::json!([u32_seq_param, pubkey_param]),
+            script: serde_json::json!([{"num": "DELAY"}, "b275", {"push": "KEY"}, "ac"]),
+            instance_params: BTreeMap::from([
+                ("DELAY".into(), "00000010".into()),
+                ("KEY".into(), pk.clone()),
+            ]),
+            want_seq: Some("DELAY"),
+            want_lock: None,
+            expected_sequence: 0x10,
+            expected_lock_time: 0,
+            expected_script_prefix: &[0x60, 0xb2, 0x75],
+        },
+        ValidCase {
+            label: "csv_time_then_key",
+            params: serde_json::json!([u32_seq_param, pubkey_param]),
+            script: serde_json::json!([{"num": "DELAY"}, "b275", {"push": "KEY"}, "ac"]),
+            instance_params: BTreeMap::from([
+                ("DELAY".into(), "00400002".into()),
+                ("KEY".into(), pk.clone()),
+            ]),
+            want_seq: Some("DELAY"),
+            want_lock: None,
+            expected_sequence: 0x0040_0002,
+            expected_lock_time: 0,
+            expected_script_prefix: &[0x03, 0x02, 0x00, 0x40, 0xb2, 0x75],
+        },
+        ValidCase {
+            label: "cltv_number_then_key",
+            params: serde_json::json!([u32_lock_param, pubkey_param]),
+            script: serde_json::json!([{"num": "CLOSE"}, "b175", {"push": "KEY"}, "ac"]),
+            instance_params: BTreeMap::from([
+                ("CLOSE".into(), "00000100".into()),
+                ("KEY".into(), pk.clone()),
+            ]),
+            want_seq: None,
+            want_lock: Some("CLOSE"),
+            expected_sequence: lwk_contracts::spend::DEFAULT_SEQUENCE,
+            expected_lock_time: 0x100,
+            expected_script_prefix: &[0x02, 0x00, 0x01, 0xb1, 0x75],
+        },
+        ValidCase {
+            label: "cltv_height_then_key",
+            params: serde_json::json!([u32_height_param, pubkey_param]),
+            script: serde_json::json!([{"num": "CLOSE"}, "b175", {"push": "KEY"}, "ac"]),
+            instance_params: BTreeMap::from([
+                ("CLOSE".into(), "00000100".into()),
+                ("KEY".into(), pk.clone()),
+            ]),
+            want_seq: None,
+            want_lock: Some("CLOSE"),
+            expected_sequence: lwk_contracts::spend::DEFAULT_SEQUENCE,
+            expected_lock_time: 0x100,
+            expected_script_prefix: &[0x02, 0x00, 0x01, 0xb1, 0x75],
+        },
+        ValidCase {
+            label: "cltv_time_then_key",
+            params: serde_json::json!([u32_time_param, pubkey_param]),
+            script: serde_json::json!([{"num": "CLOSE"}, "b175", {"push": "KEY"}, "ac"]),
+            instance_params: BTreeMap::from([
+                ("CLOSE".into(), "65000000".into()),
+                ("KEY".into(), pk.clone()),
+            ]),
+            want_seq: None,
+            want_lock: Some("CLOSE"),
+            expected_sequence: lwk_contracts::spend::DEFAULT_SEQUENCE,
+            expected_lock_time: 0x6500_0000,
+            expected_script_prefix: &[0x04, 0x00, 0x00, 0x00, 0x65, 0xb1, 0x75],
+        },
+    ];
+    let pk_bytes = lwk_contracts::hex::unhex_any(&pk).unwrap();
+    for tc in &valid_cases {
+        let label = tc.label;
+        let template = sealed_tapscript_template(tc.params.clone(), tc.script.clone());
+        let path = &template.paths()[0];
+        assert_eq!(path.kind, "tapscript", "{label}");
+        assert_eq!(path.witness.len(), 1, "{label}");
+        assert_eq!(path.witness[0].source, "signature:KEY", "{label}");
+        assert_eq!(path.sequence_param.as_deref(), tc.want_seq, "{label}");
+        assert_eq!(path.lock_time_param.as_deref(), tc.want_lock, "{label}");
+
+        let contract = Arc::new(
+            Contract::new(
+                template.clone(),
+                Instance {
+                    instance: 2,
+                    template_hash: template.hash().into(),
+                    params: tc.instance_params.clone(),
+                    slots: BTreeMap::new(),
+                    genesis: Some(GENESIS.into()),
+                },
+            )
+            .unwrap(),
+        );
+        let mut c = case();
+        c.contract = contract.clone();
+        c.request.path = "spend".into();
+        c.request.coin.script_pubkey = contract.derived.script_pubkey.clone();
+        c.facts.coin_height = Some(100);
+        c.facts.coin_start_median_time = Some(0x6500_0000);
+        c.facts.tip_height = 500;
+        c.facts.tip_median_time = 0x6600_0000;
+        let spend = build(&c).unwrap_or_else(|e| panic!("{label} should build cleanly: {e}"));
+        assert_eq!(spend.sequence(), tc.expected_sequence, "{label}");
+        assert_eq!(
+            spend.tx.lock_time.to_consensus_u32(),
+            tc.expected_lock_time,
+            "{label}"
+        );
+        let approval = Approval::prepare(
+            spend,
+            WalletView {
+                known: vec![template.hash().into()],
+                ..Default::default()
+            },
+            &c.owner,
+        )
+        .unwrap_or_else(|e| panic!("{label} should prepare cleanly: {e}"));
+        let tx = approval
+            .sign(approval.digest(), &c.owner)
+            .unwrap_or_else(|e| panic!("{label} should sign cleanly: {e}"));
+        let wit = &tx.input[0].witness.script_witness;
+        assert_eq!(wit.len(), 3, "{label}");
+        assert_eq!(wit[0].len(), 64, "{label}: Schnorr default sig");
+        let mut want_script = tc.expected_script_prefix.to_vec();
+        want_script.push(32);
+        want_script.extend_from_slice(&pk_bytes);
+        want_script.push(0xac);
+        assert_eq!(wit[1], want_script, "{label}: exact leaf script bytes");
+    }
+
+    // Look-alikes and mistyped parameter forms must be reported as `unreadable`
+    // (no key, no locks) and refused by `Spend::build`.
+    let bad_cases: &[(
+        &str,
+        serde_json::Value,
+        serde_json::Value,
+        BTreeMap<String, String>,
+    )] = &[
+        (
+            "checksig_drop_true",
+            serde_json::json!([pubkey_param]),
+            serde_json::json!([{"push": "KEY"}, "ac7551"]),
+            BTreeMap::from([("KEY".into(), pk.clone())]),
+        ),
+        (
+            "checksig_split_drop_true",
+            serde_json::json!([pubkey_param]),
+            serde_json::json!([{"push": "KEY"}, "ac", "7551"]),
+            BTreeMap::from([("KEY".into(), pk.clone())]),
+        ),
+        (
+            "checksigverify",
+            serde_json::json!([pubkey_param]),
+            serde_json::json!([{"push": "KEY"}, "ad"]),
+            BTreeMap::from([("KEY".into(), pk.clone())]),
+        ),
+        (
+            "checksigadd",
+            serde_json::json!([pubkey_param]),
+            serde_json::json!([{"push": "KEY"}, "ba"]),
+            BTreeMap::from([("KEY".into(), pk.clone())]),
+        ),
+        (
+            "csv_trailing_opcode",
+            serde_json::json!([u32_seq_param, pubkey_param]),
+            serde_json::json!([{"num": "DELAY"}, "b27551", {"push": "KEY"}, "ac"]),
+            BTreeMap::from([
+                ("DELAY".into(), "00000010".into()),
+                ("KEY".into(), pk.clone()),
+            ]),
+        ),
+        (
+            "cltv_trailing_opcode",
+            serde_json::json!([u32_lock_param, pubkey_param]),
+            serde_json::json!([{"num": "CLOSE"}, "b175", {"push": "KEY"}, "ac7551"]),
+            BTreeMap::from([
+                ("CLOSE".into(), "00000100".into()),
+                ("KEY".into(), pk.clone()),
+            ]),
+        ),
+        (
+            "prefix_opcode",
+            serde_json::json!([pubkey_param]),
+            serde_json::json!(["51", {"push": "KEY"}, "ac"]),
+            BTreeMap::from([("KEY".into(), pk.clone())]),
+        ),
+        (
+            "u64_key_bip342_unknown_pubkey_type",
+            serde_json::json!([{"label": "Not a 32-byte key", "name": "KEY", "role": "number", "type": "u64"}]),
+            serde_json::json!([{"push": "KEY"}, "ac"]),
+            BTreeMap::from([("KEY".into(), "0000000000000001".into())]),
+        ),
+        (
+            "u256_hash_not_pubkey",
+            serde_json::json!([{"label": "Not a pubkey", "name": "KEY", "role": "hash", "type": "u256"}]),
+            serde_json::json!([{"push": "KEY"}, "ac"]),
+            BTreeMap::from([("KEY".into(), pk.clone())]),
+        ),
+        (
+            "csv_u32_number_role_allows_disable_bit",
+            serde_json::json!([
+                {"label": "Disguised sequence", "name": "DELAY", "role": "number", "type": "u32"},
+                pubkey_param
+            ]),
+            serde_json::json!([{"num": "DELAY"}, "b275", {"push": "KEY"}, "ac"]),
+            BTreeMap::from([
+                ("DELAY".into(), "80000010".into()),
+                ("KEY".into(), pk.clone()),
+            ]),
+        ),
+        (
+            "cltv_sequence_role_rejected",
+            serde_json::json!([
+                {"label": "Wrong lock role", "name": "CLOSE", "role": "sequence", "type": "u32"},
+                pubkey_param
+            ]),
+            serde_json::json!([{"num": "CLOSE"}, "b175", {"push": "KEY"}, "ac"]),
+            BTreeMap::from([
+                ("CLOSE".into(), "00000100".into()),
+                ("KEY".into(), pk.clone()),
+            ]),
+        ),
+        (
+            "cltv_amount_role_rejected",
+            serde_json::json!([
+                {"label": "Wrong lock role", "name": "CLOSE", "role": "amount", "type": "u32"},
+                pubkey_param
+            ]),
+            serde_json::json!([{"num": "CLOSE"}, "b175", {"push": "KEY"}, "ac"]),
+            BTreeMap::from([
+                ("CLOSE".into(), "00000100".into()),
+                ("KEY".into(), pk.clone()),
+            ]),
+        ),
+        (
+            "u64_sequence_param",
+            serde_json::json!([
+                {"label": "Wide delay", "name": "DELAY", "role": "number", "type": "u64"},
+                pubkey_param
+            ]),
+            serde_json::json!([{"num": "DELAY"}, "b275", {"push": "KEY"}, "ac"]),
+            BTreeMap::from([
+                ("DELAY".into(), "0000000000000010".into()),
+                ("KEY".into(), pk.clone()),
+            ]),
+        ),
+        (
+            "u64_lock_time_param",
+            serde_json::json!([
+                {"label": "Wide lock", "name": "CLOSE", "role": "number", "type": "u64"},
+                pubkey_param
+            ]),
+            serde_json::json!([{"num": "CLOSE"}, "b175", {"push": "KEY"}, "ac"]),
+            BTreeMap::from([
+                ("CLOSE".into(), "0000000000000100".into()),
+                ("KEY".into(), pk.clone()),
+            ]),
+        ),
+    ];
+
+    for (label, params, script, instance_params) in bad_cases {
+        let template = sealed_tapscript_template(params.clone(), script.clone());
+        let path = &template.paths()[0];
+        assert_eq!(path.kind, "unreadable", "{label}");
+        assert!(path.witness.is_empty(), "{label}");
+        assert_eq!(path.sequence_param, None, "{label}");
+        assert_eq!(path.lock_time_param, None, "{label}");
+
+        let contract = Arc::new(
+            Contract::new(
+                template.clone(),
+                Instance {
+                    instance: 2,
+                    template_hash: template.hash().into(),
+                    params: instance_params.clone(),
+                    slots: BTreeMap::new(),
+                    genesis: Some(GENESIS.into()),
+                },
+            )
+            .unwrap(),
+        );
+        let mut c = case();
+        c.contract = contract.clone();
+        c.request.path = "spend".into();
+        c.request.coin.script_pubkey = contract.derived.script_pubkey.clone();
+        let e = refused(&c);
+        assert!(
+            e.contains("whose script the engine does not read"),
+            "{label}: unexpected error: {e}"
+        );
+    }
+
+    // Tampering with a carried covenant template (subscription-escrow) changes
+    // its template hash, so its leaves are no longer read.
+    let mut esc: serde_json::Value =
+        serde_json::from_str(known(known::SUBSCRIPTION_ESCROW).unwrap().descriptor).unwrap();
+    let release_items = esc["template"]["tree"]["branch"][0]["branch"][0]["tapscript"]
+        .as_array_mut()
+        .unwrap();
+    *release_items.last_mut().unwrap() = serde_json::json!("ac7551");
+    esc["template_hash"] = sequentia_contracts::descriptor::template_hash(&esc["template"]).into();
+    let tampered =
+        lwk_contracts::Template::new(&serde_json::to_string(&esc).unwrap(), &BTreeMap::new())
+            .unwrap();
+    for p in tampered.paths() {
+        assert_eq!(p.kind, "unreadable", "tampered escrow path {}", p.name);
+        assert!(p.witness.is_empty(), "tampered escrow path {}", p.name);
+        assert_eq!(p.sequence_param, None, "tampered escrow path {}", p.name);
+        assert_eq!(p.lock_time_param, None, "tampered escrow path {}", p.name);
+    }
+
+    // Defense in depth: even if a built Spend is mutated after `Spend::build`
+    // (swapped contract, changed path.leaf, changed path.witness, or
+    // path.kind = "unreadable"), Approval/finalize still refuses before signing.
+    let good_t = sealed_tapscript_template(
+        serde_json::json!([pubkey_param]),
+        serde_json::json!([{"push": "KEY"}, "ac"]),
+    );
+    let good_c = Arc::new(
+        Contract::new(
+            good_t.clone(),
+            Instance {
+                instance: 2,
+                template_hash: good_t.hash().into(),
+                params: BTreeMap::from([("KEY".into(), pk.clone())]),
+                slots: BTreeMap::new(),
+                genesis: Some(GENESIS.into()),
+            },
+        )
+        .unwrap(),
+    );
+    let bad_t = sealed_tapscript_template(
+        serde_json::json!([pubkey_param]),
+        serde_json::json!([{"push": "KEY"}, "ac7551"]),
+    );
+    let bad_c = Arc::new(
+        Contract::new(
+            bad_t.clone(),
+            Instance {
+                instance: 2,
+                template_hash: bad_t.hash().into(),
+                params: BTreeMap::from([("KEY".into(), pk)]),
+                slots: BTreeMap::new(),
+                genesis: Some(GENESIS.into()),
+            },
+        )
+        .unwrap(),
+    );
+    let mut c = case();
+    c.contract = good_c.clone();
+    c.request.path = "spend".into();
+    c.request.coin.script_pubkey = good_c.derived.script_pubkey.clone();
+    let base_spend = build(&c).unwrap();
+    let good_view = WalletView {
+        known: vec![good_t.hash().into()],
+        ..Default::default()
+    };
+
+    // 1. Swapped contract to an unreadable look-alike template.
+    let mut swapped = base_spend.clone();
+    swapped.contract = bad_c.clone();
+    swapped.coin.script_pubkey = bad_c.script_pubkey();
+    let err = Approval::prepare(
+        swapped,
+        WalletView {
+            known: vec![bad_t.hash().into()],
+            ..Default::default()
+        },
+        &c.owner,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        err.contains("whose script the engine does not read"),
+        "swapped contract: {err}"
+    );
+
+    // 2. Mutated `path.kind = "unreadable"` hits the finalize unreadable arm.
+    let mut unreadable = base_spend.clone();
+    unreadable.path.kind = "unreadable".into();
+    let err = Approval::prepare(unreadable, good_view.clone(), &c.owner)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("whose script the engine does not read"),
+        "unreadable kind: {err}"
+    );
+
+    // 3. Mutated `path.leaf` diverges from template's path definition.
+    let mut bad_leaf = base_spend.clone();
+    bad_leaf.path.leaf = Some("other".into());
+    let err = Approval::prepare(bad_leaf, good_view.clone(), &c.owner)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("whose script the engine does not read"),
+        "mutated leaf: {err}"
+    );
+
+    // 4. Mutated `path.witness` (cleared) diverges from template's path definition.
+    let mut bad_witness = base_spend.clone();
+    bad_witness.path.witness.clear();
+    let err = Approval::prepare(bad_witness, good_view.clone(), &c.owner)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("whose script the engine does not read"),
+        "mutated witness: {err}"
+    );
+
+    // 5. Mutated `Contract.derived` leaf script (both valid and malformed hex)
+    // is refused by `finalize` without panicking.
+    for bad_hex in [
+        format!("20{}ac7551", lwk_contracts::hex::hex(&pk_bytes)),
+        "not-even-hex!".to_string(),
+    ] {
+        let mut tampered_derived = base_spend.clone();
+        let mut c_copy = (*tampered_derived.contract).clone();
+        c_copy.derived.leaves.get_mut("spend").unwrap().script = Some(bad_hex);
+        tampered_derived.contract = Arc::new(c_copy);
+        let err = Approval::prepare(tampered_derived, good_view.clone(), &c.owner)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("derived tapscript leaf does not match"),
+            "tampered derived leaf: {err}"
+        );
+    }
+
+    // 6. A CLTV path refuses sequence `0xffffffff` both at build time and if
+    // mutated onto `Spend.tx` afterwards.
+    let cltv_t = sealed_tapscript_template(
+        serde_json::json!([u32_lock_param, pubkey_param]),
+        serde_json::json!([{"num": "CLOSE"}, "b175", {"push": "KEY"}, "ac"]),
+    );
+    let cltv_c = Arc::new(
+        Contract::new(
+            cltv_t.clone(),
+            Instance {
+                instance: 2,
+                template_hash: cltv_t.hash().into(),
+                params: BTreeMap::from([
+                    ("CLOSE".into(), "00000100".into()),
+                    ("KEY".into(), lwk_contracts::hex::hex(&pk_bytes)),
+                ]),
+                slots: BTreeMap::new(),
+                genesis: Some(GENESIS.into()),
+            },
+        )
+        .unwrap(),
+    );
+    let mut c = case();
+    c.contract = cltv_c.clone();
+    c.request.path = "spend".into();
+    c.request.sequence = Some(0xffff_ffff);
+    c.request.coin.script_pubkey = cltv_c.derived.script_pubkey.clone();
+    let err = refused(&c);
+    assert!(
+        err.contains("disables lock time"),
+        "expected final-sequence refusal on CLTV path, got: {err}"
+    );
+    c.request.sequence = None;
+    c.facts.tip_height = 500;
+    let mut cltv_spend = build(&c).unwrap();
+    cltv_spend.tx.input[0].sequence = simplicityhl::elements::Sequence::MAX;
+    let err = Approval::prepare(
+        cltv_spend,
+        WalletView {
+            known: vec![cltv_t.hash().into()],
+            ..Default::default()
+        },
+        &c.owner,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        err.contains("disables lock time"),
+        "expected post-build final-sequence refusal on CLTV path, got: {err}"
+    );
+
+    // 7. Carried `subscription-escrow` covenant paths (`cancel` with issuer key
+    // and `refund` with no signature and `DEADLINE`) build, prepare, and sign.
+    let esc_t = Arc::new(
+        known(known::SUBSCRIPTION_ESCROW)
+            .unwrap()
+            .template()
+            .unwrap(),
+    );
+    let esc_c = Arc::new(
+        Contract::new(
+            esc_t.clone(),
+            Instance {
+                instance: 2,
+                template_hash: known::SUBSCRIPTION_ESCROW.into(),
+                params: BTreeMap::from([
+                    ("PAY_ASSET".into(), "11".repeat(32)),
+                    ("ISSUER_KEY".into(), lwk_contracts::hex::hex(&pk_bytes)),
+                    ("ISSUER_SCRIPT".into(), "22".repeat(32)),
+                    ("MINIMUM".into(), "0000000000010000".into()),
+                    ("CLOSE".into(), "00000100".into()),
+                    ("REFUND_SCRIPT".into(), "33".repeat(32)),
+                    ("DEADLINE".into(), "00000200".into()),
+                    ("FEE_CAP".into(), "0000000000001000".into()),
+                    ("SUBSCRIPTION".into(), "44".repeat(32)),
+                ]),
+                slots: BTreeMap::new(),
+                genesis: Some(GENESIS.into()),
+            },
+        )
+        .unwrap(),
+    );
+    let esc_view = WalletView {
+        known: vec![known::SUBSCRIPTION_ESCROW.into()],
+        ..Default::default()
+    };
+    let mut cancel_case = case();
+    cancel_case.contract = esc_c.clone();
+    cancel_case.request.path = "cancel".into();
+    cancel_case.request.coin.script_pubkey = esc_c.derived.script_pubkey.clone();
+    let cancel_spend = build(&cancel_case).unwrap();
+    let cancel_tx = Approval::prepare(cancel_spend, esc_view.clone(), &cancel_case.owner)
+        .and_then(|a| a.sign(a.digest(), &cancel_case.owner))
+        .unwrap();
+    assert_eq!(cancel_tx.input[0].witness.script_witness.len(), 3);
+    assert_eq!(cancel_tx.input[0].witness.script_witness[0].len(), 64);
+
+    let mut refund_case = case();
+    refund_case.contract = esc_c.clone();
+    refund_case.request.path = "refund".into();
+    refund_case.request.coin.script_pubkey = esc_c.derived.script_pubkey.clone();
+    refund_case.facts.tip_height = 0x300;
+    let refund_spend = build(&refund_case).unwrap();
+    assert_eq!(refund_spend.tx.lock_time.to_consensus_u32(), 0x200);
+    let refund_tx = Approval::prepare(refund_spend, esc_view, &refund_case.owner)
+        .and_then(|a| a.sign(a.digest(), &refund_case.owner))
+        .unwrap();
+    // Signature-free tapscript leaf: `[leaf_script, control_block]`.
+    assert_eq!(refund_tx.input[0].witness.script_witness.len(), 2);
 }

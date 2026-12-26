@@ -188,6 +188,55 @@ pub fn has_selectors(template: &str) -> bool {
     PATH_SELECTORS.iter().any(|(t, ..)| *t == template)
 }
 
+/// A carried covenant tapscript leaf whose script is not one of the three
+/// generic exact-form leaves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KnownTapscriptLeaf {
+    pub template: &'static str,
+    pub leaf: &'static str,
+    pub key: Option<&'static str>,
+    pub sequence: Option<&'static str>,
+    pub lock_time: Option<&'static str>,
+}
+
+/// Tapscript leaves of carried templates whose scripts are covenants rather
+/// than one of the three generic exact-form leaves.
+///
+/// Keyed by template hash so only the exact carried descriptor matches; any
+/// other template's tapscript leaves are read strictly by whole-script form.
+pub const KNOWN_TAPSCRIPT_LEAVES: &[KnownTapscriptLeaf] = &[
+    KnownTapscriptLeaf {
+        template: SUBSCRIPTION_ESCROW,
+        leaf: "release",
+        key: Some("ISSUER_KEY"),
+        sequence: None,
+        lock_time: Some("CLOSE"),
+    },
+    KnownTapscriptLeaf {
+        template: SUBSCRIPTION_ESCROW,
+        leaf: "cancel",
+        key: Some("ISSUER_KEY"),
+        sequence: None,
+        lock_time: None,
+    },
+    KnownTapscriptLeaf {
+        template: SUBSCRIPTION_ESCROW,
+        leaf: "refund",
+        key: None,
+        sequence: None,
+        lock_time: Some("DEADLINE"),
+    },
+];
+
+/// The carried covenant tapscript leaf entry, when this kit carries the exact
+/// template hash.
+pub fn tapscript_leaf(template: &str, leaf: &str) -> Option<KnownTapscriptLeaf> {
+    KNOWN_TAPSCRIPT_LEAVES
+        .iter()
+        .copied()
+        .find(|entry| entry.template == template && entry.leaf == leaf)
+}
+
 impl KnownTemplate {
     pub fn sources(&self) -> BTreeMap<String, String> {
         self.sources
