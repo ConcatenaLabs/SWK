@@ -26,6 +26,9 @@ use crate::hex::{hex, unhex};
 pub const SEQUENCE_TIME_FLAG: u32 = 1 << 22;
 /// BIP68's disable flag.
 pub const SEQUENCE_DISABLE_FLAG: u32 = 1 << 31;
+/// BIP65's lock-time domain boundary: values strictly below are block heights,
+/// values at or above are Unix timestamps.
+pub const LOCK_TIME_THRESHOLD: u32 = 500_000_000;
 
 /// A checked template: its descriptor, its model, and each Simplicity leaf
 /// compiled from the text it was handed.
@@ -503,11 +506,19 @@ impl Contract {
             .model
             .derive(&instance.params, &instance.slots)
             .map_err(Error::Instance)?;
-        Ok(Contract {
+        let contract = Contract {
             template,
             instance,
             derived,
-        })
+        };
+        for path in contract.template.paths() {
+            if let Some(p) = &path.lock_time_param {
+                contract
+                    .lock_time_value_checked(p)
+                    .map_err(Error::Instance)?;
+            }
+        }
+        Ok(contract)
     }
 
     /// The same instance with other slot values: its next state.
@@ -568,6 +579,37 @@ impl Contract {
             return Err(Error::Spend(format!("{name} is wider than 8 bytes")));
         }
         Ok(b.iter().fold(0u64, |acc, x| (acc << 8) | u64::from(*x)))
+    }
+
+    fn lock_time_value_checked(&self, param: &str) -> Result<u32, String> {
+        let v = self
+            .value_u64(param)
+            .map_err(|e| e.to_string())
+            .and_then(|n| u32::try_from(n).map_err(|e| e.to_string()))?;
+        let role = self
+            .template
+            .field_param(param)
+            .filter(|(_, is_slot)| !is_slot)
+            .map(|(p, _)| p.role.as_str());
+        match role {
+            Some("height") if v >= LOCK_TIME_THRESHOLD => Err(format!(
+                "lock-time parameter {param} has role height, so {v} (>= {LOCK_TIME_THRESHOLD}) would execute as a unix time under BIP65"
+            )),
+            Some("time") if v < LOCK_TIME_THRESHOLD => Err(format!(
+                "lock-time parameter {param} has role time, so {v} (< {LOCK_TIME_THRESHOLD}) would execute as a block height under BIP65"
+            )),
+            Some("height" | "time" | "number") => Ok(v),
+            other => Err(format!(
+                "lock-time parameter {param} has unsupported role {}",
+                other.unwrap_or("unknown")
+            )),
+        }
+    }
+
+    /// Reads a tapscript lock-time parameter (`u32`) and enforces BIP65
+    /// role/domain consistency (`height` `< 500_000_000`, `time` `>= 500_000_000`).
+    pub(crate) fn lock_time_value(&self, param: &str) -> Result<u32, Error> {
+        self.lock_time_value_checked(param).map_err(Error::Spend)
     }
 
     /// The derivation as the golden vectors write it (version 2 form).

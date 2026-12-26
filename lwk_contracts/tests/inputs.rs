@@ -1496,4 +1496,199 @@ fn look_alike_and_mistyped_tapscript_templates_are_unreadable_and_refused() {
         .unwrap();
     // Signature-free tapscript leaf: `[leaf_script, control_block]`.
     assert_eq!(refund_tx.input[0].witness.script_witness.len(), 2);
+
+    // 8. Cross-domain `height` / `time` OP_CLTV parameter values are refused
+    // at `Contract::new`, `Spend::build`, and `Approval::prepare`/`finalize`.
+    let height_t = sealed_tapscript_template(
+        serde_json::json!([u32_height_param, pubkey_param]),
+        serde_json::json!([{"num": "CLOSE"}, "b175", {"push": "KEY"}, "ac"]),
+    );
+    let time_t = sealed_tapscript_template(
+        serde_json::json!([u32_time_param, pubkey_param]),
+        serde_json::json!([{"num": "CLOSE"}, "b175", {"push": "KEY"}, "ac"]),
+    );
+    // `role == "height"` with `500_000_000` (0x1dcd6500): BIP65 would read as unix time.
+    let err = Contract::new(
+        height_t.clone(),
+        Instance {
+            instance: 2,
+            template_hash: height_t.hash().into(),
+            params: BTreeMap::from([
+                ("CLOSE".into(), "1dcd6500".into()),
+                ("KEY".into(), lwk_contracts::hex::hex(&pk_bytes)),
+            ]),
+            slots: BTreeMap::new(),
+            genesis: Some(GENESIS.into()),
+        },
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        err.contains("role height") && err.contains("BIP65"),
+        "expected cross-domain height refusal, got: {err}"
+    );
+    // `role == "time"` with `499_999_999` (0x1dcd64ff) and `0`: BIP65 would read as height.
+    for bad_time in ["1dcd64ff", "00000000"] {
+        let err = Contract::new(
+            time_t.clone(),
+            Instance {
+                instance: 2,
+                template_hash: time_t.hash().into(),
+                params: BTreeMap::from([
+                    ("CLOSE".into(), bad_time.into()),
+                    ("KEY".into(), lwk_contracts::hex::hex(&pk_bytes)),
+                ]),
+                slots: BTreeMap::new(),
+                genesis: Some(GENESIS.into()),
+            },
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("role time") && err.contains("BIP65"),
+            "expected cross-domain time refusal for {bad_time}, got: {err}"
+        );
+    }
+
+    // Defense in depth: even if a valid height-locked contract's instance param
+    // is mutated to `500_000_000` after `Contract::new`, `Spend::build` and
+    // `Approval::prepare`/`finalize` both refuse it.
+    let valid_height_c = Contract::new(
+        height_t.clone(),
+        Instance {
+            instance: 2,
+            template_hash: height_t.hash().into(),
+            params: BTreeMap::from([
+                ("CLOSE".into(), "00061a80".into()), // 400_000
+                ("KEY".into(), lwk_contracts::hex::hex(&pk_bytes)),
+            ]),
+            slots: BTreeMap::new(),
+            genesis: Some(GENESIS.into()),
+        },
+    )
+    .unwrap();
+    let mut mutated_height_c = valid_height_c.clone();
+    mutated_height_c
+        .instance
+        .params
+        .insert("CLOSE".into(), "1dcd6500".into());
+    let mut c = case();
+    c.contract = Arc::new(mutated_height_c);
+    c.request.path = "spend".into();
+    c.request.coin.script_pubkey = valid_height_c.derived.script_pubkey.clone();
+    let err = refused(&c);
+    assert!(
+        err.contains("role height") && err.contains("BIP65"),
+        "expected build-time cross-domain height refusal, got: {err}"
+    );
+
+    // 9. `request.lock_time` validation in `Spend::build_with_coins`:
+    // cross-domain or below `need` is refused; same-domain `>= need` is honored.
+    let valid_height_arc = Arc::new(valid_height_c);
+    let mut c = case();
+    c.contract = valid_height_arc.clone();
+    c.request.path = "spend".into();
+    c.request.coin.script_pubkey = valid_height_arc.derived.script_pubkey.clone();
+    c.facts.tip_height = 500_000;
+    c.facts.tip_median_time = 0x6600_0000;
+
+    // Cross-domain `request.lock_time` (`500_000_000` vs height `400_000`).
+    c.request.lock_time = Some(500_000_000);
+    let err = refused(&c);
+    assert!(
+        err.contains("opposite BIP65 domain"),
+        "expected cross-domain request.lock_time refusal, got: {err}"
+    );
+    // Same-domain `request.lock_time` below `need` (`399_999` < `400_000`).
+    c.request.lock_time = Some(399_999);
+    let err = refused(&c);
+    assert!(
+        err.contains("checks the lock time CLOSE = 400000; the request sets 399999"),
+        "expected lower request.lock_time refusal, got: {err}"
+    );
+    // Same-domain `request.lock_time` >= `need` (`450_000`) is honored.
+    c.request.lock_time = Some(450_000);
+    let spend_450k = build(&c).unwrap();
+    assert_eq!(spend_450k.tx.lock_time.to_consensus_u32(), 450_000);
+    let tx_450k = Approval::prepare(
+        spend_450k.clone(),
+        WalletView {
+            known: vec![height_t.hash().into()],
+            ..Default::default()
+        },
+        &c.owner,
+    )
+    .and_then(|a| a.sign(a.digest(), &c.owner))
+    .unwrap();
+    assert_eq!(tx_450k.lock_time.to_consensus_u32(), 450_000);
+
+    // 10. Post-build mutated `tx.lock_time = 500_000_000` (1985 unix time,
+    // which passes `check_locks`) on a height-lock `need = 400_000` is refused
+    // by `Spend::finalize` for BIP65 domain mismatch.
+    let mut mutated_lock = spend_450k;
+    mutated_lock.tx.lock_time = simplicityhl::elements::LockTime::from_consensus(500_000_000);
+    let err = Approval::prepare(
+        mutated_lock,
+        WalletView {
+            known: vec![height_t.hash().into()],
+            ..Default::default()
+        },
+        &c.owner,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        err.contains("opposite BIP65 domain"),
+        "expected post-build BIP65 domain refusal in finalize, got: {err}"
+    );
+
+    // 11. Post-build mutated `tx.version = 1` on a CSV path is refused by
+    // `check_locks` and `Spend::finalize`.
+    let csv_t = sealed_tapscript_template(
+        serde_json::json!([u32_seq_param, pubkey_param]),
+        serde_json::json!([{"num": "DELAY"}, "b275", {"push": "KEY"}, "ac"]),
+    );
+    let csv_c = Arc::new(
+        Contract::new(
+            csv_t.clone(),
+            Instance {
+                instance: 2,
+                template_hash: csv_t.hash().into(),
+                params: BTreeMap::from([
+                    ("DELAY".into(), "00000010".into()),
+                    ("KEY".into(), lwk_contracts::hex::hex(&pk_bytes)),
+                ]),
+                slots: BTreeMap::new(),
+                genesis: Some(GENESIS.into()),
+            },
+        )
+        .unwrap(),
+    );
+    let mut c = case();
+    c.contract = csv_c.clone();
+    c.request.path = "spend".into();
+    c.request.coin.script_pubkey = csv_c.derived.script_pubkey.clone();
+    c.facts.coin_height = Some(100);
+    c.facts.tip_height = 500;
+    let mut csv_spend = build(&c).unwrap();
+    csv_spend.tx.version = 1;
+    let err = csv_spend.check_locks().unwrap_err().to_string();
+    assert!(
+        err.contains("version 2 required"),
+        "expected check_locks tx.version < 2 refusal on CSV, got: {err}"
+    );
+    let err = Approval::prepare(
+        csv_spend,
+        WalletView {
+            known: vec![csv_t.hash().into()],
+            ..Default::default()
+        },
+        &c.owner,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        err.contains("version 2 required"),
+        "expected Approval::prepare tx.version < 2 refusal on CSV, got: {err}"
+    );
 }
