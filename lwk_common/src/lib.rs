@@ -316,6 +316,13 @@ fn is_own_xonly_key(
         {
             own = true;
         }
+        if let DescriptorPublicKey::Single(single) = k {
+            match single.key {
+                SinglePubKey::XOnly(x) if x == *pk => own = true,
+                SinglePubKey::FullKey(fk) if fk.inner.x_only_public_key().0 == *pk => own = true,
+                _ => {}
+            }
+        }
         true
     });
     if let (false, Some(ChildNumber::Normal { index })) = (own, path.into_iter().last()) {
@@ -354,8 +361,10 @@ fn input_refusal(idx: usize, input: &elements::pset::Input) -> Option<Error> {
     None
 }
 
-/// Whether an input carries one of the wallet's keys in its key origins ([`is_own_key`]).
-fn carries_own_key(
+/// Whether an input carries one of the wallet's keys in its `bip32_derivation` or
+/// `tap_key_origins` maps (matching by descriptor fingerprint, derived key, single key, or
+/// single-key script recognised by `own_script`).
+pub fn carries_own_key(
     input: &elements::pset::Input,
     descriptor: &ConfidentialDescriptor<DescriptorPublicKey>,
     own_script: &dyn Fn(&Script) -> bool,

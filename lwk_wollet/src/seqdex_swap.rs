@@ -46,16 +46,21 @@
 //!   receive output to the address's blinding key and the change outputs with the
 //!   taker's revealed input blinders.
 //!
-//! ## Checking the maker's answer before signing
+//! ## Checking and signing the maker's answer
 //!
 //! [`Wollet::seqdex_verify_accept`] compares the maker's co-signed transaction with
 //! the request this wallet built, and refuses it unless every input the wallet put
-//! in is there and unchanged, no other coin of the wallet is spent, the wallet's
-//! inputs are signed over the whole transaction, and every output the wallet put in
-//! pays the same script the same asset and amount, explicit where the wallet asked
-//! for explicit and blinded to the wallet's own key where it asked for blinded. The
-//! signature then authorises exactly the swap the wallet proposed, and nothing the
-//! maker added can take from it.
+//! in is there and unchanged, no other coin of the wallet is spent and no extra
+//! input carries a key origin or fingerprint this wallet's signer could sign, the
+//! wallet's inputs are signed over the whole transaction, and every output the
+//! wallet put in pays the same script the same asset and amount, explicit where the
+//! wallet asked for explicit and blinded to the wallet's own key where it asked for
+//! blinded. [`Wollet::seqdex_sign_accept_with`] verifies the answer, strips any
+//! maker-supplied key origins, attaches derivations only for the request's own
+//! inputs, signs only those inputs over the whole transaction, and strips key
+//! origins again before returning the signed PSET. The signature then authorises
+//! exactly the swap the wallet proposed, and nothing the maker added can take from
+//! it.
 
 use std::collections::{HashMap, HashSet};
 
@@ -407,9 +412,10 @@ impl Wollet {
         // request PSET. The Go daemon parses it with go-elements' psetv2, which
         // rejects the extra elements-rs global-xpub / input-bip32 fields with
         // "invalid swap request transaction". Instead the taker, on receiving the
-        // SwapAccept, injects those derivations locally (`Wollet::add_details` on
-        // the accept PSET) just before signing, then strips them again before
-        // returning the signed PSET to the daemon — they never go on the wire.
+        // SwapAccept, verifies and signs it with [`Wollet::seqdex_sign_accept_with`]
+        // (which injects derivations strictly for the request's inputs, signs only
+        // those inputs, and strips key origins again before returning the signed
+        // PSET — they never go on the wire).
         // This matches the Go taker, whose NewSwapTx likewise emits a bare PSET
         // and whose Wallet.Sign signs by matching the witness script directly.
 
@@ -438,40 +444,99 @@ impl Wollet {
     /// request rather than from anything the maker says:
     ///
     /// - every input of the request is in the accept, with the same previous
-    ///   output, no issuance added, and no sighash type other than ALL (or the
-    ///   taproot default), so the signature cannot be reused for other outputs;
-    /// - no other coin of this wallet is spent;
-    /// - the lock time is the request's;
+    ///   output, no issuance or peg-in added, no pre-filled signatures or witness,
+    ///   no altered scripts or unexpected key origins, and no sighash type other
+    ///   than ALL (or the taproot default), so the signature cannot be reused for
+    ///   other outputs;
+    /// - no other coin of this wallet is spent, and no extra input carries a key
+    ///   origin or master fingerprint that this wallet's signer could sign
+    ///   (including the staking key or any other path under the same seed; when
+    ///   the wallet's descriptor omits a key origin, any extra input carrying a
+    ///   key origin is refused);
+    /// - the lock time is the request's, and any genesis hash carried by the PSET
+    ///   matches this wallet's network;
     /// - every output of the request is at the same position with the same script,
     ///   asset and amount: explicit where the request had no blinding key, and
     ///   blinded to this wallet's own key where it had one. An output the taker
     ///   asked to receive explicitly that comes back blinded is refused, and so is
     ///   one asked blinded that comes back explicit: the form is the taker's choice.
     ///
-    /// Outputs the maker appends after the request's own are the maker's business.
+    /// Expects an unsigned taker half. Outputs the maker appends after the
+    /// request's own are the maker's business.
     pub fn seqdex_verify_accept(
         &self,
         request: &SeqdexSwapRequest,
         accept: &PartiallySignedTransaction,
     ) -> Result<(), Error> {
+        self.seqdex_accept_inputs(request, accept).map(|_| ())
+    }
+
+    /// Check the maker's co-signed SwapAccept PSET against `request` as
+    /// [`Wollet::seqdex_verify_accept`] does, returning the indices in `accept`
+    /// of the request's own inputs (in input order).
+    pub fn seqdex_accept_inputs(
+        &self,
+        request: &SeqdexSwapRequest,
+        accept: &PartiallySignedTransaction,
+    ) -> Result<Vec<usize>, Error> {
         let refuse = |why: String| Error::Generic(format!("refusing the maker's swap: {why}"));
         let ours: PartiallySignedTransaction = request
             .transaction
             .parse()
             .map_err(|e| Error::Generic(format!("the swap request does not parse: {e}")))?;
+        if ours.inputs().is_empty() {
+            return Err(refuse("the swap request has no inputs".into()));
+        }
+        lwk_common::check_previous_outputs(accept)
+            .map_err(|e| refuse(format!("invalid previous output: {e}")))?;
 
         if ours.locktime()? != accept.locktime()? {
             return Err(refuse("its lock time differs from the request's".into()));
+        }
+        let accept_genesis = lwk_common::get_genesis_hash(accept);
+        if accept_genesis != crate::elements::hashes::Hash::all_zeros()
+            && accept_genesis != self.network().genesis_hash()
+        {
+            return Err(refuse(
+                "its genesis hash differs from this wallet's network".into(),
+            ));
         }
 
         // Inputs.
         let mut our_inputs = HashMap::new();
         for inp in ours.inputs() {
-            our_inputs.insert(inp.previous_outpoint(), inp);
+            let op = inp.previous_outpoint();
+            if our_inputs.insert(op, inp).is_some() {
+                return Err(refuse(format!(
+                    "the swap request spends {op} more than once"
+                )));
+            }
         }
         let mut seen: HashSet<OutPoint> = HashSet::new();
+        let mut our_indices: Vec<usize> = Vec::with_capacity(our_inputs.len());
         let txos = self.txos_map()?;
-        for inp in accept.inputs() {
+        let desc = self.descriptor().ok();
+        let mut our_fingerprints: HashSet<crate::bitcoin::bip32::Fingerprint> = HashSet::new();
+        let mut unknown_master_fingerprint = desc.is_none();
+        if let Some(d) = desc {
+            use elements_miniscript::{DescriptorPublicKey, ForEachKey};
+            d.descriptor.for_each_key(|k| {
+                let has_origin = match k {
+                    DescriptorPublicKey::XPub(x) => x.origin.is_some(),
+                    DescriptorPublicKey::MultiXPub(x) => x.origin.is_some(),
+                    DescriptorPublicKey::Single(s) => s.origin.is_some(),
+                };
+                if has_origin {
+                    our_fingerprints.insert(k.master_fingerprint());
+                } else {
+                    unknown_master_fingerprint = true;
+                }
+                true
+            });
+        }
+        let owned_script =
+            |spk: &Script| self.cache.paths.contains_key(spk) || self.is_staking_key_script(spk);
+        for (idx, inp) in accept.inputs().iter().enumerate() {
             let op = inp.previous_outpoint();
             match our_inputs.get(&op) {
                 Some(mine) => {
@@ -483,8 +548,46 @@ impl Wollet {
                             "it changes the coin {op} this wallet funded the swap with"
                         )));
                     }
+                    if let Some(prev_tx) = inp.non_witness_utxo.as_ref() {
+                        let matches_prev = prev_tx.txid() == op.txid
+                            && match (
+                                prev_tx.output.get(op.vout as usize),
+                                mine.witness_utxo.as_ref(),
+                            ) {
+                                (Some(prev_out), Some(w)) => {
+                                    prev_out.asset == w.asset
+                                        && prev_out.value == w.value
+                                        && prev_out.nonce == w.nonce
+                                        && prev_out.script_pubkey == w.script_pubkey
+                                }
+                                _ => false,
+                            };
+                        if !matches_prev {
+                            return Err(refuse(format!(
+                                "it changes the previous transaction of {op}"
+                            )));
+                        }
+                    }
                     if inp.has_issuance() != mine.has_issuance() {
                         return Err(refuse(format!("it adds an issuance to the input {op}")));
+                    }
+                    if inp.is_pegin() != mine.is_pegin() {
+                        return Err(refuse(format!("it marks the input {op} as a peg-in")));
+                    }
+                    if inp.partial_sigs != mine.partial_sigs
+                        || inp.tap_key_sig != mine.tap_key_sig
+                        || inp.tap_script_sigs != mine.tap_script_sigs
+                    {
+                        return Err(refuse(format!(
+                            "it alters signatures on this wallet's input {op}"
+                        )));
+                    }
+                    if inp.final_script_sig != mine.final_script_sig
+                        || inp.final_script_witness != mine.final_script_witness
+                    {
+                        return Err(refuse(format!(
+                            "it alters the witness on this wallet's input {op}"
+                        )));
                     }
                     if let Some(h) = inp.sighash_type {
                         let h = h.to_u32();
@@ -496,16 +599,72 @@ impl Wollet {
                             )));
                         }
                     }
+                    let scripts_or_origins_changed = !inp.bip32_derivation.is_empty()
+                        || !inp.tap_key_origins.is_empty()
+                        || inp.redeem_script != mine.redeem_script
+                        || inp.witness_script != mine.witness_script
+                        || inp.tap_internal_key != mine.tap_internal_key
+                        || inp.tap_merkle_root != mine.tap_merkle_root
+                        || inp.tap_scripts != mine.tap_scripts;
+                    if scripts_or_origins_changed {
+                        let expected = self.expected_request_input_details(mine);
+                        let ok = expected.as_ref().is_some_and(|exp| {
+                            inp.bip32_derivation
+                                .iter()
+                                .all(|(pk, orig)| exp.bip32_derivation.get(pk) == Some(orig))
+                                && inp
+                                    .tap_key_origins
+                                    .iter()
+                                    .all(|(pk, orig)| exp.tap_key_origins.get(pk) == Some(orig))
+                                && (inp.redeem_script == mine.redeem_script
+                                    || inp.redeem_script == exp.redeem_script)
+                                && (inp.witness_script == mine.witness_script
+                                    || inp.witness_script == exp.witness_script)
+                                && (inp.tap_internal_key == mine.tap_internal_key
+                                    || inp.tap_internal_key == exp.tap_internal_key)
+                                && (inp.tap_merkle_root == mine.tap_merkle_root
+                                    || inp.tap_merkle_root == exp.tap_merkle_root)
+                                && (inp.tap_scripts == mine.tap_scripts
+                                    || inp.tap_scripts == exp.tap_scripts)
+                        });
+                        if !ok {
+                            return Err(refuse(format!(
+                                "it alters key origins or scripts on this wallet's input {op}"
+                            )));
+                        }
+                    }
+                    our_indices.push(idx);
                 }
                 None => {
-                    let owned = txos.contains_key(&op)
+                    let owned_coin = txos.contains_key(&op)
                         || inp
                             .witness_utxo
                             .as_ref()
-                            .is_some_and(|o| self.cache.paths.contains_key(&o.script_pubkey));
-                    if owned {
+                            .is_some_and(|o| owned_script(&o.script_pubkey))
+                        || inp
+                            .non_witness_utxo
+                            .as_ref()
+                            .and_then(|tx| tx.output.get(op.vout as usize))
+                            .is_some_and(|o| owned_script(&o.script_pubkey));
+                    if owned_coin {
                         return Err(refuse(format!(
                             "it spends {op}, another coin of this wallet"
+                        )));
+                    }
+                    let carries_wallet_origin = (unknown_master_fingerprint
+                        && (!inp.bip32_derivation.is_empty() || !inp.tap_key_origins.is_empty()))
+                        || inp
+                            .bip32_derivation
+                            .values()
+                            .any(|(fp, _)| our_fingerprints.contains(fp))
+                        || inp
+                            .tap_key_origins
+                            .values()
+                            .any(|(_, (fp, _))| our_fingerprints.contains(fp))
+                        || desc.is_some_and(|d| lwk_common::carries_own_key(inp, d, &owned_script));
+                    if carries_wallet_origin {
+                        return Err(refuse(format!(
+                            "it asks this wallet to sign {op}, an input that is not in the request"
                         )));
                     }
                 }
@@ -584,7 +743,133 @@ impl Wollet {
                 )));
             }
         }
-        Ok(())
+        Ok(our_indices)
+    }
+
+    /// Check the maker's co-signed SwapAccept PSET against `request`
+    /// ([`Wollet::seqdex_accept_inputs`]), strip any maker-supplied key origins,
+    /// attach derivations strictly for the request's own inputs, sign only those
+    /// inputs with `all` (or taproot `default`) via `sign`, verify that only the
+    /// request's inputs gained signatures, and strip key origins again before
+    /// returning the signed PSET.
+    ///
+    /// Expects an unsigned taker half (calling it again on an already-signed
+    /// accept is refused because the taker's inputs already carry signatures).
+    /// `sign` receives `(pset, only, allowed)` with `only` set to the request's
+    /// input indices and `allowed` empty (`&[]`, allowing `all` / taproot
+    /// `default` only), matching `SwSigner::sign_filtered`.
+    pub fn seqdex_sign_accept_with<E: std::fmt::Display>(
+        &self,
+        request: &SeqdexSwapRequest,
+        accept: &PartiallySignedTransaction,
+        sign: impl FnOnce(&mut PartiallySignedTransaction, &[usize], &[u32]) -> Result<u32, E>,
+    ) -> Result<PartiallySignedTransaction, Error> {
+        use elements_miniscript::psbt::PsbtExt;
+        use elements_miniscript::{DescriptorPublicKey, ForEachKey};
+
+        let only = self.seqdex_accept_inputs(request, accept)?;
+        if self.descriptor.spk_count().is_some() {
+            return Err(Error::Generic(
+                "cannot attach key derivations for a wallet without a descriptor".into(),
+            ));
+        }
+
+        let mut p = accept.clone();
+        crate::strip_key_origins(&mut p);
+        set_genesis_hash(&mut p, &self.network());
+
+        for &idx in &only {
+            let txout = p.inputs()[idx]
+                .witness_utxo
+                .as_ref()
+                .ok_or_else(|| Error::Generic(format!("request input {idx} has no witness_utxo")))?
+                .clone();
+            let desc = self.definite_descriptor(&txout.script_pubkey)?;
+            p.update_input_with_descriptor(idx, &desc)?;
+        }
+        if let Ok(desc) = self.descriptor() {
+            desc.descriptor.for_each_key(|k| {
+                match k {
+                    DescriptorPublicKey::XPub(x) => {
+                        if let Some(origin) = &x.origin {
+                            p.global.xpub.insert(x.xkey, origin.clone());
+                        }
+                    }
+                    DescriptorPublicKey::MultiXPub(x) => {
+                        if let Some(origin) = &x.origin {
+                            p.global.xpub.insert(x.xkey, origin.clone());
+                        }
+                    }
+                    _ => {}
+                }
+                true
+            });
+        }
+
+        let before: Vec<_> = p
+            .inputs()
+            .iter()
+            .map(|inp| {
+                (
+                    inp.partial_sigs.clone(),
+                    inp.tap_key_sig,
+                    inp.tap_script_sigs.clone(),
+                )
+            })
+            .collect();
+
+        let added = sign(&mut p, &only, &[])
+            .map_err(|e| Error::Generic(format!("signing swap accept failed: {e}")))?;
+
+        if p.inputs().len() != before.len() || p.outputs().len() != accept.outputs().len() {
+            return Err(Error::Generic(
+                "refusing to return a swap PSET whose input or output count changed during signing"
+                    .into(),
+            ));
+        }
+
+        let only_set: HashSet<usize> = only.iter().copied().collect();
+        for (i, (inp, prev)) in p.inputs().iter().zip(before.iter()).enumerate() {
+            if only_set.contains(&i) {
+                let gained = inp.partial_sigs.len() > prev.0.len()
+                    || (inp.tap_key_sig.is_some() && prev.1.is_none())
+                    || inp.tap_script_sigs.len() > prev.2.len();
+                if !gained {
+                    return Err(Error::Generic(format!(
+                        "swap request input {i} was not signed"
+                    )));
+                }
+            } else if inp.partial_sigs != prev.0
+                || inp.tap_key_sig != prev.1
+                || inp.tap_script_sigs != prev.2
+            {
+                return Err(Error::Generic(format!(
+                    "refusing to return a swap PSET with a signature modified on non-request input {i}"
+                )));
+            }
+        }
+        if added == 0 {
+            return Err(Error::Generic("No signature added".into()));
+        }
+
+        crate::strip_key_origins(&mut p);
+        Ok(p)
+    }
+
+    fn expected_request_input_details(
+        &self,
+        mine: &crate::elements::pset::Input,
+    ) -> Option<crate::elements::pset::Input> {
+        use elements_miniscript::psbt::PsbtExt;
+
+        let spk = &mine.witness_utxo.as_ref()?.script_pubkey;
+        let desc = self.definite_descriptor(spk).ok()?;
+        let mut probe = PartiallySignedTransaction::new_v2();
+        let mut probe_inp = crate::elements::pset::Input::from_prevout(mine.previous_outpoint());
+        probe_inp.witness_utxo = mine.witness_utxo.clone();
+        probe.add_input(probe_inp);
+        probe.update_input_with_descriptor(0, &desc).ok()?;
+        probe.inputs().first().cloned()
     }
 }
 
@@ -1069,5 +1354,542 @@ mod tests {
             w.seqdex_verify_accept(&req, &acc),
             "the maker blinded output 0, which this wallet asked to receive explicitly",
         );
+    }
+
+    const SIGNER_MNEMONIC: &str =
+        "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+
+    fn signer_and_wollet(with_staking_key: bool) -> (lwk_signer::SwSigner, Wollet) {
+        use lwk_common::Signer as _;
+        let signer = lwk_signer::SwSigner::new(SIGNER_MNEMONIC, false).unwrap();
+        let desc: WolletDescriptor = signer.wpkh_slip77_descriptor().unwrap().parse().unwrap();
+        let mut builder = WolletBuilder::new(crate::Network::default_regtest(), desc)
+            .with_stores(Arc::new(lwk_common::MemoryStore::default()))
+            .unwrap();
+        if with_staking_key {
+            let staker_pk = crate::staking_key::staking_public_key(&signer).unwrap();
+            builder = builder.with_staking_key(&staker_pk);
+        }
+        let mut w = builder.build().unwrap();
+        let mut scripts = vec![];
+        for i in 0..2 {
+            let child = ChildNumber::from_normal_idx(i).unwrap();
+            let r = w.address(Some(i)).unwrap().address().script_pubkey();
+            let c = w.change(Some(i)).unwrap().address().script_pubkey();
+            scripts.push((Chain::External, child, r, None));
+            scripts.push((Chain::Internal, child, c, None));
+        }
+        let update = Update {
+            version: 4,
+            wollet_status: w.status(),
+            new_txs: DownloadTxResult::default(),
+            txid_height_new: vec![],
+            txid_height_delete: vec![],
+            timestamps: vec![],
+            scripts_with_blinding_pubkey: scripts,
+            tip: default_blockheader(),
+            unspent: vec![],
+            last_unused: LastUnused::default(),
+        };
+        w.apply_update(update).unwrap();
+        (signer, w)
+    }
+
+    fn derive_pk(
+        signer: &lwk_signer::SwSigner,
+        path_str: &str,
+    ) -> (
+        elements::bitcoin::PublicKey,
+        elements::bitcoin::bip32::DerivationPath,
+    ) {
+        use lwk_common::Signer as _;
+        let path: elements::bitcoin::bip32::DerivationPath = path_str.parse().unwrap();
+        let xpub = signer.derive_xpub(&path).unwrap();
+        (elements::bitcoin::PublicKey::new(xpub.public_key), path)
+    }
+
+    fn extra_staking_input(
+        signer: &lwk_signer::SwSigner,
+        fp: elements::bitcoin::bip32::Fingerprint,
+        sighash: Option<u32>,
+    ) -> Input {
+        let (staking_pk, staking_path) = derive_pk(signer, "m/2/0");
+        let spk = elements::Address::p2wpkh(&staking_pk, None, &elements::AddressParams::ELEMENTS)
+            .script_pubkey();
+        let mut extra = Input::from_prevout(OutPoint::new(Txid::from_byte_array([0xab; 32]), 0));
+        extra.witness_utxo = Some(explicit_txout(spk, asset(P), 50_000));
+        extra
+            .bip32_derivation
+            .insert(staking_pk, (fp, staking_path));
+        extra.sighash_type = sighash.map(elements::pset::PsbtSighashType::from_u32);
+        extra
+    }
+
+    #[test]
+    fn maker_adding_staking_key_input_is_refused_for_every_sighash() {
+        use elements::bitcoin::bip32::Fingerprint;
+        use lwk_common::Signer as _;
+
+        let (signer, mut w) = signer_and_wollet(false);
+        fund(&mut w, 0, asset(P), 1_500, false, 1);
+        let req = w.seqdex_swap_request(&opts(&w, false, 1_000, 700)).unwrap();
+        let fp = signer.fingerprint();
+
+        // With the wallet's master fingerprint: refused for default, ALL,
+        // SINGLE|ANYONECANPAY, and ALL|ANYONECANPAY.
+        for sighash in [None, Some(0x01), Some(0x83), Some(0x81)] {
+            let mut acc = complete(&w, &req);
+            acc.add_input(extra_staking_input(&signer, fp, sighash));
+            refused(
+                w.seqdex_verify_accept(&req, &acc),
+                "asks this wallet to sign",
+            );
+            assert!(w
+                .seqdex_sign_accept_with(&req, &acc, |p, only, allowed| {
+                    signer.sign_filtered(p, Some(only), Some(allowed))
+                })
+                .is_err());
+        }
+
+        // With a wrong fingerprint (and a wallet built without with_staking_key):
+        // indistinguishable from a foreign input, and the signer signs nothing on it.
+        let wrong_fp = Fingerprint::from([0xde, 0xad, 0xbe, 0xef]);
+        let mut acc = complete(&w, &req);
+        acc.add_input(extra_staking_input(&signer, wrong_fp, Some(0x01)));
+        w.seqdex_verify_accept(&req, &acc).unwrap();
+        let signed = w
+            .seqdex_sign_accept_with(&req, &acc, |p, only, allowed| {
+                signer.sign_filtered(p, Some(only), Some(allowed))
+            })
+            .unwrap();
+        assert_eq!(signed.inputs()[0].partial_sigs.len(), 1);
+        assert!(signed.inputs()[2].partial_sigs.is_empty());
+
+        // Even unfiltered Signer::sign signs nothing on the wrong-fingerprint input.
+        let mut direct = acc.clone();
+        w.add_details(&mut direct).unwrap();
+        signer.sign(&mut direct).unwrap();
+        assert!(direct.inputs()[2].partial_sigs.is_empty());
+    }
+
+    #[test]
+    fn maker_adding_staking_key_input_without_origin_is_refused_when_tracked() {
+        use elements::bitcoin::bip32::Fingerprint;
+
+        let (signer, mut w) = signer_and_wollet(true);
+        fund(&mut w, 0, asset(P), 1_500, false, 1);
+        let req = w.seqdex_swap_request(&opts(&w, false, 1_000, 700)).unwrap();
+
+        let (staking_pk, staking_path) = derive_pk(&signer, "m/2/0");
+        let staking_spk = w.staking_key_script().unwrap();
+
+        // No bip32_derivation at all: refused because the script is tracked.
+        let mut acc = complete(&w, &req);
+        let mut extra = Input::from_prevout(OutPoint::new(Txid::from_byte_array([0xac; 32]), 0));
+        extra.witness_utxo = Some(explicit_txout(staking_spk.clone(), asset(P), 50_000));
+        acc.add_input(extra);
+        refused(
+            w.seqdex_verify_accept(&req, &acc),
+            "another coin of this wallet",
+        );
+
+        // Wrong fingerprint on a P2WSH script carrying the tracked staking key: refused.
+        let wrong_fp = Fingerprint::from([0x12, 0x34, 0x56, 0x78]);
+        let ws = elements::script::Builder::new()
+            .push_key(&staking_pk)
+            .push_opcode(elements::opcodes::all::OP_CHECKSIG)
+            .into_script();
+        let wsh =
+            elements::Address::p2wsh(&ws, None, &elements::AddressParams::ELEMENTS).script_pubkey();
+        let mut acc = complete(&w, &req);
+        let mut extra = Input::from_prevout(OutPoint::new(Txid::from_byte_array([0xad; 32]), 0));
+        extra.witness_utxo = Some(explicit_txout(wsh, asset(P), 50_000));
+        extra.witness_script = Some(ws);
+        extra
+            .bip32_derivation
+            .insert(staking_pk, (wrong_fp, staking_path));
+        acc.add_input(extra);
+        refused(
+            w.seqdex_verify_accept(&req, &acc),
+            "asks this wallet to sign",
+        );
+    }
+
+    #[test]
+    fn maker_adding_taproot_or_other_seed_key_origins_is_refused() {
+        use elements::bitcoin::bip32::Fingerprint;
+
+        let (signer, mut w) = signer_and_wollet(false);
+        fund(&mut w, 0, asset(P), 1_500, false, 1);
+        let req = w.seqdex_swap_request(&opts(&w, false, 1_000, 700)).unwrap();
+        let fp = signer.fingerprint();
+        let wrong_fp = Fingerprint::from([0xaa, 0xbb, 0xcc, 0xdd]);
+
+        // Taproot extra input with wallet's fingerprint in tap_key_origins (m/86'/1'/0'/0/0).
+        let (tap_pk, tap_path) = derive_pk(&signer, "m/86'/1'/0'/0/0");
+        let (xonly, _) = tap_pk.inner.x_only_public_key();
+        let tap_spk = Script::new_v1_p2tr(&EC, xonly, None);
+        let mut acc = complete(&w, &req);
+        let mut extra = Input::from_prevout(OutPoint::new(Txid::from_byte_array([0xae; 32]), 0));
+        extra.witness_utxo = Some(explicit_txout(tap_spk.clone(), asset(P), 25_000));
+        extra.tap_internal_key = Some(xonly);
+        extra
+            .tap_key_origins
+            .insert(xonly, (vec![], (fp, tap_path.clone())));
+        acc.add_input(extra);
+        refused(
+            w.seqdex_verify_accept(&req, &acc),
+            "asks this wallet to sign",
+        );
+
+        // Taproot extra input with a foreign fingerprint is ignored and unsigned.
+        let mut acc = complete(&w, &req);
+        let mut extra = Input::from_prevout(OutPoint::new(Txid::from_byte_array([0xaf; 32]), 0));
+        extra.witness_utxo = Some(explicit_txout(tap_spk, asset(P), 25_000));
+        extra.tap_internal_key = Some(xonly);
+        extra
+            .tap_key_origins
+            .insert(xonly, (vec![], (wrong_fp, tap_path)));
+        acc.add_input(extra);
+        w.seqdex_verify_accept(&req, &acc).unwrap();
+
+        // Other paths under the same seed (HTLC m/3/0, OpenAMP m/5/0, other account,
+        // unscanned descriptor index 500) on arbitrary scripts: all refused.
+        for path_str in ["m/3/0", "m/5/0", "m/84'/1'/1'/0/0", "m/84'/1'/0'/0/500"] {
+            let (pk, path) = derive_pk(&signer, path_str);
+            let mut acc = complete(&w, &req);
+            let mut extra =
+                Input::from_prevout(OutPoint::new(Txid::from_byte_array([0xb0; 32]), 0));
+            extra.witness_utxo = Some(explicit_txout(Script::from(vec![0x51]), asset(P), 10_000));
+            extra.bip32_derivation.insert(pk, (fp, path));
+            acc.add_input(extra);
+            refused(
+                w.seqdex_verify_accept(&req, &acc),
+                "asks this wallet to sign",
+            );
+        }
+
+        // Unscanned descriptor index 500 even under a foreign fingerprint: refused.
+        let (pk500, path500) = derive_pk(&signer, "m/84'/1'/0'/0/500");
+        let mut acc = complete(&w, &req);
+        let mut extra = Input::from_prevout(OutPoint::new(Txid::from_byte_array([0xb1; 32]), 0));
+        extra.witness_utxo = Some(explicit_txout(Script::from(vec![0x51]), asset(P), 10_000));
+        extra.bip32_derivation.insert(pk500, (wrong_fp, path500));
+        acc.add_input(extra);
+        refused(
+            w.seqdex_verify_accept(&req, &acc),
+            "asks this wallet to sign",
+        );
+
+        // Non-witness UTXO spending a known wallet script (no witness_utxo, no bip32_derivation).
+        let own_spk = w.address(Some(1)).unwrap().address().script_pubkey();
+        let prev_tx = Transaction {
+            version: 2,
+            lock_time: elements::LockTime::ZERO,
+            input: vec![],
+            output: vec![explicit_txout(own_spk, asset(P), 5_000)],
+        };
+        let mut acc = complete(&w, &req);
+        let mut extra = Input::from_prevout(OutPoint::new(prev_tx.txid(), 0));
+        extra.non_witness_utxo = Some(prev_tx.clone());
+        acc.add_input(extra);
+        refused(
+            w.seqdex_verify_accept(&req, &acc),
+            "another coin of this wallet",
+        );
+
+        // Non-witness UTXO with out-of-range vout is refused cleanly instead of panicking.
+        let mut acc = complete(&w, &req);
+        let mut extra = Input::from_prevout(OutPoint::new(prev_tx.txid(), 9));
+        extra.non_witness_utxo = Some(prev_tx);
+        acc.add_input(extra);
+        refused(
+            w.seqdex_verify_accept(&req, &acc),
+            "invalid previous output",
+        );
+    }
+
+    #[test]
+    fn maker_injecting_key_origin_or_script_onto_request_input_is_refused() {
+        let (signer, mut w) = signer_and_wollet(false);
+        fund(&mut w, 0, asset(P), 1_500, false, 1);
+        let req = w.seqdex_swap_request(&opts(&w, false, 1_000, 700)).unwrap();
+        let fp = signer.fingerprint();
+
+        // Injecting the staking key's origin onto our own request input 0 must be refused.
+        let (staking_pk, staking_path) = derive_pk(&signer, "m/2/0");
+        let mut acc = complete(&w, &req);
+        acc.inputs_mut()[0]
+            .bip32_derivation
+            .insert(staking_pk, (fp, staking_path));
+        refused(
+            w.seqdex_verify_accept(&req, &acc),
+            "alters key origins or scripts",
+        );
+
+        // Injecting a rogue witness_script onto our request input must be refused.
+        let mut acc = complete(&w, &req);
+        acc.inputs_mut()[0].witness_script = Some(Script::from(vec![0x51]));
+        refused(
+            w.seqdex_verify_accept(&req, &acc),
+            "alters key origins or scripts",
+        );
+
+        // Injecting a rogue tap_scripts entry onto our request input must be refused.
+        let mut acc = complete(&w, &req);
+        let (xonly, _) = staking_pk.inner.x_only_public_key();
+        let cb = elements::taproot::ControlBlock {
+            leaf_version: elements::taproot::LeafVersion::default(),
+            output_key_parity: elements::bitcoin::secp256k1::Parity::Even,
+            internal_key: xonly,
+            merkle_branch: elements::taproot::TaprootMerkleBranch::from_slice(&[]).unwrap(),
+        };
+        acc.inputs_mut()[0].tap_scripts.insert(
+            cb,
+            (
+                Script::from(vec![0x51]),
+                elements::taproot::LeafVersion::default(),
+            ),
+        );
+        refused(
+            w.seqdex_verify_accept(&req, &acc),
+            "alters key origins or scripts",
+        );
+
+        // A mismatched ELIP-101 genesis hash in accept must be refused, while a
+        // missing genesis hash is accepted and restored to this wallet's network
+        // before signing.
+        let mut acc = complete(&w, &req);
+        lwk_common::set_genesis_hash(&mut acc, &crate::Network::sequentia_testnet());
+        refused(
+            w.seqdex_verify_accept(&req, &acc),
+            "genesis hash differs from this wallet's network",
+        );
+        let mut acc = complete(&w, &req);
+        acc.global.proprietary.clear();
+        assert_eq!(
+            lwk_common::get_genesis_hash(&acc),
+            elements::BlockHash::all_zeros()
+        );
+        let signed_restored = w
+            .seqdex_sign_accept_with(&req, &acc, |p, only, allowed| {
+                assert_eq!(lwk_common::get_genesis_hash(p), w.network().genesis_hash());
+                signer.sign_filtered(p, Some(only), Some(allowed))
+            })
+            .unwrap();
+        assert_eq!(signed_restored.inputs()[0].partial_sigs.len(), 1);
+
+        // Pre-filling a signature on our request input must be refused.
+        let mut acc = complete(&w, &req);
+        acc.inputs_mut()[0]
+            .partial_sigs
+            .insert(staking_pk, vec![0x30, 0x01]);
+        refused(w.seqdex_verify_accept(&req, &acc), "alters signatures");
+
+        // Supplementing our segwit request input with a mismatched non_witness_utxo is refused,
+        // while supplying the exact previous transaction passes.
+        let mut acc = complete(&w, &req);
+        let bogus_prev = Transaction {
+            version: 2,
+            lock_time: elements::LockTime::ZERO,
+            input: vec![],
+            output: vec![explicit_txout(maker_script(), asset(P), 1_500)],
+        };
+        acc.inputs_mut()[0].non_witness_utxo = Some(bogus_prev);
+        refused(
+            w.seqdex_verify_accept(&req, &acc),
+            "changes the previous transaction",
+        );
+        let mut acc = complete(&w, &req);
+        let op0 = acc.inputs()[0].previous_outpoint();
+        let real_prev = w.cache.tx(&op0.txid).unwrap().clone();
+        acc.inputs_mut()[0].non_witness_utxo = Some(real_prev);
+        w.seqdex_verify_accept(&req, &acc).unwrap();
+
+        // Calling add_details before seqdex_verify_accept on an honest accept still passes.
+        let mut acc = complete(&w, &req);
+        w.add_details(&mut acc).unwrap();
+        w.seqdex_verify_accept(&req, &acc).unwrap();
+    }
+
+    #[test]
+    fn scoped_swap_signing_signs_only_request_inputs_and_strips_origins() {
+        let (signer, mut w) = signer_and_wollet(false);
+        fund(&mut w, 0, asset(P), 1_500, false, 1);
+        let req = w.seqdex_swap_request(&opts(&w, false, 1_000, 700)).unwrap();
+
+        // Reorder inputs so the maker's input is at index 0 and the taker's request
+        // input is at index 1.
+        let mut acc = complete(&w, &req);
+        let taker_inp = acc.inputs()[0].clone();
+        let maker_inp = acc.inputs()[1].clone();
+        acc.inputs_mut()[0] = maker_inp;
+        acc.inputs_mut()[1] = taker_inp;
+        assert_eq!(w.seqdex_accept_inputs(&req, &acc).unwrap(), vec![1]);
+
+        let signed = w
+            .seqdex_sign_accept_with(&req, &acc, |p, only, allowed| {
+                assert_eq!(only, &[1]);
+                assert!(allowed.is_empty());
+                signer.sign_filtered(p, Some(only), Some(allowed))
+            })
+            .unwrap();
+        assert!(signed.inputs()[0].partial_sigs.is_empty());
+        assert_eq!(signed.inputs()[1].partial_sigs.len(), 1);
+        assert!(signed.global.xpub.is_empty());
+        assert!(signed
+            .inputs()
+            .iter()
+            .all(|i| i.bip32_derivation.is_empty() && i.tap_key_origins.is_empty()));
+
+        // Calling seqdex_sign_accept_with a second time on the already-signed PSET
+        // is refused clearly because the taker's input already carries a signature.
+        refused(
+            w.seqdex_sign_accept_with(&req, &signed, |p, only, allowed| {
+                signer.sign_filtered(p, Some(only), Some(allowed))
+            })
+            .map(|_| ()),
+            "alters signatures",
+        );
+
+        // Blinded swap signed through seqdex_sign_accept_with signs only the request
+        // input and strips all key origins.
+        let (blind_signer, mut blind_w) = signer_and_wollet(false);
+        fund(&mut blind_w, 0, asset(P), 1_500, true, 4);
+        let blind_req = blind_w
+            .seqdex_swap_request(&opts(&blind_w, true, 1_000, 700))
+            .unwrap();
+        let blind_acc = complete(&blind_w, &blind_req);
+        let blind_signed = blind_w
+            .seqdex_sign_accept_with(&blind_req, &blind_acc, |p, only, allowed| {
+                blind_signer.sign_filtered(p, Some(only), Some(allowed))
+            })
+            .unwrap();
+        assert_eq!(blind_signed.inputs()[0].partial_sigs.len(), 1);
+        assert!(blind_signed.inputs()[1].partial_sigs.is_empty());
+        assert!(blind_signed.global.xpub.is_empty());
+
+        // A wrong signer fails because the request input receives no signature.
+        let other_signer =
+            lwk_signer::SwSigner::new("zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo wrong", false)
+                .unwrap();
+        assert!(w
+            .seqdex_sign_accept_with(&req, &acc, |p, only, allowed| {
+                other_signer.sign_filtered(p, Some(only), Some(allowed))
+            })
+            .is_err());
+
+        // Even if a signer closure ignores `only` and mutates a non-request input's
+        // signatures, seqdex_sign_accept_with refuses to return the PSET.
+        let (pk, _) = derive_pk(&signer, "m/2/0");
+        let err = w
+            .seqdex_sign_accept_with(&req, &acc, |p, only, allowed| {
+                let n = signer.sign_filtered(p, Some(only), Some(allowed)).unwrap();
+                p.inputs_mut()[0].partial_sigs.insert(pk, vec![0x30, 0x01]);
+                Ok::<u32, String>(n)
+            })
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("non-request input 0"), "{err}");
+
+        // With a bare descriptor lacking key origins (where the watch-only Wollet
+        // does not know the signer's master fingerprint): an honest bare accept
+        // passes, while an appended input carrying any key origin is refused.
+        let full_desc = w.wollet_descriptor().to_string();
+        let no_checksum = full_desc.split('#').next().unwrap();
+        let start = no_checksum.find('[').unwrap();
+        let end = no_checksum.find(']').unwrap();
+        let bare_str = format!("{}{}", &no_checksum[..start], &no_checksum[end + 1..]);
+        let bare_desc: WolletDescriptor = bare_str.parse().unwrap();
+        let mut bare_w = WolletBuilder::new(crate::Network::default_regtest(), bare_desc)
+            .with_stores(Arc::new(lwk_common::MemoryStore::default()))
+            .unwrap()
+            .build()
+            .unwrap();
+        let r0 = bare_w.address(Some(0)).unwrap().address().script_pubkey();
+        let update = Update {
+            version: 4,
+            wollet_status: bare_w.status(),
+            new_txs: DownloadTxResult::default(),
+            txid_height_new: vec![],
+            txid_height_delete: vec![],
+            timestamps: vec![],
+            scripts_with_blinding_pubkey: vec![(
+                Chain::External,
+                ChildNumber::from_normal_idx(0).unwrap(),
+                r0,
+                None,
+            )],
+            tip: default_blockheader(),
+            unspent: vec![],
+            last_unused: LastUnused::default(),
+        };
+        bare_w.apply_update(update).unwrap();
+        fund(&mut bare_w, 0, asset(P), 1_500, false, 3);
+        let bare_req = bare_w
+            .seqdex_swap_request(&opts(&bare_w, false, 1_000, 700))
+            .unwrap();
+        let bare_honest = complete(&bare_w, &bare_req);
+        assert_eq!(
+            bare_w
+                .seqdex_accept_inputs(&bare_req, &bare_honest)
+                .unwrap(),
+            vec![0]
+        );
+        let mut bare_acc = bare_honest;
+        bare_acc.add_input(extra_staking_input(
+            &signer,
+            signer.fingerprint(),
+            Some(0x01),
+        ));
+        refused(
+            bare_w.seqdex_verify_accept(&bare_req, &bare_acc),
+            "asks this wallet to sign",
+        );
+
+        // Same bypass test on a standard descriptor wallet: even if verify were skipped
+        // and add_details ran, signing only the request's input index signs input 0 and
+        // never signs the appended staking-key input (for ALL or SINGLE|ANYONECANPAY).
+        for sighash in [Some(0x01), Some(0x83)] {
+            let mut bypassed = complete(&w, &req);
+            bypassed.add_input(extra_staking_input(&signer, signer.fingerprint(), sighash));
+            w.add_details(&mut bypassed).unwrap();
+            let added = signer
+                .sign_filtered(&mut bypassed, Some(&[0]), Some(&[]))
+                .unwrap();
+            assert_eq!(added, 1);
+            assert_eq!(bypassed.inputs()[0].partial_sigs.len(), 1);
+            assert!(bypassed.inputs()[2].partial_sigs.is_empty());
+        }
+
+        // Honest swap intentionally funded by a tracked staking-key coin still passes
+        // verification and signs cleanly.
+        let (staker_signer, mut staker_w) = signer_and_wollet(true);
+        let staker_spk = staker_w.staking_key_script().unwrap();
+        let staker_tx = Transaction {
+            version: 2,
+            lock_time: elements::LockTime::ZERO,
+            input: vec![TxIn {
+                previous_output: OutPoint::new(Txid::from_byte_array([0xc1; 32]), 0),
+                ..Default::default()
+            }],
+            output: vec![explicit_txout(staker_spk, asset(P), 2_000)],
+        };
+        staker_w.apply_transaction(staker_tx).unwrap();
+        let staker_req = staker_w
+            .seqdex_swap_request(&opts(&staker_w, false, 1_000, 700))
+            .unwrap();
+        let staker_acc = complete(&staker_w, &staker_req);
+        staker_w
+            .seqdex_verify_accept(&staker_req, &staker_acc)
+            .unwrap();
+        let staker_signed = staker_w
+            .seqdex_sign_accept_with(&staker_req, &staker_acc, |p, only, allowed| {
+                staker_signer.sign_filtered(p, Some(only), Some(allowed))
+            })
+            .unwrap();
+        assert_eq!(staker_signed.inputs()[0].partial_sigs.len(), 1);
+        assert!(staker_signed.inputs()[1].partial_sigs.is_empty());
+        assert!(staker_signed.inputs()[0].bip32_derivation.is_empty());
     }
 }
