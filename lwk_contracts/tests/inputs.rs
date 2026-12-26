@@ -524,6 +524,97 @@ fn a_minimal_valid_foreign_simplicity_program_is_accepted_and_signed() {
 }
 
 #[test]
+fn duplicate_foreign_returned_outputs_are_counted_as_elsewhere() {
+    let unit_prog = [0x24u8];
+    let unit_cmr: [u8; 32] = simplicityhl::simplicity::Cmr::unit().to_byte_array();
+    let mut c = case_with_foreign_simplicity(&unit_cmr, &unit_prog, &[]);
+    // Contract holds 100_000 ASSET; foreign input holds 99_000 ASSET.
+    // Two "foreign" outputs each pay 99_000 ASSET back to the foreign script (99_000 excess from contract)
+    // plus 1_000 ASSET fee, with no wallet inputs/outputs.
+    let mut foreign_in = c.request.inputs.as_ref().unwrap()[2].clone();
+    if let InputRequest::Foreign {
+        txid, vout, amount, ..
+    } = &mut foreign_in
+    {
+        let outpoint = format!("{txid}:{vout}");
+        c.facts.prevouts.get_mut(&outpoint).unwrap().amount = 99_000;
+        *amount = 99_000;
+    } else {
+        unreachable!();
+    }
+    c.request.inputs = Some(vec![InputRequest::Contract, foreign_in]);
+    c.request.outputs = vec![
+        OutputRequest {
+            input: Some(1),
+            ..out("foreign", None, ASSET, 99_000)
+        },
+        OutputRequest {
+            input: Some(1),
+            ..out("foreign", None, ASSET, 99_000)
+        },
+        out("fee", None, ASSET, 1_000),
+    ];
+    let spend = build(&c).expect("duplicate foreign return balances");
+    let s = Approval::prepare(
+        spend,
+        WalletView {
+            known: vec![known::ONE_KEY.into()],
+            ..Default::default()
+        },
+        &c.owner,
+    )
+    .unwrap()
+    .summary();
+    assert_eq!(s["contract"]["movement"][0]["in_contract"], "100000");
+    assert_eq!(s["contract"]["movement"][0]["elsewhere"], "100000");
+    let line = s["wallet_change"][0]["shown"].as_str().unwrap();
+    assert!(
+        line.starts_with(&format!("100000 atoms of {ASSET} elsewhere"))
+            && !line.contains("none of your coins move"),
+        "duplicate foreign returned output must be reported as elsewhere, got: {line}"
+    );
+
+    // Zero-fee variant: contract 100_000 + foreign 100_000 -> two foreign outputs of 100_000.
+    // Even with zero fee, excess foreign output must still block "none of your coins move".
+    if let InputRequest::Foreign {
+        txid, vout, amount, ..
+    } = &mut c.request.inputs.as_mut().unwrap()[1]
+    {
+        let outpoint = format!("{txid}:{vout}");
+        c.facts.prevouts.get_mut(&outpoint).unwrap().amount = 100_000;
+        *amount = 100_000;
+    }
+    c.request.outputs = vec![
+        OutputRequest {
+            input: Some(1),
+            ..out("foreign", None, ASSET, 100_000)
+        },
+        OutputRequest {
+            input: Some(1),
+            ..out("foreign", None, ASSET, 100_000)
+        },
+        out("fee", None, ASSET, 0),
+    ];
+    let zs = Approval::prepare(
+        build(&c).expect("zero-fee duplicate foreign return balances"),
+        WalletView {
+            known: vec![known::ONE_KEY.into()],
+            ..Default::default()
+        },
+        &c.owner,
+    )
+    .unwrap()
+    .summary();
+    assert_eq!(zs["contract"]["movement"][0]["elsewhere"], "100000");
+    let zline = zs["balance_summary"].as_str().unwrap();
+    assert!(
+        zline.starts_with(&format!("100000 atoms of {ASSET} elsewhere"))
+            && !zline.contains("none of your coins move"),
+        "zero-fee duplicate foreign drain must not say none move, got: {zline}"
+    );
+}
+
+#[test]
 fn hostile_or_invalid_foreign_simplicity_programs_are_refused_before_approval() {
     use sequentia_contracts::{gate_foreign_program, ForeignProgramBounds};
     use simplicityhl::simplicity::encode::encode_natural;
