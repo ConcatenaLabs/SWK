@@ -1063,4 +1063,185 @@ mod test {
         with_ecdh.ecdh_pubkey = Some(elements::bitcoin::PublicKey::new(pk));
         assert!(!crate::is_blinding_carrier_output(&with_ecdh));
     }
+
+    #[test]
+    fn test_pset_balance_explicit_confidential_and_mixed() {
+        use elements::confidential::{Asset, Nonce, Value};
+        use elements::pset::{Input, Output};
+
+        let (asset_id, desc) = setup_pset_details();
+        let conf_pset: PartiallySignedTransaction =
+            include_str!("../test_data/pset_details/pset2_with_input_blind_proofs.base64")
+                .parse()
+                .unwrap();
+        let params = &elements::AddressParams::LIQUID_TESTNET;
+        let balance_explicit = |p: &PartiallySignedTransaction| {
+            crate::pset_balance_with(p, &desc, params, &|_| false, &|_| None, true, false)
+        };
+
+        // 1. Confidential-only PSET matches pset_balance when explicit_ok = true.
+        let conf_strict = pset_balance(&conf_pset, &desc, params).unwrap();
+        let conf_allowed = balance_explicit(&conf_pset).unwrap();
+        assert_eq!(conf_allowed.balances.get(&asset_id), Some(&-1));
+        assert_eq!(conf_allowed.balances, conf_strict.balances);
+        assert_eq!(conf_allowed.fees, conf_strict.fees);
+        let recip_summary = |b: &crate::PsetBalance| -> Vec<_> {
+            b.recipients
+                .iter()
+                .map(|r| {
+                    (
+                        r.vout,
+                        r.asset,
+                        r.value,
+                        r.address.as_ref().map(|a| a.to_string()),
+                    )
+                })
+                .collect()
+        };
+        assert_eq!(recip_summary(&conf_allowed), recip_summary(&conf_strict));
+
+        // Reuse the wallet's own scriptPubKey and key derivation from the fixture.
+        let wallet_in = &conf_pset.inputs()[0];
+        let wallet_utxo = wallet_in.witness_utxo.as_ref().unwrap();
+        let wallet_spk = wallet_utxo.script_pubkey.clone();
+        let wallet_deriv = wallet_in.bip32_derivation.clone();
+        let external_spk = elements::Script::from(vec![
+            0x00, 0x14, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11,
+            0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11,
+        ]);
+
+        let make_wallet_input = |asset: Asset, value: Value| {
+            let mut input =
+                Input::from_prevout(elements::OutPoint::new(wallet_in.previous_txid, 1));
+            input.witness_utxo = Some(elements::TxOut {
+                asset,
+                value,
+                nonce: Nonce::Null,
+                script_pubkey: wallet_spk.clone(),
+                witness: Default::default(),
+            });
+            input.bip32_derivation = wallet_deriv.clone();
+            input
+        };
+        let make_wallet_output = |amount: u64| {
+            let mut out = Output::new_explicit(wallet_spk.clone(), amount, asset_id, None);
+            out.bip32_derivation = wallet_deriv.clone();
+            out
+        };
+
+        // 2. Explicit-only PSET: counted with explicit_ok = true, refused with explicit_ok = false.
+        let mut explicit_pset = PartiallySignedTransaction::new_v2();
+        explicit_pset.add_input(make_wallet_input(
+            Asset::Explicit(asset_id),
+            Value::Explicit(1_000),
+        ));
+        explicit_pset.add_output(make_wallet_output(700));
+        explicit_pset.add_output(Output::new_explicit(
+            external_spk.clone(),
+            250,
+            asset_id,
+            None,
+        ));
+        explicit_pset.add_output(Output::new_explicit(
+            elements::Script::new(),
+            50,
+            asset_id,
+            None,
+        ));
+
+        let bal = balance_explicit(&explicit_pset).unwrap();
+        assert_eq!(bal.balances.get(&asset_id), Some(&-300));
+        assert_eq!(bal.fees.get(&asset_id), Some(&50));
+        assert_eq!(bal.recipients.len(), 1);
+        assert_eq!(bal.recipients[0].asset, Some(asset_id));
+        assert_eq!(bal.recipients[0].value, Some(250));
+
+        assert!(matches!(
+            pset_balance(&explicit_pset, &desc, params),
+            Err(crate::Error::InputNotBlinded { idx: 0 })
+        ));
+
+        // 3. Mixed PSET spending both a confidential coin (-1 net) and an explicit coin (-400 net).
+        let mut mixed_pset = conf_pset.clone();
+        let mixed_explicit_idx = mixed_pset.inputs().len();
+        mixed_pset.add_input(make_wallet_input(
+            Asset::Explicit(asset_id),
+            Value::Explicit(1_000),
+        ));
+        mixed_pset.add_output(make_wallet_output(600));
+        mixed_pset.add_output(Output::new_explicit(external_spk, 400, asset_id, None));
+
+        let mixed_bal = balance_explicit(&mixed_pset).unwrap();
+        assert_eq!(mixed_bal.balances.get(&asset_id), Some(&-401));
+        assert_eq!(mixed_bal.fees, conf_strict.fees);
+        assert!(mixed_bal
+            .recipients
+            .iter()
+            .any(|r| r.asset == Some(asset_id) && r.value == Some(400)));
+        assert!(matches!(
+            pset_balance(&mixed_pset, &desc, params),
+            Err(crate::Error::InputNotBlinded { idx }) if idx == mixed_explicit_idx
+        ));
+
+        // 3b. Strict mode (explicit_ok = false) also rejects an explicit wallet output
+        // even when all inputs are confidential.
+        let mut conf_in_explicit_out = conf_pset.clone();
+        let explicit_out_idx = conf_in_explicit_out.outputs().len();
+        conf_in_explicit_out.add_output(make_wallet_output(500));
+        assert!(matches!(
+            pset_balance(&conf_in_explicit_out, &desc, params),
+            Err(crate::Error::OutputNotBlinded { idx }) if idx == explicit_out_idx
+        ));
+
+        // 4. Half-explicit previous outputs stay refused even when explicit_ok = true.
+        let mut explicit_asset_conf_val = PartiallySignedTransaction::new_v2();
+        explicit_asset_conf_val.add_input(make_wallet_input(
+            Asset::Explicit(asset_id),
+            wallet_utxo.value,
+        ));
+        assert!(matches!(
+            balance_explicit(&explicit_asset_conf_val),
+            Err(crate::Error::InputNotBlinded { idx: 0 })
+        ));
+
+        let mut conf_asset_explicit_val = PartiallySignedTransaction::new_v2();
+        conf_asset_explicit_val
+            .add_input(make_wallet_input(wallet_utxo.asset, Value::Explicit(1_000)));
+        assert!(matches!(
+            balance_explicit(&conf_asset_explicit_val),
+            Err(crate::Error::InputNotBlinded { idx: 0 })
+        ));
+
+        // 5. Half-explicit wallet outputs stay refused even when explicit_ok = true.
+        let (Asset::Confidential(conf_gen), Value::Confidential(conf_comm)) =
+            (wallet_utxo.asset, wallet_utxo.value)
+        else {
+            panic!("fixture input must be confidential");
+        };
+        let mut half_out_asset = PartiallySignedTransaction::new_v2();
+        half_out_asset.add_input(make_wallet_input(
+            Asset::Explicit(asset_id),
+            Value::Explicit(1_000),
+        ));
+        let mut bad_out = make_wallet_output(1_000);
+        bad_out.asset_comm = Some(conf_gen);
+        half_out_asset.add_output(bad_out);
+        assert!(matches!(
+            balance_explicit(&half_out_asset),
+            Err(crate::Error::OutputNotBlinded { idx: 0 })
+        ));
+
+        let mut half_out_val = PartiallySignedTransaction::new_v2();
+        half_out_val.add_input(make_wallet_input(
+            Asset::Explicit(asset_id),
+            Value::Explicit(1_000),
+        ));
+        let mut bad_out_val = make_wallet_output(1_000);
+        bad_out_val.amount_comm = Some(conf_comm);
+        half_out_val.add_output(bad_out_val);
+        assert!(matches!(
+            balance_explicit(&half_out_val),
+            Err(crate::Error::OutputNotBlinded { idx: 0 })
+        ));
+    }
 }
