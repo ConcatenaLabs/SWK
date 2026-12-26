@@ -1284,3 +1284,135 @@ fn every_signer_signs_only_what_the_reading_covers_at_the_staking_key() {
     }
     assert!(broken.is_empty(), "{broken:#?}");
 }
+
+/// With a 2-of-2 descriptor over two accounts of the same seed, a stranger's
+/// key paired with the wallet's fingerprint and one account's path reads as
+/// nobody's (not refused with InputOwnKeyNotOwnScript) and adds 0 signatures,
+/// while the wallet's own 2-of-2 input still reads as its own and is signed by
+/// both accounts.
+#[test]
+fn two_accounts_of_one_seed_stranger_key_reads_as_nobodys() {
+    use elements::bitcoin::secp256k1::{PublicKey, Secp256k1, SecretKey};
+
+    let (signer, _, _) = parts();
+    let fp = signer.fingerprint();
+    let xpub0 = signer
+        .derive_xpub(&DerivationPath::from_str("m/84'/1'/0'").unwrap())
+        .unwrap();
+    let xpub1 = signer
+        .derive_xpub(&DerivationPath::from_str("m/84'/1'/1'").unwrap())
+        .unwrap();
+    let desc_str = format!(
+        "ct(slip77(0000000000000000000000000000000000000000000000000000000000000001),elwsh(multi(2,[{fp}/84'/1'/0']{xpub0}/<0;1>/*,[{fp}/84'/1'/1']{xpub1}/<0;1>/*)))"
+    );
+    let desc = WolletDescriptor::from_str(&desc_str).unwrap();
+    let mut wollet = WolletBuilder::new(Network::default_regtest(), desc)
+        .build()
+        .unwrap();
+
+    let own_spk = wollet.address(Some(0)).unwrap().address().script_pubkey();
+    let held = tx(vec![foreign(70)], vec![explicit(30_000, own_spk)]);
+    let mut chain = Mock::at(1);
+    chain.confirm(&held, 2);
+    wollet
+        .apply_update(chain.full_scan(&wollet).unwrap().unwrap())
+        .unwrap();
+
+    // 1. Stranger's input carrying a stranger's key beside our fingerprint and
+    //    account 1's path under a signature-requiring P2WPKH script: account 1
+    //    derives a different key, so account 0 must not claim it and SwSigner
+    //    adds 0 signatures.
+    let secp = Secp256k1::new();
+    let params = &elements::AddressParams::ELEMENTS;
+    let acct1_leaf_path = DerivationPath::from_str("m/84'/1'/1'/0/0").unwrap();
+    let stranger_sk = SecretKey::from_slice(&[0x77; 32]).unwrap();
+    let stranger_pk =
+        elements::bitcoin::PublicKey::new(PublicKey::from_secret_key(&secp, &stranger_sk));
+    let stranger_p2wpkh = Address::p2wpkh(&stranger_pk, None, params).script_pubkey();
+    let mut stranger_pset = PartiallySignedTransaction::new_v2();
+    let mut stranger_in = Input::from_prevout(OutPoint::new(Txid::from_byte_array([71; 32]), 0));
+    stranger_in.witness_utxo = Some(explicit(30_000, stranger_p2wpkh));
+    stranger_in
+        .bip32_derivation
+        .insert(stranger_pk, (fp, acct1_leaf_path.clone()));
+    stranger_pset.add_input(stranger_in);
+    stranger_pset.add_output(Output::new_explicit(
+        Script::from(vec![0x52]),
+        29_000,
+        asset(),
+        None,
+    ));
+    stranger_pset.add_output(Output::new_explicit(Script::new(), 1_000, asset(), None));
+
+    let details = wollet.get_details(&stranger_pset).unwrap();
+    assert!(
+        details.balance.balances.is_empty(),
+        "stranger's input should read as nobody's, got {:?}",
+        details.balance.balances
+    );
+    assert_eq!(signer.sign(&mut stranger_pset.clone()).unwrap(), 0);
+
+    // 1b. Positive security control: under an equivalent P2WPKH script with the
+    //     seed's REAL account 1 key at the same path, SwSigner signs it (1 sig)
+    //     and Wollet::get_details refuses it (InputOwnKeyNotOwnScript).
+    let real_acct1_pk =
+        elements::bitcoin::PublicKey::new(signer.derive_xpub(&acct1_leaf_path).unwrap().public_key);
+    let real_acct1_p2wpkh = Address::p2wpkh(&real_acct1_pk, None, params).script_pubkey();
+    let mut real_foreign_pset = PartiallySignedTransaction::new_v2();
+    let mut real_foreign_in =
+        Input::from_prevout(OutPoint::new(Txid::from_byte_array([72; 32]), 0));
+    real_foreign_in.witness_utxo = Some(explicit(30_000, real_acct1_p2wpkh));
+    real_foreign_in
+        .bip32_derivation
+        .insert(real_acct1_pk, (fp, acct1_leaf_path));
+    real_foreign_pset.add_input(real_foreign_in);
+    real_foreign_pset.add_output(Output::new_explicit(
+        Script::from(vec![0x52]),
+        29_000,
+        asset(),
+        None,
+    ));
+    real_foreign_pset.add_output(Output::new_explicit(Script::new(), 1_000, asset(), None));
+
+    let err = wollet
+        .get_details(&real_foreign_pset)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("not in this wallet's records")
+            || err.contains("not one of this wallet's scripts"),
+        "expected refusal for real account-1 key on foreign script, got: {err}"
+    );
+    assert!(matches!(
+        lwk_common::pset_balance_with(
+            &real_foreign_pset,
+            wollet.wollet_descriptor().ct_descriptor().unwrap(),
+            &elements::AddressParams::ELEMENTS,
+            &|_| false,
+            &|_| None,
+            true,
+            false,
+        ),
+        Err(lwk_common::Error::InputOwnKeyNotOwnScript { idx: 0 })
+    ));
+    assert_eq!(signer.sign(&mut real_foreign_pset.clone()).unwrap(), 1);
+
+    // 2. The wallet's own 2-of-2 input still reads as its own and is signed by
+    //    both accounts of the seed.
+    let mut own_pset = PartiallySignedTransaction::new_v2();
+    let mut own_in = Input::from_prevout(OutPoint::new(held.txid(), 0));
+    own_in.witness_utxo = Some(held.output[0].clone());
+    own_pset.add_input(own_in);
+    own_pset.add_output(Output::new_explicit(
+        Script::from(vec![0x52]),
+        29_000,
+        asset(),
+        None,
+    ));
+    own_pset.add_output(Output::new_explicit(Script::new(), 1_000, asset(), None));
+    wollet.add_details(&mut own_pset).unwrap();
+
+    let own_details = wollet.get_details(&own_pset).unwrap();
+    assert_eq!(own_details.balance.balances.get(&asset()), Some(&-30_000));
+    assert_eq!(signer.sign(&mut own_pset).unwrap(), 2);
+}

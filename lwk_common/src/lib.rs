@@ -224,20 +224,33 @@ fn is_own_key(
     path: &DerivationPath,
     own_script: &dyn Fn(&Script) -> bool,
 ) -> bool {
-    let mut own = false;
+    let mut fp_matched = false;
+    let mut fp_path_checked = false;
+    let mut fp_derived_match = false;
+    let mut single_match = false;
     descriptor.descriptor.for_each_key(|k| {
-        if k.master_fingerprint() == *fingerprint
-            && derived_at(k, path).is_none_or(|d| d == pk.inner)
-        {
-            own = true;
+        if k.master_fingerprint() == *fingerprint {
+            fp_matched = true;
+            if let Some(d) = derived_at(k, path) {
+                fp_path_checked = true;
+                if d == pk.inner {
+                    fp_derived_match = true;
+                }
+            }
         }
         if let DescriptorPublicKey::Single(single) = k {
             if single.key == SinglePubKey::FullKey(*pk) {
-                own = true;
+                single_match = true;
             }
         }
         true
     });
+    let mut own = single_match
+        || if fp_path_checked {
+            fp_derived_match
+        } else {
+            fp_matched
+        };
     if own {
         return true;
     }
@@ -309,22 +322,37 @@ fn is_own_xonly_key(
     fingerprint: &Fingerprint,
     path: &DerivationPath,
 ) -> bool {
-    let mut own = false;
+    let mut fp_matched = false;
+    let mut fp_path_checked = false;
+    let mut fp_derived_match = false;
+    let mut single_match = false;
     descriptor.descriptor.for_each_key(|k| {
-        if k.master_fingerprint() == *fingerprint
-            && derived_at(k, path).is_none_or(|d| d.x_only_public_key().0 == *pk)
-        {
-            own = true;
+        if k.master_fingerprint() == *fingerprint {
+            fp_matched = true;
+            if let Some(d) = derived_at(k, path) {
+                fp_path_checked = true;
+                if d.x_only_public_key().0 == *pk {
+                    fp_derived_match = true;
+                }
+            }
         }
         if let DescriptorPublicKey::Single(single) = k {
             match single.key {
-                SinglePubKey::XOnly(x) if x == *pk => own = true,
-                SinglePubKey::FullKey(fk) if fk.inner.x_only_public_key().0 == *pk => own = true,
+                SinglePubKey::XOnly(x) if x == *pk => single_match = true,
+                SinglePubKey::FullKey(fk) if fk.inner.x_only_public_key().0 == *pk => {
+                    single_match = true;
+                }
                 _ => {}
             }
         }
         true
     });
+    let mut own = single_match
+        || if fp_path_checked {
+            fp_derived_match
+        } else {
+            fp_matched
+        };
     if let (false, Some(ChildNumber::Normal { index })) = (own, path.into_iter().last()) {
         let secp = Secp256k1::verification_only();
         if let Ok(singles) = descriptor.descriptor.clone().into_single_descriptors() {
@@ -1243,5 +1271,193 @@ mod test {
             balance_explicit(&half_out_val),
             Err(crate::Error::OutputNotBlinded { idx: 0 })
         ));
+    }
+
+    #[test]
+    fn test_two_accounts_same_seed_stranger_key_not_own() {
+        use elements::bitcoin::bip32::{DerivationPath, Xpriv, Xpub};
+        use elements::bitcoin::secp256k1::{PublicKey, Secp256k1, SecretKey};
+        use elements::bitcoin::NetworkKind;
+        use elements::confidential::{Asset, Nonce, Value};
+        use elements::pset::{Input, Output};
+        use std::str::FromStr;
+
+        let secp = Secp256k1::new();
+        let master = Xpriv::new_master(NetworkKind::Test, &[0x42; 32]).unwrap();
+        let fp = master.fingerprint(&secp);
+        let acct0_path = DerivationPath::from_str("m/84'/1'/0'").unwrap();
+        let acct1_path = DerivationPath::from_str("m/84'/1'/1'").unwrap();
+        let acct0_xpub = Xpub::from_priv(&secp, &master.derive_priv(&secp, &acct0_path).unwrap());
+        let acct1_xpub = Xpub::from_priv(&secp, &master.derive_priv(&secp, &acct1_path).unwrap());
+
+        let desc_str = format!(
+            "ct(slip77(0000000000000000000000000000000000000000000000000000000000000001),elwsh(multi(2,[{fp}/84'/1'/0']{acct0_xpub}/<0;1>/*,[{fp}/84'/1'/1']{acct1_xpub}/<0;1>/*)))"
+        );
+        let desc: ConfidentialDescriptor<DescriptorPublicKey> = desc_str.parse().unwrap();
+
+        let stranger_sk = SecretKey::from_slice(&[0x77; 32]).unwrap();
+        let stranger_pk =
+            elements::bitcoin::PublicKey::new(PublicKey::from_secret_key(&secp, &stranger_sk));
+        let acct1_leaf_path = DerivationPath::from_str("m/84'/1'/1'/0/0").unwrap();
+        let acct0_leaf_path = DerivationPath::from_str("m/84'/1'/0'/0/0").unwrap();
+        let acct2_leaf_path = DerivationPath::from_str("m/84'/1'/2'/0/0").unwrap();
+        // Path inside account 1's origin but outside the descriptor's <0;1>/* branches,
+        // isolating fp_derived_match from the last-index descriptor fallback.
+        let acct1_nonbranch_path = DerivationPath::from_str("m/84'/1'/1'/5/0").unwrap();
+
+        // 1. Stranger's key with the wallet's fingerprint and account 1's or
+        // account 0's path: one descriptor key follows the path and proves it
+        // derives a different key, so the sibling account must not claim it.
+        let txid0 = elements::Txid::from_str(
+            "0101010101010101010101010101010101010101010101010101010101010101",
+        )
+        .unwrap();
+        let mut stranger_in = Input::from_prevout(elements::OutPoint::new(txid0, 1));
+        stranger_in
+            .bip32_derivation
+            .insert(stranger_pk, (fp, acct1_leaf_path.clone()));
+        assert!(!crate::carries_own_key(&stranger_in, &desc, &|_| false));
+
+        let mut stranger_acct0_in = Input::from_prevout(elements::OutPoint::new(txid0, 2));
+        stranger_acct0_in
+            .bip32_derivation
+            .insert(stranger_pk, (fp, acct0_leaf_path.clone()));
+        assert!(!crate::carries_own_key(&stranger_acct0_in, &desc, &|_| {
+            false
+        }));
+
+        // Same check for taproot x-only key origins.
+        let mut stranger_tr_in = Input::from_prevout(elements::OutPoint::default());
+        stranger_tr_in.tap_key_origins.insert(
+            stranger_pk.inner.x_only_public_key().0,
+            (vec![], (fp, acct1_leaf_path.clone())),
+        );
+        assert!(!crate::carries_own_key(&stranger_tr_in, &desc, &|_| false));
+
+        // 2. Positive isolation of fp_derived_match (both BIP32 and taproot x-only):
+        // a genuine key derived under account 1 at non-descriptor branch /5/0
+        // (unreachable by the last-index fallback) still reads as own.
+        let acct1_nonbranch_pk = elements::bitcoin::PublicKey::new(
+            master
+                .derive_priv(&secp, &acct1_nonbranch_path)
+                .unwrap()
+                .to_keypair(&secp)
+                .public_key(),
+        );
+        let mut nonbranch_in = Input::from_prevout(elements::OutPoint::new(txid0, 3));
+        nonbranch_in
+            .bip32_derivation
+            .insert(acct1_nonbranch_pk, (fp, acct1_nonbranch_path.clone()));
+        assert!(crate::carries_own_key(&nonbranch_in, &desc, &|_| false));
+
+        let mut nonbranch_tr_in = Input::from_prevout(elements::OutPoint::new(txid0, 4));
+        nonbranch_tr_in.tap_key_origins.insert(
+            acct1_nonbranch_pk.inner.x_only_public_key().0,
+            (vec![], (fp, acct1_nonbranch_path)),
+        );
+        assert!(crate::carries_own_key(&nonbranch_tr_in, &desc, &|_| false));
+
+        // 3. Path outside both descriptor accounts (account 2 of the same seed):
+        // neither descriptor key can follow the path, so the fingerprint fallback
+        // still conservatively treats the key as own.
+        let mut acct2_in = Input::from_prevout(elements::OutPoint::default());
+        acct2_in
+            .bip32_derivation
+            .insert(stranger_pk, (fp, acct2_leaf_path.clone()));
+        assert!(crate::carries_own_key(&acct2_in, &desc, &|_| false));
+
+        let mut acct2_tr_in = Input::from_prevout(elements::OutPoint::default());
+        acct2_tr_in.tap_key_origins.insert(
+            stranger_pk.inner.x_only_public_key().0,
+            (vec![], (fp, acct2_leaf_path)),
+        );
+        assert!(crate::carries_own_key(&acct2_tr_in, &desc, &|_| false));
+
+        // 4. Each genuine account key reads as own independently (both BIP32 and
+        // taproot x-only), and the wallet's own 2-of-2 input still reads as its
+        // own while a stranger's input beside it reads as nobody's.
+        let child0 = elements::bitcoin::PublicKey::new(
+            master
+                .derive_priv(&secp, &acct0_leaf_path)
+                .unwrap()
+                .to_keypair(&secp)
+                .public_key(),
+        );
+        let child1 = elements::bitcoin::PublicKey::new(
+            master
+                .derive_priv(&secp, &acct1_leaf_path)
+                .unwrap()
+                .to_keypair(&secp)
+                .public_key(),
+        );
+        for (pk, path) in [(child0, &acct0_leaf_path), (child1, &acct1_leaf_path)] {
+            let mut single_b32 = Input::from_prevout(elements::OutPoint::new(txid0, 5));
+            single_b32.bip32_derivation.insert(pk, (fp, path.clone()));
+            assert!(crate::carries_own_key(&single_b32, &desc, &|_| false));
+
+            let mut single_tr = Input::from_prevout(elements::OutPoint::new(txid0, 6));
+            single_tr
+                .tap_key_origins
+                .insert(pk.inner.x_only_public_key().0, (vec![], (fp, path.clone())));
+            assert!(crate::carries_own_key(&single_tr, &desc, &|_| false));
+        }
+        let own_spk = desc.descriptor.clone().into_single_descriptors().unwrap()[0]
+            .at_derivation_index(0)
+            .unwrap()
+            .script_pubkey();
+        let stranger_spk = elements::Script::from(vec![
+            0x00, 0x14, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22,
+            0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22,
+        ]);
+        let asset = elements::AssetId::from_slice(&[0x11; 32]).unwrap();
+
+        let mut own_in = Input::from_prevout(elements::OutPoint::new(txid0, 0));
+        own_in.witness_utxo = Some(elements::TxOut {
+            asset: Asset::Explicit(asset),
+            value: Value::Explicit(1_000),
+            nonce: Nonce::Null,
+            script_pubkey: own_spk.clone(),
+            witness: Default::default(),
+        });
+        own_in
+            .bip32_derivation
+            .insert(child0, (fp, acct0_leaf_path));
+        own_in
+            .bip32_derivation
+            .insert(child1, (fp, acct1_leaf_path.clone()));
+        assert!(crate::carries_own_key(&own_in, &desc, &|_| false));
+
+        stranger_in.witness_utxo = Some(elements::TxOut {
+            asset: Asset::Explicit(asset),
+            value: Value::Explicit(500),
+            nonce: Nonce::Null,
+            script_pubkey: stranger_spk.clone(),
+            witness: Default::default(),
+        });
+
+        let mut pset = PartiallySignedTransaction::new_v2();
+        pset.add_input(own_in);
+        pset.add_input(stranger_in);
+        pset.add_output(Output::new_explicit(own_spk.clone(), 700, asset, None));
+        pset.add_output(Output::new_explicit(stranger_spk, 750, asset, None));
+        pset.add_output(Output::new_explicit(
+            elements::Script::new(),
+            50,
+            asset,
+            None,
+        ));
+
+        let bal = crate::pset_balance_with(
+            &pset,
+            &desc,
+            &elements::AddressParams::LIQUID_TESTNET,
+            &|s| s == &own_spk,
+            &|_| None,
+            true,
+            false,
+        )
+        .unwrap();
+        assert_eq!(bal.balances.get(&asset), Some(&-300));
+        assert_eq!(bal.fees.get(&asset), Some(&50));
     }
 }
