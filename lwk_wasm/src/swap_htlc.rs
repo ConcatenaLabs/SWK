@@ -133,11 +133,29 @@ pub fn swap_htlc_tree(terms: JsValue) -> Result<JsValue, Error> {
     Ok(serde_wasm_bindgen::to_value(&tree_json(&tree))?)
 }
 
+/// Pre-upgrade swap HTLC without the refund leaf's input-issuance guard, for
+/// claiming or refunding pre-upgrade in-flight coins.
+#[wasm_bindgen(js_name = swapHtlcTreeLegacy)]
+pub fn swap_htlc_tree_legacy(terms: JsValue) -> Result<JsValue, Error> {
+    let t: HtlcTermsJson = serde_wasm_bindgen::from_value(terms)?;
+    let tree = se::swap_htlc_tree_legacy(&t.terms()?)?;
+    Ok(serde_wasm_bindgen::to_value(&tree_json(&tree))?)
+}
+
 /// The fee pot for these terms, in the same shape as [`swap_htlc_tree`].
 #[wasm_bindgen(js_name = swapFeePotTree)]
 pub fn swap_fee_pot_tree(terms: JsValue) -> Result<JsValue, Error> {
     let t: PotTermsJson = serde_wasm_bindgen::from_value(terms)?;
     let tree = se::fee_pot_tree(&t.terms()?)?;
+    Ok(serde_wasm_bindgen::to_value(&tree_json(&tree))?)
+}
+
+/// Pre-upgrade fee pot without the refund leaf's input-issuance guard, for
+/// claiming or refunding pre-upgrade in-flight coins.
+#[wasm_bindgen(js_name = swapFeePotTreeLegacy)]
+pub fn swap_fee_pot_tree_legacy(terms: JsValue) -> Result<JsValue, Error> {
+    let t: PotTermsJson = serde_wasm_bindgen::from_value(terms)?;
+    let tree = se::fee_pot_tree_legacy(&t.terms()?)?;
     Ok(serde_wasm_bindgen::to_value(&tree_json(&tree))?)
 }
 
@@ -314,7 +332,23 @@ struct GatedTermsJson {
 #[wasm_bindgen(js_name = gatedOrderTree)]
 pub fn gated_order_tree(terms: JsValue) -> Result<JsValue, Error> {
     let t: GatedTermsJson = serde_wasm_bindgen::from_value(terms)?;
-    let terms = lwk_wollet::gated_order::GatedOrderTerms {
+    let terms = gated_terms(&t)?;
+    let tree = lwk_wollet::gated_order::gated_order_tree(&terms)?;
+    Ok(serde_wasm_bindgen::to_value(&tree_json(&tree))?)
+}
+
+/// Pre-upgrade gated order without the refund leaf's input-issuance guard, for
+/// refunding pre-upgrade in-flight orders.
+#[wasm_bindgen(js_name = gatedOrderTreeLegacy)]
+pub fn gated_order_tree_legacy(terms: JsValue) -> Result<JsValue, Error> {
+    let t: GatedTermsJson = serde_wasm_bindgen::from_value(terms)?;
+    let terms = gated_terms(&t)?;
+    let tree = lwk_wollet::gated_order::gated_order_tree_legacy(&terms)?;
+    Ok(serde_wasm_bindgen::to_value(&tree_json(&tree))?)
+}
+
+fn gated_terms(t: &GatedTermsJson) -> Result<lwk_wollet::gated_order::GatedOrderTerms, Error> {
+    Ok(lwk_wollet::gated_order::GatedOrderTerms {
         policy: xonly(&t.policy_x, "policyX")?,
         fill: Vec::<u8>::from_hex(&t.fill).map_err(|e| Error::Generic(format!("fill: {e}")))?,
         issuer: match &t.issuer_x {
@@ -324,7 +358,5 @@ pub fn gated_order_tree(terms: JsValue) -> Result<JsValue, Error> {
         expiry: t.expiry,
         maker_program: hex32(&t.maker_program, "makerProgram")?,
         asset: asset(&t.asset, "the order's")?,
-    };
-    let tree = lwk_wollet::gated_order::gated_order_tree(&terms)?;
-    Ok(serde_wasm_bindgen::to_value(&tree_json(&tree))?)
+    })
 }
