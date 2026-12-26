@@ -52,7 +52,9 @@ use simplicityhl::{Value as HlValue, WitnessValues};
 use crate::budget::{self, ANNEX_TAG};
 use crate::error::Error;
 use crate::hex::{hex, unhex_any};
-use crate::template::{Contract, Instance, PathInfo, SEQUENCE_DISABLE_FLAG, SEQUENCE_TIME_FLAG};
+use crate::template::{
+    Contract, Instance, PathInfo, LOCK_TIME_THRESHOLD, SEQUENCE_DISABLE_FLAG, SEQUENCE_TIME_FLAG,
+};
 
 /// The purpose number of contract keys: the account `m/8383h/{coin}h/0h`,
 /// apart from the wallet's funding keys, so a contract key never answers for
@@ -541,6 +543,12 @@ impl Spend {
                 path.name
             )));
         }
+        if path.kind == "unreadable" {
+            return Err(Error::Spend(format!(
+                "path {} is a tapscript leaf whose script the engine does not read",
+                path.name
+            )));
+        }
         let signers = path
             .witness
             .iter()
@@ -606,8 +614,32 @@ impl Spend {
             (None, None) => DEFAULT_SEQUENCE,
         };
         let lock_time = match (&path.lock_time_param, request.lock_time) {
-            (Some(p), _) => {
-                u32::try_from(contract.value_u64(p)?).map_err(|e| Error::Spend(e.to_string()))?
+            (Some(p), req_lock) => {
+                if sequence == 0xffff_ffff {
+                    return Err(Error::Spend(format!(
+                        "path {} checks the lock time {p}; sequence 0xffffffff disables lock time",
+                        path.name
+                    )));
+                }
+                let need = contract.lock_time_value(p)?;
+                match req_lock {
+                    None => need,
+                    Some(l) => {
+                        if (l < LOCK_TIME_THRESHOLD) != (need < LOCK_TIME_THRESHOLD) {
+                            return Err(Error::Spend(format!(
+                                "path {} checks the lock time {p} = {need}; the request sets {l}, which is in the opposite BIP65 domain",
+                                path.name
+                            )));
+                        }
+                        if l < need {
+                            return Err(Error::Spend(format!(
+                                "path {} checks the lock time {p} = {need}; the request sets {l}",
+                                path.name
+                            )));
+                        }
+                        l
+                    }
+                }
             }
             (None, l) => l.unwrap_or(0),
         };
@@ -1149,6 +1181,22 @@ impl Spend {
     /// confirmed, or a lock time not yet reached.
     pub fn check_locks(&self) -> Result<Option<String>, Error> {
         let seq = self.sequence();
+        if let Some(p) = &self.path.sequence_param {
+            if self.tx.version < 2 {
+                return Err(Error::Spend(format!(
+                    "path {} checks the relative lock {p}; transaction version {} disables BIP68 relative locks (version 2 required)",
+                    self.path.name, self.tx.version
+                )));
+            }
+        }
+        if let Some(p) = &self.path.lock_time_param {
+            if seq == 0xffff_ffff {
+                return Err(Error::Spend(format!(
+                    "path {} checks the lock time {p}; sequence 0xffffffff disables lock time",
+                    self.path.name
+                )));
+            }
+        }
         let relative =
             self.tx.version >= 2 && seq & SEQUENCE_DISABLE_FLAG == 0 && seq & 0xffff != 0;
         let absolute = self.tx.lock_time.to_consensus_u32() != 0
@@ -1201,7 +1249,7 @@ impl Spend {
         }
         if absolute {
             let l = self.tx.lock_time.to_consensus_u32();
-            let ok = if l < 500_000_000 {
+            let ok = if l < LOCK_TIME_THRESHOLD {
                 u64::from(l) < facts.tip_height + 1
             } else {
                 u64::from(l) < facts.tip_median_time
@@ -1668,12 +1716,75 @@ impl Spend {
                 (cost, earned, annex.map_or(0, |a| a.len()))
             }
             "tapscript" => {
+                match self
+                    .contract
+                    .template
+                    .paths()
+                    .into_iter()
+                    .find(|p| p.name == self.path.name)
+                {
+                    Some(expected) if expected == self.path => {}
+                    _ => {
+                        return Err(Error::Spend(format!(
+                            "path {} is a tapscript leaf whose script the engine does not read",
+                            self.path.name
+                        )));
+                    }
+                }
                 let leaf = self.path.leaf.as_deref().unwrap_or_default();
                 let coins = std::iter::once((self.k, self.contract.clone()))
                     .chain(self.siblings.iter().cloned());
                 for (index, c) in coins {
-                    let script = c.leaf_script(leaf)?;
-                    let cb = c.control_block(leaf)?;
+                    let recomputed = Contract::new(c.template.clone(), c.instance.clone())?;
+                    let script = recomputed.leaf_script(leaf)?;
+                    let cb = recomputed.control_block(leaf)?;
+                    let stored_leaf = c.derived.leaves.get(leaf);
+                    let expected_leaf = recomputed.derived.leaves.get(leaf);
+                    if recomputed.derived.script_pubkey != c.derived.script_pubkey
+                        || stored_leaf.and_then(|l| l.script.as_deref())
+                            != expected_leaf.and_then(|l| l.script.as_deref())
+                        || stored_leaf.and_then(|l| l.control_block.as_deref())
+                            != expected_leaf.and_then(|l| l.control_block.as_deref())
+                    {
+                        return Err(Error::Spend(format!(
+                            "input {index}'s derived tapscript leaf does not match its template and instance"
+                        )));
+                    }
+                    let input_seq = self.tx.input[index].sequence.to_consensus_u32();
+                    if let Some(p) = &self.path.sequence_param {
+                        if self.tx.version < 2 {
+                            return Err(Error::Spend(format!(
+                                "input {index} checks the relative lock {p}; transaction version {} disables BIP68 relative locks (version 2 required)",
+                                self.tx.version
+                            )));
+                        }
+                        let need = u32::try_from(recomputed.value_u64(p)?)
+                            .map_err(|e| Error::Spend(e.to_string()))?;
+                        if input_seq != need {
+                            return Err(Error::Spend(format!(
+                                "input {index} checks the relative lock {p} = {need:#x}; the transaction sets {input_seq:#x}"
+                            )));
+                        }
+                    }
+                    if let Some(p) = &self.path.lock_time_param {
+                        let need = recomputed.lock_time_value(p)?;
+                        if input_seq == 0xffff_ffff {
+                            return Err(Error::Spend(format!(
+                                "input {index} checks the lock time {p}; sequence 0xffffffff disables lock time"
+                            )));
+                        }
+                        let tx_lock = self.tx.lock_time.to_consensus_u32();
+                        if (tx_lock < LOCK_TIME_THRESHOLD) != (need < LOCK_TIME_THRESHOLD) {
+                            return Err(Error::Spend(format!(
+                                "input {index} checks the lock time {p} = {need}; the transaction sets {tx_lock}, which is in the opposite BIP65 domain"
+                            )));
+                        }
+                        if tx_lock < need {
+                            return Err(Error::Spend(format!(
+                                "input {index} checks the lock time {p} = {need}; the transaction sets {tx_lock}"
+                            )));
+                        }
+                    }
                     let mut stack = Vec::new();
                     if keypair.is_some() {
                         let spend = ScriptPathSpend {
@@ -1705,6 +1816,12 @@ impl Spend {
                     };
                 }
                 (0, 0, 0)
+            }
+            "unreadable" => {
+                return Err(Error::Spend(format!(
+                    "path {} is a tapscript leaf whose script the engine does not read",
+                    self.path.name
+                )))
             }
             k => {
                 return Err(Error::Spend(format!(

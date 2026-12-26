@@ -26,6 +26,9 @@ use crate::hex::{hex, unhex};
 pub const SEQUENCE_TIME_FLAG: u32 = 1 << 22;
 /// BIP68's disable flag.
 pub const SEQUENCE_DISABLE_FLAG: u32 = 1 << 31;
+/// BIP65's lock-time domain boundary: values strictly below are block heights,
+/// values at or above are Unix timestamps.
+pub const LOCK_TIME_THRESHOLD: u32 = 500_000_000;
 
 /// A checked template: its descriptor, its model, and each Simplicity leaf
 /// compiled from the text it was handed.
@@ -51,7 +54,7 @@ pub struct PathInfo {
     pub name: String,
     pub who: String,
     pub effect: String,
-    /// `simplicity`, `tapscript` or `key`.
+    /// `simplicity`, `tapscript`, `unreadable` or `key`.
     pub kind: String,
     /// The leaf it spends; `None` for the key path.
     pub leaf: Option<String>,
@@ -212,19 +215,20 @@ impl Template {
                 None,
                 None,
             ),
-            Some(Node::Tapscript { items, .. }) => {
-                let keys = tapscript_keys(items);
-                let witness = keys
-                    .iter()
-                    .rev()
-                    .map(|k| WitnessNeed {
-                        name: format!("signature of {k}"),
-                        ty: "Signature".into(),
-                        source: format!("signature:{k}"),
-                    })
-                    .collect();
-                let (s, l) = tapscript_locks(items);
-                ("tapscript", witness, s, l)
+            Some(Node::Tapscript { name, items }) => {
+                if let Some((key, s, l)) = self.read_tapscript_leaf(name, items) {
+                    let witness = key
+                        .into_iter()
+                        .map(|k| WitnessNeed {
+                            name: format!("signature of {k}"),
+                            ty: "Signature".into(),
+                            source: format!("signature:{k}"),
+                        })
+                        .collect();
+                    ("tapscript", witness, s, l)
+                } else {
+                    ("unreadable", Vec::new(), None, None)
+                }
             }
             _ => ("key", Vec::new(), None, None),
         };
@@ -244,6 +248,68 @@ impl Template {
     pub fn has_key_path(&self) -> bool {
         self.model.internal_key != NUMS_KEY
     }
+
+    fn is_pubkey_param(&self, name: &str) -> bool {
+        self.model
+            .params
+            .iter()
+            .any(|p| p.name == name && p.ty == "Pubkey" && p.role == "pubkey")
+    }
+
+    fn is_sequence_param(&self, name: &str) -> bool {
+        self.model
+            .params
+            .iter()
+            .any(|p| p.name == name && p.ty == "u32" && p.role == "sequence")
+    }
+
+    fn is_lock_time_param(&self, name: &str) -> bool {
+        self.model.params.iter().any(|p| {
+            p.name == name
+                && p.ty == "u32"
+                && matches!(p.role.as_str(), "height" | "time" | "number")
+        })
+    }
+
+    /// Reads a tapscript leaf as `(signing_key, sequence_param, lock_time_param)`
+    /// when it matches one of the exact whole-script forms in [`read_tapscript`]
+    /// (with a `Pubkey` parameter of role `pubkey` for the key, a `u32`
+    /// parameter of role `sequence` for a relative lock, and a `u32` parameter
+    /// of role `height`, `time`, or `number` for a lock time) or a carried
+    /// covenant leaf. Returns `None` for any other script.
+    pub(crate) fn read_tapscript_leaf(
+        &self,
+        leaf_name: &str,
+        items: &[ScriptItem],
+    ) -> Option<(Option<String>, Option<String>, Option<String>)> {
+        match read_tapscript(items) {
+            Some(ReadableTapscript::Key(k)) if self.is_pubkey_param(k) => {
+                Some((Some(k.to_string()), None, None))
+            }
+            Some(ReadableTapscript::RelativeLockThenKey { sequence, key })
+                if self.is_sequence_param(sequence) && self.is_pubkey_param(key) =>
+            {
+                Some((Some(key.to_string()), Some(sequence.to_string()), None))
+            }
+            Some(ReadableTapscript::LockTimeThenKey { lock_time, key })
+                if self.is_lock_time_param(lock_time) && self.is_pubkey_param(key) =>
+            {
+                Some((Some(key.to_string()), None, Some(lock_time.to_string())))
+            }
+            _ => crate::known::tapscript_leaf(self.hash(), leaf_name).and_then(|entry| {
+                let key_ok = entry.key.is_none_or(|p| self.is_pubkey_param(p));
+                let seq_ok = entry.sequence.is_none_or(|p| self.is_sequence_param(p));
+                let lock_ok = entry.lock_time.is_none_or(|p| self.is_lock_time_param(p));
+                (key_ok && seq_ok && lock_ok).then(|| {
+                    (
+                        entry.key.map(str::to_string),
+                        entry.sequence.map(str::to_string),
+                        entry.lock_time.map(str::to_string),
+                    )
+                })
+            }),
+        }
+    }
 }
 
 fn need(w: &WitnessValue) -> WitnessNeed {
@@ -258,38 +324,89 @@ fn need(w: &WitnessValue) -> WitnessNeed {
     }
 }
 
-/// The parameters a tapscript pushes as keys checked by a signature opcode:
-/// each `push` immediately followed by `OP_CHECKSIG`, `OP_CHECKSIGVERIFY`
-/// or `OP_CHECKSIGADD`.
-pub fn tapscript_keys(items: &[ScriptItem]) -> Vec<String> {
-    let mut out = Vec::new();
-    for (i, item) in items.iter().enumerate() {
-        if let ScriptItem::Push(p) = item {
-            if let Some(ScriptItem::Bytes(next)) = items.get(i + 1) {
-                if matches!(next.first(), Some(0xac | 0xad | 0xba)) {
-                    out.push(p.clone());
-                }
-            }
-        }
-    }
-    out
+/// The exact whole-script forms of a tapscript leaf the reader recognises,
+/// byte for byte, with `OP_CHECKSIG` (`0xac`) only:
+///
+/// - `<KEY> OP_CHECKSIG`
+/// - `<SEQ> OP_CHECKSEQUENCEVERIFY OP_DROP <KEY> OP_CHECKSIG`
+/// - `<LOCK> OP_CHECKLOCKTIMEVERIFY OP_DROP <KEY> OP_CHECKSIG`
+///
+/// Any other script is unreadable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReadableTapscript<'a> {
+    /// `<KEY> OP_CHECKSIG`.
+    Key(&'a str),
+    /// `<SEQ> OP_CHECKSEQUENCEVERIFY OP_DROP <KEY> OP_CHECKSIG`.
+    RelativeLockThenKey { sequence: &'a str, key: &'a str },
+    /// `<LOCK> OP_CHECKLOCKTIMEVERIFY OP_DROP <KEY> OP_CHECKSIG`.
+    LockTimeThenKey { lock_time: &'a str, key: &'a str },
 }
 
-/// The parameters a tapscript checks as a relative lock (`num` then
-/// `OP_CHECKSEQUENCEVERIFY`) and as a lock time (`num` then
-/// `OP_CHECKLOCKTIMEVERIFY`).
-pub fn tapscript_locks(items: &[ScriptItem]) -> (Option<String>, Option<String>) {
-    let (mut seq, mut lock) = (None, None);
-    for (i, item) in items.iter().enumerate() {
-        if let ScriptItem::Num(p) = item {
-            match items.get(i + 1) {
-                Some(ScriptItem::Bytes(b)) if b.first() == Some(&0xb2) => seq = Some(p.clone()),
-                Some(ScriptItem::Bytes(b)) if b.first() == Some(&0xb1) => lock = Some(p.clone()),
-                _ => {}
-            }
+/// Recognises a tapscript leaf only as an exact whole-script descriptor item
+/// sequence, byte for byte, with `OP_CHECKSIG` (`0xac`) only:
+///
+/// - `[Push(key), Bytes([0xac])]`
+/// - `[Num(seq), Bytes([0xb2, 0x75]), Push(key), Bytes([0xac])]`
+/// - `[Num(lock), Bytes([0xb1, 0x75]), Push(key), Bytes([0xac])]`
+///
+/// Descriptor item boundaries are significant (matching `sequentia-contracts`):
+/// split opcode items such as `["b2", "75"]` and any other script return `None`.
+pub fn read_tapscript(items: &[ScriptItem]) -> Option<ReadableTapscript<'_>> {
+    use ScriptItem::{Bytes, Num, Push};
+    match items {
+        [Push(key), Bytes(op)] if op.as_slice() == [0xac] => Some(ReadableTapscript::Key(key)),
+        [Num(seq), Bytes(lock_op), Push(key), Bytes(sig_op)]
+            if lock_op.as_slice() == [0xb2, 0x75] && sig_op.as_slice() == [0xac] =>
+        {
+            Some(ReadableTapscript::RelativeLockThenKey { sequence: seq, key })
         }
+        [Num(lock), Bytes(lock_op), Push(key), Bytes(sig_op)]
+            if lock_op.as_slice() == [0xb1, 0x75] && sig_op.as_slice() == [0xac] =>
+        {
+            Some(ReadableTapscript::LockTimeThenKey {
+                lock_time: lock,
+                key,
+            })
+        }
+        _ => None,
     }
-    (seq, lock)
+}
+
+/// The signing key parameter of a readable tapscript leaf, or empty when the
+/// script is not one of the exact whole-script forms recognised by
+/// [`read_tapscript`].
+///
+/// This inspects raw script items only (without parameter type/role checks or
+/// carried covenant entries); use [`Template::paths`] for the authoritative
+/// path classification and witness requirements.
+pub fn tapscript_keys(items: &[ScriptItem]) -> Vec<String> {
+    match read_tapscript(items) {
+        Some(
+            ReadableTapscript::Key(k)
+            | ReadableTapscript::RelativeLockThenKey { key: k, .. }
+            | ReadableTapscript::LockTimeThenKey { key: k, .. },
+        ) => vec![k.to_string()],
+        None => Vec::new(),
+    }
+}
+
+/// The `(sequence_param, lock_time_param)` of a readable tapscript leaf, or
+/// `(None, None)` when the script is not one of the exact whole-script forms
+/// recognised by [`read_tapscript`].
+///
+/// This inspects raw script items only (without parameter type/role checks or
+/// carried covenant entries); use [`Template::paths`] for the authoritative
+/// path classification and lock parameters.
+pub fn tapscript_locks(items: &[ScriptItem]) -> (Option<String>, Option<String>) {
+    match read_tapscript(items) {
+        Some(ReadableTapscript::RelativeLockThenKey { sequence, .. }) => {
+            (Some(sequence.to_string()), None)
+        }
+        Some(ReadableTapscript::LockTimeThenKey { lock_time, .. }) => {
+            (None, Some(lock_time.to_string()))
+        }
+        Some(ReadableTapscript::Key(_)) | None => (None, None),
+    }
 }
 
 /// An instance: a template hash, its values and its chain.
@@ -389,11 +506,19 @@ impl Contract {
             .model
             .derive(&instance.params, &instance.slots)
             .map_err(Error::Instance)?;
-        Ok(Contract {
+        let contract = Contract {
             template,
             instance,
             derived,
-        })
+        };
+        for path in contract.template.paths() {
+            if let Some(p) = &path.lock_time_param {
+                contract
+                    .lock_time_value_checked(p)
+                    .map_err(Error::Instance)?;
+            }
+        }
+        Ok(contract)
     }
 
     /// The same instance with other slot values: its next state.
@@ -454,6 +579,37 @@ impl Contract {
             return Err(Error::Spend(format!("{name} is wider than 8 bytes")));
         }
         Ok(b.iter().fold(0u64, |acc, x| (acc << 8) | u64::from(*x)))
+    }
+
+    fn lock_time_value_checked(&self, param: &str) -> Result<u32, String> {
+        let v = self
+            .value_u64(param)
+            .map_err(|e| e.to_string())
+            .and_then(|n| u32::try_from(n).map_err(|e| e.to_string()))?;
+        let role = self
+            .template
+            .field_param(param)
+            .filter(|(_, is_slot)| !is_slot)
+            .map(|(p, _)| p.role.as_str());
+        match role {
+            Some("height") if v >= LOCK_TIME_THRESHOLD => Err(format!(
+                "lock-time parameter {param} has role height, so {v} (>= {LOCK_TIME_THRESHOLD}) would execute as a unix time under BIP65"
+            )),
+            Some("time") if v < LOCK_TIME_THRESHOLD => Err(format!(
+                "lock-time parameter {param} has role time, so {v} (< {LOCK_TIME_THRESHOLD}) would execute as a block height under BIP65"
+            )),
+            Some("height" | "time" | "number") => Ok(v),
+            other => Err(format!(
+                "lock-time parameter {param} has unsupported role {}",
+                other.unwrap_or("unknown")
+            )),
+        }
+    }
+
+    /// Reads a tapscript lock-time parameter (`u32`) and enforces BIP65
+    /// role/domain consistency (`height` `< 500_000_000`, `time` `>= 500_000_000`).
+    pub(crate) fn lock_time_value(&self, param: &str) -> Result<u32, Error> {
+        self.lock_time_value_checked(param).map_err(Error::Spend)
     }
 
     /// The derivation as the golden vectors write it (version 2 form).

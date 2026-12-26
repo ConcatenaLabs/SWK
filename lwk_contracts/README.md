@@ -15,7 +15,15 @@ values on one chain. The engine:
   JavaScript and Go readers do;
 - lists the template's spending paths and what each needs: the witness values
   and their sources, the key that signs, and the relative lock or lock time a
-  tapscript leaf checks;
+  tapscript leaf checks. A tapscript leaf is read only as an exact whole-script
+  descriptor item sequence (`[{"push": KEY}, "ac"]`,
+  `[{"num": SEQ}, "b275", {"push": KEY}, "ac"]`, or
+  `[{"num": LOCK}, "b175", {"push": KEY}, "ac"]`, with a `Pubkey` parameter of
+  role `pubkey`, a `u32` parameter of role `sequence` for a relative lock, and
+  a `u32` parameter of role `height`, `time` or `number` for a lock time) or a
+  carried covenant leaf (`known::KNOWN_TAPSCRIPT_LEAVES`); any other tapscript
+  leaf's spending path is reported with kind `unreadable` (empty witness and no
+  locks) and refused by the spend builder;
 - builds the spend of a chosen path from a request, and refuses an output the
   request mislabels (a "return to the contract" that pays another script, a
   "payment to this wallet" that is not the wallet's), a confidential output, a
