@@ -34,6 +34,7 @@
 //!
 //! ```text
 //! OP_PUSHCURRENTINPUTINDEX OP_0 OP_EQUALVERIFY
+//! OP_PUSHCURRENTINPUTINDEX OP_INSPECTINPUTISSUANCE OP_0 OP_EQUALVERIFY
 //! OP_PUSHCURRENTINPUTINDEX OP_DUP OP_DUP
 //! OP_INSPECTOUTPUTSCRIPTPUBKEY <version> OP_EQUALVERIFY <program> OP_EQUALVERIFY
 //! OP_INSPECTOUTPUTASSET OP_1 OP_EQUALVERIFY <asset> OP_EQUALVERIFY
@@ -151,11 +152,26 @@ fn hash_lock(b: Builder, hash: &[u8; 32]) -> Builder {
         .push_opcode(OP_EQUALVERIFY)
 }
 
-fn home(b: Builder, version: u8, program: &[u8], asset: &AssetId, value: u64) -> Builder {
-    b.push_opcode(OP_PUSHCURRENTINPUTINDEX)
-        .push_int(0)
-        .push_opcode(OP_EQUALVERIFY)
+fn home(
+    b: Builder,
+    version: u8,
+    program: &[u8],
+    asset: &AssetId,
+    value: u64,
+    guard_issuance: bool,
+) -> Builder {
+    let mut b = b
         .push_opcode(OP_PUSHCURRENTINPUTINDEX)
+        .push_int(0)
+        .push_opcode(OP_EQUALVERIFY);
+    if guard_issuance {
+        b = b
+            .push_opcode(OP_PUSHCURRENTINPUTINDEX)
+            .push_opcode(OP_INSPECTINPUTISSUANCE)
+            .push_int(0)
+            .push_opcode(OP_EQUALVERIFY);
+    }
+    b.push_opcode(OP_PUSHCURRENTINPUTINDEX)
         .push_opcode(OP_DUP)
         .push_opcode(OP_DUP)
         .push_opcode(OP_INSPECTOUTPUTSCRIPTPUBKEY)
@@ -234,6 +250,16 @@ pub(crate) fn build(leaves: Vec<(&str, Script)>) -> Result<SwapTree, Error> {
 
 /// The swap HTLC: leaves `claim`, `refund` and, with clawback, `claw`.
 pub fn swap_htlc_tree(t: &SwapHtlcTerms) -> Result<SwapTree, Error> {
+    swap_htlc_tree_inner(t, true)
+}
+
+/// The pre-upgrade swap HTLC without the refund leaf's input-issuance guard,
+/// for claiming or refunding pre-upgrade in-flight coins.
+pub fn swap_htlc_tree_legacy(t: &SwapHtlcTerms) -> Result<SwapTree, Error> {
+    swap_htlc_tree_inner(t, false)
+}
+
+fn swap_htlc_tree_inner(t: &SwapHtlcTerms, guard_issuance: bool) -> Result<SwapTree, Error> {
     if t.t_seq < MIN_TIME_LOCK {
         return Err(Error::Generic(format!(
             "T_seq {} is a height: every swap lock is a time (>= {MIN_TIME_LOCK})",
@@ -253,6 +279,7 @@ pub fn swap_htlc_tree(t: &SwapHtlcTerms) -> Result<SwapTree, Error> {
         &t.seller_program,
         &t.asset,
         t.value,
+        guard_issuance,
     )
     .into_script();
     let mut leaves = vec![("claim", claim), ("refund", refund)];
@@ -264,6 +291,16 @@ pub fn swap_htlc_tree(t: &SwapHtlcTerms) -> Result<SwapTree, Error> {
 
 /// The fee pot: leaves `claim` and `refund`.
 pub fn fee_pot_tree(t: &FeePotTerms) -> Result<SwapTree, Error> {
+    fee_pot_tree_inner(t, true)
+}
+
+/// The pre-upgrade fee pot without the refund leaf's input-issuance guard,
+/// for claiming or refunding pre-upgrade in-flight coins.
+pub fn fee_pot_tree_legacy(t: &FeePotTerms) -> Result<SwapTree, Error> {
+    fee_pot_tree_inner(t, false)
+}
+
+fn fee_pot_tree_inner(t: &FeePotTerms, guard_issuance: bool) -> Result<SwapTree, Error> {
     if t.t_seq < MIN_TIME_LOCK {
         return Err(Error::Generic(format!(
             "T_seq {} is a height: every swap lock is a time (>= {MIN_TIME_LOCK})",
@@ -292,6 +329,7 @@ pub fn fee_pot_tree(t: &FeePotTerms) -> Result<SwapTree, Error> {
         &t.seller_program,
         &t.fee_asset,
         t.value,
+        guard_issuance,
     )
     .into_script();
     build(vec![("claim", claim), ("refund", refund)])
@@ -441,22 +479,44 @@ pub fn finish_claim(
             "output {i} of the claim carries a proof or a nonce: every output of a claim is plain"
         ));
     }
-    let htlc = swap_htlc_tree(t)?;
-    let pot = fee_pot_tree(p)?;
     let explicit = |o: &TxOut| match (o.asset, o.value) {
         (confidential::Asset::Explicit(a), confidential::Value::Explicit(v)) => Some((a, v)),
         _ => None,
     };
-    if check.spent[0].script_pubkey != htlc.script_pubkey
-        || explicit(&check.spent[0]) != Some((t.asset, t.value))
-    {
+    let htlc_cur = swap_htlc_tree(t)?;
+    let htlc = if check.spent[0].script_pubkey == htlc_cur.script_pubkey {
+        htlc_cur
+    } else {
+        let htlc_leg = swap_htlc_tree_legacy(t)?;
+        if check.spent[0].script_pubkey == htlc_leg.script_pubkey {
+            htlc_leg
+        } else {
+            return refuse(
+                "input 0 is not the HTLC these terms build, with exactly its asset and amount"
+                    .into(),
+            );
+        }
+    };
+    if explicit(&check.spent[0]) != Some((t.asset, t.value)) {
         return refuse(
             "input 0 is not the HTLC these terms build, with exactly its asset and amount".into(),
         );
     }
-    if check.spent[1].script_pubkey != pot.script_pubkey
-        || explicit(&check.spent[1]) != Some((p.fee_asset, p.value))
-    {
+    let pot_cur = fee_pot_tree(p)?;
+    let pot = if check.spent[1].script_pubkey == pot_cur.script_pubkey {
+        pot_cur
+    } else {
+        let pot_leg = fee_pot_tree_legacy(p)?;
+        if check.spent[1].script_pubkey == pot_leg.script_pubkey {
+            pot_leg
+        } else {
+            return refuse(
+                "input 1 is not the pot these terms build, with exactly its asset and amount"
+                    .into(),
+            );
+        }
+    };
+    if explicit(&check.spent[1]) != Some((p.fee_asset, p.value)) {
         return refuse(
             "input 1 is not the pot these terms build, with exactly its asset and amount".into(),
         );
@@ -1041,5 +1101,137 @@ mod tests {
             &s,
             "must be final",
         );
+    }
+
+    #[test]
+    fn swap_htlc_and_pot_refund_forbid_input_issuance_and_keep_legacy_claim() {
+        let guard = [
+            OP_PUSHCURRENTINPUTINDEX.into_u8(),
+            OP_INSPECTINPUTISSUANCE.into_u8(),
+            OP_PUSHBYTES_0.into_u8(),
+            OP_EQUALVERIFY.into_u8(),
+        ];
+        let anchor = [
+            OP_PUSHCURRENTINPUTINDEX.into_u8(),
+            OP_PUSHBYTES_0.into_u8(),
+            OP_EQUALVERIFY.into_u8(),
+        ];
+        let vs: BTreeMap<String, Vector> = serde_json::from_str(VECTORS).unwrap();
+        let frozen_htlc = [
+            (
+                "htlc_claw",
+                "5120edfc96e38a3525dd3295847bc7e4532220dd4f9a7b39b369a55291ef059b1659",
+                "04e9b9f46ab175cd0088cd7676d151882062c0a046dacce86ddd0343c6d3c7c79c2208ba0d9c9cf24a6d046d21d21f90f788ce518820000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f88cf51880840420f000000000087",
+                "c450929b74c1a04954b78b4b6035e97a5e078a5a0f28ec96d547bfee9ace803ac07c6f03515d27cc7b1d13740c343648ce451ed4de790b9b677b7e1691fb44348db71940abf3c55e78963d0f4964fcbd059f15778144617f5609357b75c64cd093",
+            ),
+            (
+                "htlc_noclaw",
+                "51204729f29a7aae335f6a243b1995b9c02b7cd30eb20087ca2aa1b8f169b073763f",
+                "0400943577b175cd0088cd7676d151882062c0a046dacce86ddd0343c6d3c7c79c2208ba0d9c9cf24a6d046d21d21f90f788ce518820000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f88cf518808800000000000000087",
+                "c450929b74c1a04954b78b4b6035e97a5e078a5a0f28ec96d547bfee9ace803ac0b71940abf3c55e78963d0f4964fcbd059f15778144617f5609357b75c64cd093",
+            ),
+        ];
+        for (name, want_spk, want_refund, want_control) in frozen_htlc {
+            let v = &vs[name];
+            let t = SwapHtlcTerms {
+                hash: h32(&v.hash),
+                buyer: x(&v.buyer_x),
+                policy: x(&v.policy_x),
+                issuer: (!v.issuer_x.is_empty()).then(|| x(&v.issuer_x)),
+                t_seq: v.t_seq,
+                seller_program: h32(&v.seller_program),
+                asset: asset(&v.asset),
+                value: v.value,
+            };
+            let leg = swap_htlc_tree_legacy(&t).unwrap();
+            assert_eq!(leg.script_pubkey.to_hex(), want_spk, "{name} legacy spk");
+            assert_eq!(leg.leaf("refund").unwrap().0.to_hex(), want_refund);
+            assert_eq!(leg.leaf("refund").unwrap().1.to_hex(), want_control);
+        }
+        let frozen_pot = [
+            (
+                "pot_v1",
+                "51209247baca133266543462f63cc58b6bca5a6fa0077089386d422cd102acae50ac",
+                "04e9b9f46ab175cd0088cd7676d1518820070707070707070707070707070707070707070707070707070707070707070788ce518820202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f88cf518808881300000000000087",
+                "c550929b74c1a04954b78b4b6035e97a5e078a5a0f28ec96d547bfee9ace803ac0c5066a76be1e8dc3cc083491f1eac60dd5fa415ac2991b445e9d83a105340558",
+            ),
+            (
+                "pot_v1_b",
+                "51206787a77a3d011dfc2d4b1513a37b294402ded43a53fb746fd36336156ff9dc24",
+                "04e9b9f46ab175cd0088cd7676d1518820060606060606060606060606060606060606060606060606060606060606060688ce518820202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f88cf518808881300000000000087",
+                "c450929b74c1a04954b78b4b6035e97a5e078a5a0f28ec96d547bfee9ace803ac0c5066a76be1e8dc3cc083491f1eac60dd5fa415ac2991b445e9d83a105340558",
+            ),
+        ];
+        for (name, want_spk, want_refund, want_control) in frozen_pot {
+            let v = &vs[name];
+            let p = FeePotTerms {
+                hash: h32(&v.hash),
+                buyer: x(&v.buyer_x),
+                t_seq: v.t_seq,
+                seller_version: v.seller_version,
+                seller_program: Vec::<u8>::from_hex(&v.seller_program).unwrap(),
+                fee_asset: asset(&v.fee_asset),
+                value: v.value,
+            };
+            let leg = fee_pot_tree_legacy(&p).unwrap();
+            assert_eq!(leg.script_pubkey.to_hex(), want_spk, "{name} legacy spk");
+            assert_eq!(leg.leaf("refund").unwrap().0.to_hex(), want_refund);
+            assert_eq!(leg.leaf("refund").unwrap().1.to_hex(), want_control);
+        }
+
+        let mut c = claim();
+        let h_cur = swap_htlc_tree(&c.t).unwrap();
+        let h_leg = swap_htlc_tree_legacy(&c.t).unwrap();
+        let p_cur = fee_pot_tree(&c.p).unwrap();
+        let p_leg = fee_pot_tree_legacy(&c.p).unwrap();
+
+        for (cur, leg) in [(&h_cur, &h_leg), (&p_cur, &p_leg)] {
+            let cur_refund = cur.leaf("refund").unwrap().0.as_bytes();
+            let leg_refund = leg.leaf("refund").unwrap().0.as_bytes();
+            let split = leg_refund
+                .windows(anchor.len())
+                .position(|w| w == anchor)
+                .unwrap()
+                + anchor.len();
+            let mut want_cur = Vec::with_capacity(leg_refund.len() + guard.len());
+            want_cur.extend_from_slice(&leg_refund[..split]);
+            want_cur.extend_from_slice(&guard);
+            want_cur.extend_from_slice(&leg_refund[split..]);
+            assert_eq!(cur_refund, want_cur.as_slice());
+            assert_ne!(cur.script_pubkey, leg.script_pubkey);
+            assert_eq!(cur.leaf("claim").unwrap().0, leg.leaf("claim").unwrap().0);
+        }
+
+        // Pre-upgrade and mixed-generation HTLC/pot pairs still complete finish_claim cleanly.
+        let secp = Secp256k1::new();
+        let sign = |sk: &[u8; 32], d: &[u8; 32]| {
+            let kp = elements::secp256k1_zkp::Keypair::from_seckey_slice(&secp, sk).unwrap();
+            let msg = Message::from_digest_slice(d).unwrap();
+            secp.sign_schnorr_no_aux_rand(&msg, &kp).as_ref().to_vec()
+        };
+        for (htlc_tree, pot_tree) in [(&h_leg, &p_leg), (&h_leg, &p_cur), (&h_cur, &p_leg)] {
+            c.spent[0].script_pubkey = htlc_tree.script_pubkey.clone();
+            c.spent[1].script_pubkey = pot_tree.script_pubkey.clone();
+            let (hc, hcb) = htlc_tree.leaf("claim").unwrap();
+            let (pc, pcb) = pot_tree.leaf("claim").unwrap();
+            let sh0 =
+                crate::openamp::enclave_sighash(&c.tx, 0, &c.spent, hc, hcb, c.genesis).unwrap();
+            let sh1 =
+                crate::openamp::enclave_sighash(&c.tx, 1, &c.spent, pc, pcb, c.genesis).unwrap();
+            let ps = sign(&[2u8; 32], &sh0);
+            let bs = sign(&[4u8; 32], &sh0);
+            let bps = sign(&[4u8; 32], &sh1);
+            let finished = finish_claim(
+                c.tx.clone(),
+                &c.check(c.early()),
+                &[9u8; 32],
+                &ps,
+                &bs,
+                &bps,
+            )
+            .unwrap();
+            assert_eq!(finished.input[0].witness.script_witness[4], hcb);
+            assert_eq!(finished.input[1].witness.script_witness[3], pcb);
+        }
     }
 }
