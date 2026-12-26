@@ -12,6 +12,8 @@ pub const BATCH_SIZE: u32 = 20;
 pub type Height = u32;
 pub type Timestamp = u32;
 
+type ResolvedInputs = Vec<(Txid, Option<Vec<OutPoint>>)>;
+
 const TXIDS_KEY: &str = "wollet:txids";
 
 fn tx_key(txid: &Txid) -> String {
@@ -41,6 +43,16 @@ pub struct Cache {
 
     /// Wallet unspent outpoints and their script pubkeys
     unspent: HashMap<OutPoint, Script>,
+
+    /// Outpoints spent by currently held transactions (`heights`), mapped to
+    /// the set of held txids spending each outpoint. Maintained in full-history
+    /// mode and kept out of `Hash` like `unspent`.
+    spent_by: HashMap<OutPoint, HashSet<Txid>>,
+
+    /// Inputs of each currently held transaction (`heights`), kept alongside
+    /// `spent_by` (and out of `Hash`) so deletions and height updates do not
+    /// depend on re-reading the transaction store.
+    tx_inputs: HashMap<Txid, Vec<OutPoint>>,
 
     /// unblinded values
     unblinded: HashMap<OutPoint, TxOutSecrets>,
@@ -75,6 +87,8 @@ impl Default for Cache {
             heights: HashMap::default(),
             sorted_txids: vec![],
             unspent: HashMap::new(),
+            spent_by: HashMap::new(),
+            tx_inputs: HashMap::new(),
             unblinded: HashMap::default(),
             key_unblinded: HashMap::default(),
             tip: (0, BlockHash::all_zeros()),
@@ -264,6 +278,42 @@ impl Cache {
         elements::encode::deserialize(&bytes).ok()
     }
 
+    fn try_tx(&self, txid: &Txid) -> Result<Option<Transaction>, Error> {
+        let Some(bytes) = self
+            .txs_store
+            .get(&tx_key(txid))
+            .map_err(Error::StoreError)?
+        else {
+            if self.txids.contains(txid) {
+                return Err(Error::Generic(format!(
+                    "transaction {txid} is missing from the store"
+                )));
+            }
+            return Ok(None);
+        };
+        elements::encode::deserialize(&bytes)
+            .map(Some)
+            .map_err(Error::from)
+    }
+
+    fn try_outpoint_script(
+        &self,
+        outpoint: &OutPoint,
+        txs_map: &HashMap<&Txid, &Transaction>,
+    ) -> Result<Option<Script>, Error> {
+        if let Some(tx) = txs_map.get(&outpoint.txid) {
+            return Ok(tx
+                .output
+                .get(outpoint.vout as usize)
+                .map(|txout| txout.script_pubkey.clone()));
+        }
+        Ok(self.try_tx(&outpoint.txid)?.and_then(|tx| {
+            tx.output
+                .get(outpoint.vout as usize)
+                .map(|txout| txout.script_pubkey.clone())
+        }))
+    }
+
     /// Return the transaction from the in-memory `txs` slice when available, and
     /// fall back to the cache/store otherwise.
     ///
@@ -324,56 +374,179 @@ impl Cache {
         self.sorted_txids = sorted;
     }
 
-    fn update_unspent(
+    fn resolve_full_history_inputs(
+        &self,
+        txid_height_new: &[(Txid, Option<u32>)],
+        deleted_txids: &[Txid],
+        txs_map: &HashMap<&Txid, &Transaction>,
+    ) -> Result<(ResolvedInputs, ResolvedInputs), Error> {
+        let mut deleted_resolved = Vec::with_capacity(deleted_txids.len());
+        for txid in deleted_txids {
+            let inputs = if let Some(inputs) = self.tx_inputs.get(txid) {
+                Some(inputs.clone())
+            } else if let Some(tx) = txs_map.get(txid) {
+                Some(tx.input.iter().map(|i| i.previous_output).collect())
+            } else if self.heights.contains_key(txid) {
+                self.try_tx(txid)?
+                    .map(|tx| tx.input.into_iter().map(|i| i.previous_output).collect())
+            } else {
+                // Unknown phantom deletion not in `heights` or `new_txs`: nothing
+                // to remove from `spent_by` and no body to restore from.
+                None
+            };
+            deleted_resolved.push((*txid, inputs));
+        }
+
+        let mut new_resolved = Vec::with_capacity(txid_height_new.len());
+        let mut seen_new: HashSet<Txid> = HashSet::with_capacity(txid_height_new.len());
+        for (txid, _) in txid_height_new {
+            let inputs = if let Some(tx) = txs_map.get(txid) {
+                Some(tx.input.iter().map(|i| i.previous_output).collect())
+            } else if let Some(inputs) = self.tx_inputs.get(txid) {
+                Some(inputs.clone())
+            } else {
+                self.try_tx(txid)?
+                    .map(|tx| tx.input.into_iter().map(|i| i.previous_output).collect())
+            };
+            seen_new.insert(*txid);
+            new_resolved.push((*txid, inputs));
+        }
+
+        // Also index late-arriving bodies for already-held transactions that
+        // previously lacked cached inputs (and are not deleted in this update).
+        let deleted_set: HashSet<&Txid> = deleted_txids.iter().collect();
+        for (&txid, tx) in txs_map {
+            if !seen_new.contains(txid)
+                && !deleted_set.contains(txid)
+                && self.heights.contains_key(txid)
+                && !self.tx_inputs.contains_key(txid)
+            {
+                let inputs = tx.input.iter().map(|i| i.previous_output).collect();
+                new_resolved.push((*txid, Some(inputs)));
+            }
+        }
+
+        Ok((deleted_resolved, new_resolved))
+    }
+
+    fn remove_tx_spends(&mut self, txid: &Txid, inputs: &[OutPoint]) {
+        for op in inputs {
+            if let Some(spenders) = self.spent_by.get_mut(op) {
+                spenders.remove(txid);
+                if spenders.is_empty() {
+                    self.spent_by.remove(op);
+                }
+            }
+        }
+    }
+
+    fn apply_spent_by(
+        &mut self,
+        deleted_resolved: &[(Txid, Option<Vec<OutPoint>>)],
+        new_resolved: &[(Txid, Option<Vec<OutPoint>>)],
+    ) {
+        // Apply deletions before insertions, matching `update_heights`.
+        for (txid, inputs) in deleted_resolved {
+            let prev = self.tx_inputs.remove(txid);
+            if let Some(prev_inputs) = prev.as_deref() {
+                self.remove_tx_spends(txid, prev_inputs);
+                if let Some(resolved_inputs) = inputs.as_deref() {
+                    if resolved_inputs != prev_inputs {
+                        self.remove_tx_spends(txid, resolved_inputs);
+                    }
+                }
+            } else if let Some(resolved_inputs) = inputs.as_deref() {
+                self.remove_tx_spends(txid, resolved_inputs);
+            }
+        }
+        for (txid, inputs) in new_resolved {
+            if let Some(inputs) = inputs {
+                if let Some(prev_inputs) = self.tx_inputs.insert(*txid, inputs.clone()) {
+                    if prev_inputs != *inputs {
+                        self.remove_tx_spends(txid, &prev_inputs);
+                    }
+                }
+                for op in inputs {
+                    self.spent_by.entry(*op).or_default().insert(*txid);
+                }
+            }
+        }
+    }
+
+    fn update_full_history(
         &mut self,
         txid_height_new: &[(Txid, Option<u32>)],
         deleted_txids: &[Txid],
         new_txs: &[(Txid, Transaction)],
-    ) {
-        let txids_new: HashSet<&Txid> = txid_height_new.iter().map(|(txid, _)| txid).collect();
+    ) -> Result<(), Error> {
+        let txs_map: HashMap<&Txid, &Transaction> =
+            new_txs.iter().map(|(txid, tx)| (txid, tx)).collect();
 
-        let outputs_new: Vec<(OutPoint, Script)> = self
-            .unblinded
-            .keys()
-            .chain(self.key_unblinded.keys())
-            .filter(|op| txids_new.contains(&op.txid))
-            .filter_map(|op| {
-                self.outpoint_script(op, new_txs)
-                    .map(|script| (*op, script))
-            })
-            .filter(|(_, script)| self.paths.contains_key(script))
-            .collect();
+        // Resolve all transaction inputs and scripts before writing `txs` or
+        // mutating any cache field so a store/deserialization read failure
+        // leaves `txids`, `Cache::hash`, and all in-memory indices unchanged.
+        let (deleted_resolved, new_resolved) =
+            self.resolve_full_history_inputs(txid_height_new, deleted_txids, &txs_map)?;
 
-        let inputs_new: HashSet<OutPoint> = txids_new
-            .iter()
-            .filter_map(|txid| self.tx_as_fallback(txid, new_txs))
-            .flat_map(|tx| tx.input.into_iter().map(|i| i.previous_output))
-            .collect();
+        let txids_new: HashSet<&Txid> = new_resolved.iter().map(|(txid, _)| txid).collect();
+        let mut outputs_new_candidates: Vec<(OutPoint, Script)> = Vec::new();
+        for op in self.unblinded.keys().chain(self.key_unblinded.keys()) {
+            if !txids_new.contains(&op.txid) {
+                continue;
+            }
+            if let Some(script) = self.try_outpoint_script(op, &txs_map)? {
+                if self.paths.contains_key(&script) {
+                    outputs_new_candidates.push((*op, script));
+                }
+            }
+        }
 
-        let inputs_to_restore: Vec<(OutPoint, Script)> = deleted_txids
-            .iter()
-            // Merged updates can still carry the full transaction in `new_txs` even
-            // when the resulting update marks its txid as deleted.
-            .filter_map(|txid| self.tx_as_fallback(txid, new_txs))
-            .flat_map(|tx| tx.input.into_iter().map(|i| i.previous_output))
-            .filter(|op| self.get_unblinded(op).is_some())
-            .filter_map(|op| {
-                self.outpoint_script(&op, new_txs)
-                    .map(|script| (op, script))
-            })
-            .filter(|(_, script)| self.paths.contains_key(script))
-            .collect();
+        // Compute post-update held membership so we only resolve scripts for
+        // inputs whose creating transaction remains held.
+        let txids_height_new: HashSet<&Txid> =
+            txid_height_new.iter().map(|(txid, _)| txid).collect();
+        let deleted_set: HashSet<&Txid> = deleted_txids.iter().collect();
+        let is_held_after = |txid: &Txid| -> bool {
+            txids_height_new.contains(txid)
+                || (self.heights.contains_key(txid) && !deleted_set.contains(txid))
+        };
+        let mut restore_candidates: Vec<(OutPoint, Script)> = Vec::new();
+        for (_, inputs) in &deleted_resolved {
+            let Some(inputs) = inputs else {
+                continue;
+            };
+            for op in inputs {
+                if !is_held_after(&op.txid) || self.get_unblinded(op).is_none() {
+                    continue;
+                }
+                if let Some(script) = self.try_outpoint_script(op, &txs_map)? {
+                    if self.paths.contains_key(&script) {
+                        restore_candidates.push((*op, script));
+                    }
+                }
+            }
+        }
 
-        // Add outputs of new txs
-        self.unspent.extend(outputs_new);
-        // Add inputs of deleted txs (they are utxos now)
-        self.unspent.extend(inputs_to_restore);
-        // Remove inputs of new txs (they are spent now)
-        self.unspent.retain(|o, _| !inputs_new.contains(o));
-        // Remove outputs of deleted txs (after adding inputs, so that an output spent
-        // by another deleted tx does not remain in unspent)
+        // Persist incoming transactions now that all read checks succeeded,
+        // then commit in-memory indices atomically.
+        self.extend_all_txs(new_txs)?;
+        self.update_heights(txid_height_new, deleted_txids);
+        self.apply_spent_by(&deleted_resolved, &new_resolved);
+        self.rebuild_sorted_txids();
+
+        for (op, script) in outputs_new_candidates {
+            if !self.spent_by.contains_key(&op) {
+                self.unspent.insert(op, script);
+            }
+        }
+        for (op, script) in restore_candidates {
+            if !self.spent_by.contains_key(&op) {
+                self.unspent.insert(op, script);
+            }
+        }
         self.unspent
-            .retain(|o, _| deleted_txids.iter().all(|txid| txid != &o.txid));
+            .retain(|o, _| self.heights.contains_key(&o.txid) && !self.spent_by.contains_key(o));
+        Ok(())
     }
 
     fn update_unspent_utxos_only(&mut self, unspent: Vec<OutPoint>, txs: &[(Txid, Transaction)]) {
@@ -423,13 +596,13 @@ impl Cache {
         unspent: Vec<OutPoint>,
     ) -> Result<(), Error> {
         // TODO: cleanup this functions
-        self.extend_all_txs(txs)?;
-        self.update_heights(txid_height_new, deleted_txids);
-        self.rebuild_sorted_txids();
         if utxo_only {
+            self.extend_all_txs(txs)?;
+            self.update_heights(txid_height_new, deleted_txids);
+            self.rebuild_sorted_txids();
             self.update_unspent_utxos_only(unspent, txs);
         } else {
-            self.update_unspent(txid_height_new, deleted_txids, txs);
+            self.update_full_history(txid_height_new, deleted_txids, txs)?;
         }
         Ok(())
     }

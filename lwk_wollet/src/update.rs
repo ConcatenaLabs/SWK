@@ -1755,4 +1755,362 @@ mod test {
             assert_restore_matches(&wollet, utxo_only);
         }
     }
+
+    #[test]
+    fn test_deleted_tx_does_not_restore_input_spent_by_held_tx() {
+        for utxo_only in [true, false] {
+            let (mut wollet, t) = spent_change_wollet(utxo_only);
+            let funding_out = elements::OutPoint::new(t.funding.txid(), 0);
+            let change_script = wollet.change(Some(0)).unwrap().address().script_pubkey();
+            let foreign = Script::from(vec![0x51]);
+
+            // Wallet receives `funding` and locally applies `send` (spending `funding:0`).
+            wollet.apply_transaction(t.funding.clone()).unwrap();
+            wollet.apply_transaction(t.send.clone()).unwrap();
+            assert!(!wollet.cache.unspent().contains_key(&funding_out));
+            assert!(wollet.cache.unspent().contains_key(&t.change));
+
+            // A conflicting transaction `winner` spends the same `funding:0` and
+            // arrives via a scan while the beaten `send` is still held.
+            let winner = spending_tx(
+                funding_out,
+                vec![
+                    explicit_txout(foreign, 500),
+                    explicit_txout(change_script, 490),
+                ],
+            );
+            let winner_change = elements::OutPoint::new(winner.txid(), 1);
+            let mut arrive_winner = empty_update(&wollet);
+            arrive_winner.new_txs = DownloadTxResult {
+                txs: vec![(winner.txid(), winner.clone())],
+                unblinds: vec![(
+                    winner_change,
+                    elements::TxOutSecrets::new(
+                        elements::AssetId::default(),
+                        elements::confidential::AssetBlindingFactor::zero(),
+                        490,
+                        elements::confidential::ValueBlindingFactor::zero(),
+                    ),
+                )],
+            };
+            arrive_winner.txid_height_new = vec![(winner.txid(), Some(101))];
+            arrive_winner.unspent = vec![winner_change];
+            wollet.apply_update(arrive_winner).unwrap();
+
+            // A later update removes the beaten `send`; `funding:0` must stay spent
+            // because the held `winner` spends it, and `send`'s change must be gone.
+            let mut drop_send = empty_update(&wollet);
+            drop_send.txid_height_delete = vec![t.send.txid()];
+            drop_send.unspent = vec![winner_change];
+            wollet.apply_update(drop_send).unwrap();
+
+            assert!(
+                !wollet.cache.unspent().contains_key(&funding_out),
+                "utxo_only={utxo_only}: funding output spent by held winner was restored as unspent"
+            );
+            assert!(!wollet.cache.unspent().contains_key(&t.change));
+            assert!(wollet.cache.unspent().contains_key(&winner_change));
+            assert_eq!(wollet.cache.unspent().len(), 1);
+            assert_restore_matches(&wollet, utxo_only);
+        }
+    }
+
+    #[test]
+    fn test_deleted_tx_restores_input_when_no_held_tx_spends_it() {
+        for utxo_only in [true, false] {
+            let (mut wollet, t) = spent_change_wollet(utxo_only);
+            let funding_out = elements::OutPoint::new(t.funding.txid(), 0);
+
+            wollet.apply_transaction(t.funding.clone()).unwrap();
+            wollet.apply_transaction(t.send.clone()).unwrap();
+            assert!(!wollet.cache.unspent().contains_key(&funding_out));
+
+            let mut drop_send = empty_update(&wollet);
+            drop_send.txid_height_delete = vec![t.send.txid()];
+            drop_send.unspent = vec![funding_out];
+            wollet.apply_update(drop_send).unwrap();
+
+            assert!(wollet.cache.unspent().contains_key(&funding_out));
+            assert!(!wollet.cache.unspent().contains_key(&t.change));
+            assert_eq!(wollet.cache.unspent().len(), 1);
+            assert_restore_matches(&wollet, utxo_only);
+        }
+    }
+
+    #[test]
+    fn test_deleted_child_does_not_restore_already_deleted_parent_output() {
+        let (mut wollet, t) = spent_change_wollet(false);
+        let funding_out = elements::OutPoint::new(t.funding.txid(), 0);
+
+        wollet.apply_transaction(t.funding.clone()).unwrap();
+        wollet.apply_transaction(t.send.clone()).unwrap();
+        wollet.apply_transaction(t.other.clone()).unwrap();
+        assert!(wollet.cache.unspent().is_empty());
+
+        // Delete `send` first (leaving `other` momentarily held), then delete `other`.
+        let mut drop_send = empty_update(&wollet);
+        drop_send.txid_height_delete = vec![t.send.txid()];
+        wollet.apply_update(drop_send).unwrap();
+        assert!(wollet.cache.unspent().contains_key(&funding_out));
+        assert!(!wollet.cache.unspent().contains_key(&t.change));
+
+        let mut drop_other = empty_update(&wollet);
+        drop_other.txid_height_delete = vec![t.other.txid()];
+        wollet.apply_update(drop_other).unwrap();
+        assert!(
+            !wollet.cache.unspent().contains_key(&t.change),
+            "output of an already-deleted parent transaction was restored as unspent"
+        );
+        assert!(wollet.cache.unspent().contains_key(&funding_out));
+        assert_eq!(wollet.cache.unspent().len(), 1);
+        assert_restore_matches(&wollet, false);
+    }
+
+    #[test]
+    fn test_parent_confirmation_does_not_revive_output_spent_by_held_child() {
+        let (mut wollet, t) = spent_change_wollet(false);
+        wollet.apply_transaction(t.funding.clone()).unwrap();
+        wollet.apply_transaction(t.send.clone()).unwrap();
+        wollet.apply_transaction(t.other.clone()).unwrap();
+        assert!(wollet.cache.unspent().is_empty());
+
+        // `send` confirms while its unconfirmed spender `other` stays at height `None`.
+        let mut confirm_send = empty_update(&wollet);
+        confirm_send.txid_height_new = vec![(t.send.txid(), Some(100))];
+        wollet.apply_update(confirm_send).unwrap();
+
+        assert!(
+            !wollet.cache.unspent().contains_key(&t.change),
+            "confirming parent revived output spent by held unconfirmed child"
+        );
+        assert!(wollet.cache.unspent().is_empty());
+        assert_restore_matches(&wollet, false);
+    }
+
+    #[test]
+    fn test_three_conflicting_spenders_restore_only_when_last_deleted() {
+        let (mut wollet, t) = spent_change_wollet(false);
+        let funding_out = elements::OutPoint::new(t.funding.txid(), 0);
+        let foreign = Script::from(vec![0x51]);
+
+        let spend_a = t.send.clone();
+        let spend_b = spending_tx(funding_out, vec![explicit_txout(foreign.clone(), 900)]);
+        let spend_c = spending_tx(funding_out, vec![explicit_txout(foreign, 850)]);
+
+        wollet.apply_transaction(t.funding.clone()).unwrap();
+        wollet.apply_transaction(spend_a.clone()).unwrap();
+        wollet.apply_transaction(spend_b.clone()).unwrap();
+        wollet.apply_transaction(spend_c.clone()).unwrap();
+        assert!(!wollet.cache.unspent().contains_key(&funding_out));
+
+        // Removing the first two spenders keeps `funding_out` spent.
+        for drop_txid in [spend_a.txid(), spend_b.txid()] {
+            let mut u = empty_update(&wollet);
+            u.txid_height_delete = vec![drop_txid];
+            wollet.apply_update(u).unwrap();
+            assert!(!wollet.cache.unspent().contains_key(&funding_out));
+        }
+        assert_restore_matches(&wollet, false);
+
+        // Removing the final spender restores `funding_out`.
+        let mut u = empty_update(&wollet);
+        u.txid_height_delete = vec![spend_c.txid()];
+        wollet.apply_update(u).unwrap();
+        assert!(wollet.cache.unspent().contains_key(&funding_out));
+        assert_eq!(wollet.cache.unspent().len(), 1);
+        assert_restore_matches(&wollet, false);
+    }
+
+    #[test]
+    fn test_merged_delete_and_reinsert_keeps_spending_index_consistent() {
+        let (mut wollet, t) = spent_change_wollet(false);
+        let funding_out = elements::OutPoint::new(t.funding.txid(), 0);
+
+        wollet.apply_transaction(t.funding.clone()).unwrap();
+        wollet.apply_transaction(t.send.clone()).unwrap();
+
+        // Delete `send` in one update, then re-introduce it in the next (e.g., reorg/rebroadcast).
+        let mut drop_u = empty_update(&wollet);
+        drop_u.txid_height_delete = vec![t.send.txid()];
+        wollet.apply_update(drop_u).unwrap();
+        assert!(wollet.cache.unspent().contains_key(&funding_out));
+
+        let mut reinsert_u = empty_update(&wollet);
+        reinsert_u.txid_height_new = vec![(t.send.txid(), Some(200))];
+        wollet.apply_update(reinsert_u).unwrap();
+        assert!(!wollet.cache.unspent().contains_key(&funding_out));
+        assert!(wollet.cache.unspent().contains_key(&t.change));
+        assert_restore_matches(&wollet, false);
+
+        // Also exercise an explicit merged Update where `send` appears in both
+        // `txid_height_delete` and `txid_height_new`.
+        let (mut merged_wollet, tm) = spent_change_wollet(false);
+        let merged_funding_out = elements::OutPoint::new(tm.funding.txid(), 0);
+        merged_wollet.apply_transaction(tm.funding.clone()).unwrap();
+        merged_wollet.apply_transaction(tm.send.clone()).unwrap();
+        let mut u1 = empty_update(&merged_wollet);
+        u1.txid_height_delete = vec![tm.send.txid()];
+        let mut u2 = empty_update(&merged_wollet);
+        u2.txid_height_new = vec![(tm.send.txid(), Some(200))];
+        u1.merge(u2);
+        assert!(u1.txid_height_delete.contains(&tm.send.txid()));
+        assert!(u1
+            .txid_height_new
+            .iter()
+            .any(|(txid, h)| *txid == tm.send.txid() && *h == Some(200)));
+        merged_wollet.apply_update(u1).unwrap();
+        assert!(!merged_wollet
+            .cache
+            .unspent()
+            .contains_key(&merged_funding_out));
+        assert!(merged_wollet.cache.unspent().contains_key(&tm.change));
+        assert_restore_matches(&merged_wollet, false);
+    }
+
+    #[test]
+    fn test_store_error_does_not_corrupt_cache_indices() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        #[derive(Debug)]
+        struct FaultyStore {
+            inner: lwk_common::MemoryStore,
+            fail_gets: AtomicBool,
+        }
+        impl lwk_common::DynStore for FaultyStore {
+            fn get(&self, key: &str) -> Result<Option<Vec<u8>>, lwk_common::BoxError> {
+                if self.fail_gets.load(Ordering::SeqCst) {
+                    return Err(Box::new(std::io::Error::new(
+                        std::io::ErrorKind::Other,
+                        "injected read error",
+                    )));
+                }
+                lwk_common::DynStore::get(&self.inner, key)
+            }
+            fn put(&self, key: &str, value: &[u8]) -> Result<(), lwk_common::BoxError> {
+                lwk_common::DynStore::put(&self.inner, key, value)
+            }
+            fn remove(&self, key: &str) -> Result<(), lwk_common::BoxError> {
+                lwk_common::DynStore::remove(&self.inner, key)
+            }
+        }
+
+        let (base, t) = spent_change_wollet(false);
+        let store = Arc::new(FaultyStore {
+            inner: lwk_common::MemoryStore::default(),
+            fail_gets: AtomicBool::new(false),
+        });
+        let mut cache = crate::cache::Cache::new(store.clone());
+        let funding_out = elements::OutPoint::new(t.funding.txid(), 0);
+        let receive = base.address(Some(0)).unwrap().address().script_pubkey();
+        let child = elements::bitcoin::bip32::ChildNumber::from_normal_idx(0).unwrap();
+        cache.paths.insert(receive, (Chain::External, child));
+        cache.extend_unblinded([(
+            funding_out,
+            elements::TxOutSecrets::new(
+                elements::AssetId::default(),
+                elements::confidential::AssetBlindingFactor::zero(),
+                1_000,
+                elements::confidential::ValueBlindingFactor::zero(),
+            ),
+        )]);
+        cache
+            .update(
+                &[(t.funding.txid(), Some(10)), (t.send.txid(), None)],
+                &[],
+                &[
+                    (t.funding.txid(), t.funding.clone()),
+                    (t.send.txid(), t.send.clone()),
+                ],
+                false,
+                vec![],
+            )
+            .unwrap();
+        assert!(!cache.unspent().contains_key(&funding_out));
+
+        let cache_hash = |c: &crate::cache::Cache| {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            c.hash(&mut h);
+            h.finish()
+        };
+        let hash_before = cache_hash(&cache);
+
+        // Inject a store read failure while deleting `send` alongside an
+        // incoming tx; `txids`, `Cache::hash`, heights, and unspent must all
+        // remain unchanged on error.
+        store.fail_gets.store(true, Ordering::SeqCst);
+        let err = cache.update(
+            &[(t.other.txid(), None)],
+            &[t.send.txid()],
+            &[(t.other.txid(), t.other.clone())],
+            false,
+            vec![],
+        );
+        assert!(err.is_err());
+        assert_eq!(cache_hash(&cache), hash_before);
+        assert!(!cache.all_txids().contains(&t.other.txid()));
+        assert!(cache.tx_height(&t.send.txid()).is_some());
+        assert!(!cache.unspent().contains_key(&funding_out));
+
+        // Once the store recovers, deleting `send` succeeds cleanly and restores `funding_out`.
+        store.fail_gets.store(false, Ordering::SeqCst);
+        cache
+            .update(&[], &[t.send.txid()], &[], false, vec![])
+            .unwrap();
+        assert!(cache.tx_height(&t.send.txid()).is_none());
+        assert!(cache.unspent().contains_key(&funding_out));
+    }
+
+    #[test]
+    fn test_late_arriving_tx_body_indexes_held_spends() {
+        let (base, t) = spent_change_wollet(false);
+        let mut cache = crate::cache::Cache::default();
+        let funding_out = elements::OutPoint::new(t.funding.txid(), 0);
+        let receive = base.address(Some(0)).unwrap().address().script_pubkey();
+        let change_script = base.change(Some(0)).unwrap().address().script_pubkey();
+        let child = elements::bitcoin::bip32::ChildNumber::from_normal_idx(0).unwrap();
+        cache.paths.insert(receive, (Chain::External, child));
+        cache.paths.insert(change_script, (Chain::Internal, child));
+        cache.extend_unblinded([
+            (
+                funding_out,
+                elements::TxOutSecrets::new(
+                    elements::AssetId::default(),
+                    elements::confidential::AssetBlindingFactor::zero(),
+                    1_000,
+                    elements::confidential::ValueBlindingFactor::zero(),
+                ),
+            ),
+            (
+                t.change,
+                elements::TxOutSecrets::new(
+                    elements::AssetId::default(),
+                    elements::confidential::AssetBlindingFactor::zero(),
+                    690,
+                    elements::confidential::ValueBlindingFactor::zero(),
+                ),
+            ),
+        ]);
+        // `funding` arrives with its body; `send` initially enters `heights` without a body.
+        cache
+            .update(
+                &[(t.funding.txid(), Some(10)), (t.send.txid(), Some(11))],
+                &[],
+                &[(t.funding.txid(), t.funding.clone())],
+                false,
+                vec![],
+            )
+            .unwrap();
+        assert!(cache.unspent().contains_key(&funding_out));
+        assert!(!cache.unspent().contains_key(&t.change));
+
+        // Later, `send`'s body arrives in `new_txs` without a height entry;
+        // its spend must now be indexed (`funding_out` removed) and its
+        // wallet-owned change (`t.change`) added to `unspent`.
+        cache
+            .update(&[], &[], &[(t.send.txid(), t.send.clone())], false, vec![])
+            .unwrap();
+        assert!(!cache.unspent().contains_key(&funding_out));
+        assert!(cache.unspent().contains_key(&t.change));
+    }
 }

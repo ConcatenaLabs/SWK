@@ -340,7 +340,13 @@ Changes by file:
   the wallet already holds changes nothing, so a confirmed transaction keeps
   its height. Upstream re-inserts the applied transaction's outputs and marks
   it unconfirmed, which revives change that another client has spent since and
-  leads to sends refused with `bad-txns-inputs-missingorspent`.
+  leads to sends refused with `bad-txns-inputs-missingorspent`. Likewise,
+  `Cache::update` tracks outpoints spent by held transactions in full-history
+  mode (resolving inputs atomically before updating in-memory indices), so
+  deleting a conflicting or evicted transaction restores an input only when its
+  parent transaction is still held and no remaining held transaction spends it,
+  and confirming a parent does not revive an output spent by a held child. In
+  `utxo_only` mode the server-supplied UTXO snapshot remains authoritative.
 - `src/pset_create.rs`, `src/tx_builder.rs`: issuance and reissuance on a
   transparent chain. `issue_asset` and `reissue_asset` take explicit receiver
   addresses as well as confidential ones (feature `sequentia`), and pay them
