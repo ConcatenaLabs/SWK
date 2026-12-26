@@ -21,7 +21,7 @@
 //! (the program checks the signature) and drops that signature: the only one
 //! that leaves the engine is made by [`Approval::sign`].
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use lwk_signer::SwSigner;
 use serde::{Deserialize, Serialize};
@@ -331,6 +331,9 @@ fn summarize(
     // Balance changes, per asset: the wallet's, the contract's, payments, the fee.
     let mut wallet: BTreeMap<String, i128> = BTreeMap::new();
     let mut contract_change: BTreeMap<String, i128> = BTreeMap::new();
+    let mut contract_in: BTreeMap<String, i128> = BTreeMap::new();
+    let mut sibling_in: BTreeMap<String, i128> = BTreeMap::new();
+    let mut foreign_in: BTreeMap<String, i128> = BTreeMap::new();
     let mut inputs = Vec::new();
     for r in &spend.inputs {
         let a = i128::from(r.amount);
@@ -338,12 +341,14 @@ fn summarize(
         match r.role.as_str() {
             "contract" => {
                 *contract_change.entry(r.asset.clone()).or_default() -= a;
+                *contract_in.entry(r.asset.clone()).or_default() += a;
                 inputs.push(json!({"index": r.index, "is": "contract", "coin": r.coin, "asset": r.asset, "amount": r.amount,
                     "shown": format!("the contract's coin, {held}"), "sequence": format!("{:#010x}", r.sequence),
                     "checked_against_chain": spend.chain_checked.contains(&r.index)}));
             }
             "sibling" => {
                 *contract_change.entry(r.asset.clone()).or_default() -= a;
+                *sibling_in.entry(r.asset.clone()).or_default() += a;
                 let c = &spend
                     .siblings
                     .iter()
@@ -373,6 +378,7 @@ fn summarize(
                     "shown": format!("this wallet's coin, {held}, signed with its funding key {}", r.key_path.as_deref().unwrap_or_default())}));
             }
             _ => {
+                *foreign_in.entry(r.asset.clone()).or_default() += a;
                 // What the coin is, from what the engine itself knows.
                 let named: Vec<String> = template
                     .params()
@@ -412,17 +418,30 @@ fn summarize(
     let mut payments = Vec::new();
     let mut fee = Vec::new();
     let mut opens = Vec::new();
+    let mut to_same_contract: BTreeMap<String, i128> = BTreeMap::new();
+    let mut to_next_state: BTreeMap<String, i128> = BTreeMap::new();
+    let mut to_elsewhere: BTreeMap<String, i128> = BTreeMap::new();
+    let mut foreign_returned: BTreeMap<String, i128> = BTreeMap::new();
     for o in &spend.outputs {
         let a = i128::from(o.amount);
         match o.role.as_str() {
             "wallet" => *wallet.entry(o.asset.clone()).or_default() += a,
-            "contract" | "contract next state" => {
-                *contract_change.entry(o.asset.clone()).or_default() += a
+            "contract" => {
+                *contract_change.entry(o.asset.clone()).or_default() += a;
+                *to_same_contract.entry(o.asset.clone()).or_default() += a;
             }
-            "pay" => payments.push(json!({
-                "index": o.index, "script_pubkey": o.script_pubkey, "asset": o.asset,
-                "amount": o.amount, "shown": amount(view, &o.asset, a)})),
+            "contract next state" => {
+                *contract_change.entry(o.asset.clone()).or_default() += a;
+                *to_next_state.entry(o.asset.clone()).or_default() += a;
+            }
+            "pay" => {
+                *to_elsewhere.entry(o.asset.clone()).or_default() += a;
+                payments.push(json!({
+                    "index": o.index, "script_pubkey": o.script_pubkey, "asset": o.asset,
+                    "amount": o.amount, "shown": amount(view, &o.asset, a)}));
+            }
             "opens" => {
+                *to_elsewhere.entry(o.asset.clone()).or_default() += a;
                 let c = &spend
                     .opened
                     .iter()
@@ -437,10 +456,15 @@ fn summarize(
                     "template_hash": c.template.hash(), "script_pubkey": c.derived.script_pubkey,
                     "summary": c.template.summary(), "params": p, "slots": s}));
             }
-            "foreign returned" => {}
-            _ => fee.push(
-                json!({"asset": o.asset, "amount": o.amount, "shown": amount(view, &o.asset, a)}),
-            ),
+            "foreign returned" => {
+                *foreign_returned.entry(o.asset.clone()).or_default() += a;
+            }
+            _ => {
+                *to_elsewhere.entry(o.asset.clone()).or_default() += a;
+                fee.push(
+                    json!({"asset": o.asset, "amount": o.amount, "shown": amount(view, &o.asset, a)}),
+                );
+            }
         }
     }
     let show_map = |m: &BTreeMap<String, i128>| -> Vec<Value> {
@@ -449,11 +473,122 @@ fn summarize(
             .map(|(asset, d)| json!({"asset": asset, "change": d.to_string(), "shown": amount(view, asset, *d)}))
             .collect()
     };
+    let mut contract_assets: Vec<String> = contract_in.keys().cloned().collect();
+    let seen_primary: BTreeSet<String> = contract_assets.iter().cloned().collect();
+    for asset in sibling_in.keys() {
+        if !seen_primary.contains(asset) {
+            contract_assets.push(asset.clone());
+        }
+    }
+
+    let mut contract_movement = Vec::new();
+    let mut movement_lines = Vec::new();
+    let mut all_stay_with_owner = sibling_in.is_empty()
+        && wallet.iter().all(|(a, &d)| {
+            if contract_in.contains_key(a) {
+                d >= 0
+            } else {
+                d == 0
+            }
+        })
+        && to_next_state.values().all(|&v| v == 0)
+        && to_elsewhere.values().all(|&v| v == 0)
+        && foreign_returned
+            .iter()
+            .all(|(a, &r)| r <= foreign_in.get(a).copied().unwrap_or(0));
+    for asset in &contract_assets {
+        let in_atoms = contract_in.get(asset).copied().unwrap_or(0);
+        let sib_atoms = sibling_in.get(asset).copied().unwrap_or(0);
+        let wallet_net_in = (-wallet.get(asset).copied().unwrap_or(0)).max(0);
+        let f_in = foreign_in.get(asset).copied().unwrap_or(0);
+        let f_ret = foreign_returned.get(asset).copied().unwrap_or(0);
+        let foreign_net_in = (f_in - f_ret).max(0);
+        let foreign_excess_out = (f_ret - f_in).max(0);
+        let other_inputs = sib_atoms + wallet_net_in + foreign_net_in;
+        let mixed_funding = other_inputs > 0;
+        let to_w = wallet.get(asset).copied().unwrap_or(0).max(0);
+        let same = to_same_contract.get(asset).copied().unwrap_or(0);
+        let next = to_next_state.get(asset).copied().unwrap_or(0);
+        let other = to_elsewhere.get(asset).copied().unwrap_or(0) + foreign_excess_out;
+        if mixed_funding || next > 0 || other > 0 || to_w + same != in_atoms {
+            all_stay_with_owner = false;
+        }
+        let mut parts = Vec::new();
+        if to_w > 0 {
+            parts.push(format!("{} to this wallet", amount(view, asset, to_w)));
+        }
+        if same > 0 {
+            parts.push(format!(
+                "{} back to the same contract",
+                amount(view, asset, same)
+            ));
+        }
+        if next > 0 {
+            parts.push(format!(
+                "{} to the contract's next state",
+                amount(view, asset, next)
+            ));
+        }
+        if other > 0 {
+            parts.push(format!("{} elsewhere", amount(view, asset, other)));
+        }
+        let dest_line = parts.join(", ");
+        let shown_line = if mixed_funding {
+            if in_atoms > 0 {
+                format!(
+                    "{dest_line} ({} from this contract, combined with {} from other inputs)",
+                    amount(view, asset, in_atoms),
+                    amount(view, asset, other_inputs)
+                )
+            } else {
+                format!(
+                    "{dest_line} ({} from sibling or other inputs)",
+                    amount(view, asset, other_inputs)
+                )
+            }
+        } else {
+            dest_line
+        };
+        if !shown_line.is_empty() {
+            movement_lines.push(shown_line.clone());
+        }
+        contract_movement.push(json!({
+            "asset": asset,
+            "in_contract": in_atoms.to_string(),
+            "other_inputs": other_inputs.to_string(),
+            "mixed_funding": mixed_funding,
+            "to_wallet": to_w.to_string(),
+            "to_same_contract": same.to_string(),
+            "to_next_state": next.to_string(),
+            "elsewhere": other.to_string(),
+            "shown": shown_line,
+        }));
+    }
     let mut wallet_change = show_map(&wallet);
+    let balance_summary = if all_stay_with_owner {
+        if movement_lines.is_empty() {
+            "none of your coins move".to_string()
+        } else {
+            format!("{}; none of your coins move", movement_lines.join("; "))
+        }
+    } else if wallet_change.is_empty() {
+        format!(
+            "{} (no change in the wallet's own coins)",
+            movement_lines.join("; ")
+        )
+    } else {
+        let wallet_lines: Vec<&str> = wallet_change
+            .iter()
+            .filter_map(|v| v["shown"].as_str())
+            .collect();
+        format!(
+            "{}; wallet net change: {}",
+            movement_lines.join("; "),
+            wallet_lines.join(", ")
+        )
+    };
     if wallet_change.is_empty() {
-        wallet_change.push(
-            json!({"asset": null, "change": "0", "shown": "no change in any asset: this spend moves the contract's coin, not the wallet's"}),
-        );
+        wallet_change.push(json!({"asset": null, "change": "0", "shown": balance_summary}));
     }
     let mut contract_shown = show_map(&contract_change);
     if contract_shown.is_empty() {
@@ -570,9 +705,11 @@ fn summarize(
             "coin": format!("{}:{}", spend.outpoint.txid, spend.outpoint.vout),
             "input": spend.k,
             "change": contract_shown,
+            "movement": contract_movement,
         },
         "inputs": inputs,
         "reading": reading(spend, view, our_key.as_deref())?,
+        "balance_summary": balance_summary,
         "wallet_change": wallet_change,
         "payments": payments,
         "opens": opens,
