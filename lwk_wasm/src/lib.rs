@@ -37,6 +37,7 @@ mod liquidex;
 mod mnemonic;
 mod network;
 mod openamp;
+mod paylock;
 mod pos;
 mod precision;
 mod prices;

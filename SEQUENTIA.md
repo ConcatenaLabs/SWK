@@ -997,6 +997,12 @@ its own repository,
 [sequentia-web-wallet](https://github.com/ConcatenaLabs/sequentia-web-wallet),
 live at https://sequentiatestnet.com/wallet/.
 
+`src/paylock.rs` gives a browser wallet the payment lock of `lwk_wollet::btc::paylock`:
+`Signer.payLockKeys`, `payLockSignClaim` and `payLockSignRefund` (keys at
+`m/7/<role>/<index>`, one index per lock, never used twice), and the checks both sides
+run (`payLockScripts`, `payLockCheck`, `payLockCheckPayment`, `payLockVerifyClaim`,
+`payLockTopFee`, `payLockCancel`). `tests/node/paylock.js` tests them.
+
 ## Key paths
 
 Every key the kit derives for a role of its own, beside the on-chain address
