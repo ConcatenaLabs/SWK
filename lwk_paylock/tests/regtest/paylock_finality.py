@@ -35,13 +35,12 @@ sys.path.insert(0, os.environ["PAYLOCK_NODE_FUNCTIONAL"])
 PAYLOCK = os.environ["PAYLOCK_BIN"]
 
 from feature_btc_payment_proof import BITCOIND  # noqa: E402
+from feature_pos_finality_happy_path import HappyPath  # noqa: E402
 from feature_pos_signing_record_anchor import ParentGate  # noqa: E402
 from test_framework.authproxy import AuthServiceProxy, JSONRPCException  # noqa: E402
 from test_framework.key import ECKey, compute_xonly_pubkey, generate_privkey  # noqa: E402
 from test_framework.messages import COutPoint, CTransaction, CTxIn, CTxOut, CTxOutAsset  # noqa: E402
-from test_framework.pos_finality import FinalityNetwork  # noqa: E402
 from test_framework.script import CScript, OP_TRUE  # noqa: E402
-from test_framework.test_framework import BitcoinTestFramework  # noqa: E402
 from test_framework.util import assert_equal, get_auth_cookie, p2p_port, rpc_port  # noqa: E402
 
 CASES = os.environ.get("PAYLOCK_CASES", "path,reorg,refund").split(",")
@@ -52,7 +51,9 @@ PRICE = 50_000_000
 TRUE = CScript([OP_TRUE])
 
 
-class PayLockFinality(FinalityNetwork, BitcoinTestFramework):
+class PayLockFinality(HappyPath):
+    # The network of the node's own happy-path test: its peers have distinct addresses, without which
+    # a node has no trusted clock and never reports its chain operational.
     def set_test_params(self):
         self.configure()
 
@@ -223,7 +224,10 @@ class PayLockFinality(FinalityNetwork, BitcoinTestFramework):
         return self.pl("check-lock", "--terms", json.dumps(s["terms"]), "--lock", s["lock"])
 
     def wait_payable(self, s):
-        self.wait_until(lambda: self.check(s)["payable"], timeout=60)
+        end = time.time() + 60
+        while not (v := self.check(s))["payable"]:
+            assert time.time() < end, v["reasons"]
+            time.sleep(0.5)
 
     def payment(self, s, locktime):
         raw = self.buyer.createrawtransaction([], [{s["recv"]: Decimal(PRICE) / COIN}], locktime)
