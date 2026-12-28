@@ -508,6 +508,13 @@ impl SeqChain {
         Ok(why)
     }
 
+    /// Why a buyer would refuse a lock funded from this mined transaction's outputs, if it
+    /// would: the ancestry check of [`SeqChain::lock_reasons`]. A seller runs it on the
+    /// transactions its coins come from before it locks.
+    pub fn funding_reason(&self, btc: &BtcChain, txid: &Txid) -> Result<Option<String>, Error> {
+        self.ancestry_reason(txid, btc.tip()?)
+    }
+
     /// Why the lock's unburied ancestry (the lock and every ancestor in a block anchored
     /// fewer than [`LOCK_ANCESTRY_DEPTH`] Bitcoin blocks below Bitcoin's tip) makes it not
     /// payable: it holds a transaction a Bitcoin reorganization can make fail for good, or

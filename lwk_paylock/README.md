@@ -64,7 +64,7 @@ transaction index (`-txindex=1`).
      7 Bitcoin blocks below Bitcoin's tip) can fail for good after a Bitcoin
      reorganization: a payment-proof claim, a peg-in, a stake record or a block
      reward. So a seller that relocks what it just bought waits about an hour,
-     or funds the lock from older coins.
+       or funds the lock from older coins. `paylock check-funding` tells it which.
 4. **The claim and the cancel.** `paylock sign-claim` signs the claim at the
    going fee and at the top tier (section 8.5). The fee is paid in the asset
    being moved, or from the fee pot (`--fee-pot`, spent beside the lock with the

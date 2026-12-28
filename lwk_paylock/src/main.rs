@@ -12,6 +12,7 @@
 //! paylock activation
 //! paylock terms      --asset A --atoms N --price SAT --buyer X --seller X --receive-key K [--floor F] [--deadline D] [--margin 6]
 //!                    [--fee-pot-asset A --fee-pot-atoms N]
+//! paylock check-funding --txid T,...
 //! paylock check-lock --terms T --lock TXID:VOUT [--fee-coin TXID:VOUT,...]
 //! paylock sign-claim --terms T --lock TXID:VOUT --key-file F --to SPK --fee N [--top-fee N|auto|none] [--value N]
 //!                    [--fee-pot | --fee-coin TXID:VOUT [--change SPK] [--wallet-signed HEX,...]]
@@ -35,6 +36,9 @@
 //! fee in an asset the node does not accept. With `--fee-coin`, `sign-claim` first answers
 //! the unsigned `templates`; the buyer's wallet signs the coin's input of each, and the
 //! same command with `--wallet-signed` adds the claim's own signature.
+//!
+//! `check-funding` says, for each transaction a seller's coins come from, whether a buyer
+//! would refuse a lock funded from it. A seller runs it before it locks.
 //!
 //! `check-payment` says whether the buyer's signed payment meets the terms: it pays the
 //! price, a proof can carry it, and its `nLockTime` is at least the floor `F`. A wallet
@@ -324,6 +328,20 @@ fn run(cmd: &str, a: &Args) -> Result<Value, Error> {
                     "note": "the lock transaction pays the pot to lock_script_pubkey too, as a second output"});
             }
             Ok(out)
+        }
+        "check-funding" => {
+            let (seq, btc) = (seq()?, btc()?);
+            let mut refused = serde_json::Map::new();
+            for t in arg(a, "txid")?.split(',') {
+                let txid = t
+                    .trim()
+                    .parse()
+                    .map_err(|e| Error(format!("--txid: {e}")))?;
+                if let Some(why) = seq.funding_reason(&btc, &txid)? {
+                    refused.insert(t.trim().to_string(), json!(why));
+                }
+            }
+            Ok(json!({"ok": refused.is_empty(), "refused": refused}))
         }
         "check-lock" => {
             let t = terms_of(a)?;

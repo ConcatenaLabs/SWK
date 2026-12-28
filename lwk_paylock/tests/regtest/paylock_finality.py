@@ -299,6 +299,9 @@ class PayLockFinality(HappyPath):
         # The seller of the next lock funds it from this claim, which a reorganization can undo for good.
         value = int(round(self.node.getrawtransaction(claim, True)["vout"][0]["value"] * COIN))
         self.coin = self.join(self.coin, dict(txid=claim, vout=0, value=value))
+        # The seller sees it before it locks, for the claim's coin and not for the genesis coin.
+        r = self.pl("check-funding", "--txid", self.coin["txid"])
+        assert not r["ok"] and "payment-proof claim " + claim in r["refused"][self.coin["txid"]], r
         s2 = self.lock("fragile")
         self.wait_until(lambda: not any("certified" in r for r in self.check(s2)["reasons"]), timeout=60)
         r = self.check(s2)
@@ -308,6 +311,7 @@ class PayLockFinality(HappyPath):
         s = self.lock("reorg")
         # Buried, so that the reorganization below leaves the lock's own block in place.
         self.advance(3)
+        assert_equal(self.pl("check-funding", "--txid", s["txid"]), dict(ok=True, refused={}))
         self.wait_payable(s)
         self.buy(s)
         block = self.advance(1)[0]
