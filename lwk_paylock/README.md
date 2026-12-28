@@ -4,7 +4,7 @@ The swap of a Sequentia asset for an ordinary on-chain bitcoin payment, over the
 chains. The seller locks the asset so that it opens for the buyer on a proof that
 the buyer paid the seller's Bitcoin address; there is no hash lock and no Bitcoin
 script. The rule is specified in the node's
-[`doc/sequentia/bitcoin-payment-proof.md`](https://github.com/ConcatenaLabs/Sequentia/blob/feature/btc-swap-release/doc/sequentia/bitcoin-payment-proof.md),
+[`doc/sequentia/bitcoin-payment-proof.md`](https://github.com/ConcatenaLabs/Sequentia/blob/master/doc/sequentia/bitcoin-payment-proof.md),
 section 8; the scripts, the proof record and the transactions are built by
 `lwk_wollet::btc::paylock`, which has no I/O and also builds for wasm.
 
@@ -16,10 +16,11 @@ This crate adds what needs the chains:
   proof of its payment linked to the lowest anchor the Sequentia chain recorded
   at or above the payment. No key is needed, and the claim's transaction id does
   not change.
-- `activation`: whether the node's next block is under both rules the swap
-  needs, read from `getdeploymentinfo` (`btc_payment` and `lost_blocks`). An
-  entry the node does not report is not active, and a product then keeps the
-  swap it had.
+- `activation`: whether the node's next block is under the rule the swap needs, read
+  from `getdeploymentinfo` (`btc_payment`). An entry the node does not report is not
+  active, and a product then keeps the swap it had.
+- `SeqChain::lock_reasons`: what only the chains can tell a buyer about a mined lock
+  before it pays.
 - `service`: the completion service.
 - `paylock`: one command for every step, for products written in another
   language and for the operator of a completion service.
@@ -31,9 +32,9 @@ transaction index (`-txindex=1`).
 
 1. **Terms.** Both sides agree the asset, its amount, the price in satoshis, the
    buyer's key, the seller's key and a fresh receiving key of the seller's.
-   `paylock terms` sets the floor `F` from the Sequentia tip's anchor and the
+   `paylock terms` sets the floor `F` one below the Sequentia tip's anchor and the
    deadline `D` to Bitcoin's tip plus 6, with `R = D`. There is no wait.
-   It first reads activation: unless the node reports both rules active for its
+   It first reads activation: unless the node reports the rule active for its
    next block, it answers `"payment_lock": false` with no lock and no receiving
    address, and the product keeps today's swap.
 2. **The lock.** The seller's wallet pays the asset to the lock's script, from
@@ -45,10 +46,25 @@ transaction index (`-txindex=1`).
 3. **The buyer's check.** `paylock check-lock` runs the buyer's own checks (the
    lock's script leaf for leaf, the asset and amount in the clear, `F` not above
    the lock's anchor, `D` far enough ahead and at most 1,008 blocks above
-   Bitcoin's tip, the lock spanning at most 1,008 blocks), the node's `checklock`, and that
+   Bitcoin's tip, the lock spanning at most 1,008 blocks), what the chains say of it, and that
    the claim can pay its fee in an asset the node accepts (`getfeeassetinfo`):
    the locked asset, the fee pot, or a coin of the buyer's own named with
    `--fee-coin`. The buyer pays only when it answers `payable: true`.
+
+   The chains must say all of this, and what the node does not report counts
+   against the lock:
+
+   - the block after the lock's is certified (`getblockheader`'s `posstatus` is
+     `certified` or `final`; `poscertified` is always false once explicit
+     finality is active);
+   - the tip is live (`getposfinality`: a standing anchor, an operational chain,
+     no unresolved conflict);
+   - the lock's anchor is on the best chain of the buyer's own Bitcoin daemon;
+   - no transaction in the lock's unburied ancestry (blocks anchored fewer than
+     7 Bitcoin blocks below Bitcoin's tip) can fail for good after a Bitcoin
+     reorganization: a payment-proof claim, a peg-in, a stake record or a block
+     reward. So a seller that relocks what it just bought waits about an hour,
+     or funds the lock from older coins.
 4. **The claim and the cancel.** `paylock sign-claim` signs the claim at the
    going fee and at the top tier (section 8.5). The fee is paid in the asset
    being moved, or from the fee pot (`--fee-pot`, spent beside the lock with the
@@ -75,7 +91,10 @@ transaction index (`-txindex=1`).
    heavier payment; a wallet pays from fewer inputs instead. A wallet sizes the
    going fee for the same claim: `claim_vsize(claim, PRICED_PROOF_BYTES)`
    virtual bytes at the going rate, with headroom.
-5. **The payment**, an ordinary Bitcoin transaction to the receiving address.
+5. **The payment**, an ordinary Bitcoin transaction to the receiving address, with
+   `nLockTime` at least `F`, so that no Bitcoin reorganization can mine it where it
+   would pay the seller and open nothing. `paylock check-payment` refuses one
+   without it.
 6. **Completion.** Once a Sequentia block anchors at the payment's height or
    above, the service attaches the proof and submits the claim. The swap is
    done when the claim's block is final.
@@ -421,32 +440,29 @@ is still answered at `GET /jobs/<id>`, and is removed after 30 days.
 
 ## The regtest proof
 
-`tests/regtest/paylock_regtest.py` runs the swap end to end on a
-proof-of-stake chain of six stakers anchored to a Bitcoin regtest daemon, every
-step through `paylock`, and forces each negative into a block. It needs a node
-built from a branch that carries both rules and reports them
-(`feature/btc-swap-release`), and Bitcoin Core at `PARENT_BITCOIND` (default
-`/usr/local/bin/bitcoind`):
+`tests/regtest/paylock_finality.py` runs the swap on a chain of five committee
+members with explicit finality, anchored to a Bitcoin Core regtest daemon, every step
+through `paylock`. It needs a node of version 25.3.0 or later, built with its test
+framework, and Bitcoin Core at `PARENT_BITCOIND`:
 
 ```sh
 cargo build -p lwk_paylock
-PAYLOCK_NODE_FUNCTIONAL=<node>/test/functional PAYLOCK_BIN=target/debug/paylock \
-  python3 lwk_paylock/tests/regtest/paylock_regtest.py \
+PARENT_BITCOIND=<bitcoind> PAYLOCK_NODE_FUNCTIONAL=<node>/test/functional \
+  PAYLOCK_BIN=target/debug/paylock python3 lwk_paylock/tests/regtest/paylock_finality.py \
   --configfile <node>/test/config.ini --tmpdir <empty dir>
 ```
 
-`PAYLOCK_CASES` picks cases (`path,unpaid,late,gone,remined,anchor,wrongamount,
-wrongaddress,unaccepted,feecoin,feepot,twoasset,raise,bigvalue,resend,crowd,
-overflow,noraise,preempt,cancelstate,afterfinal,unconf,bumplate,bumpin,block,
-nopayment,unknownparent,afterbroadcast,fakelock,samewit,wirepending,onelock,
-idleconns,bigpay,bigcancel,heavy,edge,links,ownpay`;
-the script's docstring says what each shows), and
-`PAYLOCK_RESULTS` names a file for the observed outcomes and refusal reasons.
+`PAYLOCK_CASES` picks cases (`path,reorg,refund`); the script's docstring says what each
+shows. They can run at the same time with their own `--tmpdir` and `--portseed`.
 
-`tests/regtest/paylock_activation.py` shows that `paylock terms` builds no lock
-unless both rules are reported active: against a node with the payment rule's
-height far ahead, a node on a chain without proof-of-stake, and stub reports
-of every other combination:
+`tests/regtest/paylock_regtest.py` holds the completion service's attack cases. It is
+written over the test network of the node branch `feature/btc-swap-release`, whose
+lost-block rule is not part of the released node, and does not run against a released
+node.
+
+`tests/regtest/paylock_activation.py` shows that `paylock terms` builds no lock unless
+the rule is reported active: against a node with the rule's height far ahead, and stub
+reports:
 
 ```sh
 PAYLOCK_SEQUENTIAD=<node>/src/sequentiad PAYLOCK_BIN=target/debug/paylock \

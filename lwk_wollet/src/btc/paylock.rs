@@ -189,7 +189,8 @@ pub struct PayLockTerms {
     pub seller: XOnlyPublicKey,
     /// The seller's Bitcoin receiving key (compressed), fresh for every lock.
     pub receive_key: bitcoin::PublicKey,
-    /// `F`: the anchor height of the Sequentia tip when the lock is built. The payment is above it.
+    /// `F`: one below the anchor height of the Sequentia tip when the lock is built
+    /// ([`floor_for`]). The payment is above it.
     pub floor: u32,
     /// `D`: the last Bitcoin height at which the payment may be mined.
     pub deadline: u32,
@@ -460,6 +461,14 @@ pub struct LockTree {
     pub refund_control: Vec<u8>,
 }
 
+/// `F` for terms written now, from the anchor height `A` of the Sequentia tip: `A - 1`.
+/// It is one below `A` because a Bitcoin reorganization replacing block `A` takes the lock
+/// with it, and a payment mined again in the rival of `A` sits at `A`: with `F = A` it could
+/// never open the lock (section 8.1).
+pub fn floor_for(tip_anchor: u32) -> u32 {
+    tip_anchor.saturating_sub(1)
+}
+
 /// `D` for terms written now: the Bitcoin tip plus a margin to confirm a payment.
 /// There is no wait before paying, so nothing else is added.
 pub fn deadline_for(btc_tip: u32, margin: u32) -> u32 {
@@ -468,8 +477,9 @@ pub fn deadline_for(btc_tip: u32, margin: u32) -> u32 {
 
 // ----------------------------------------------------- the buyer's checks
 
-/// What a buyer's wallet checks a lock against before it pays, besides the
-/// node's `checklock` (finality, an uncontested Bitcoin tip, the lock's ancestry).
+/// What a buyer's wallet checks a lock against before it pays, besides what only the
+/// chains can tell: the certified child of the lock's block, the live tip, the anchor on
+/// Bitcoin's best chain and the lock's ancestry (`lwk_paylock`'s `lock_block_reasons`).
 #[derive(Debug, Clone)]
 pub struct LockFacts<'a> {
     /// The lock transaction as mined.
@@ -532,6 +542,12 @@ pub fn check_lock(terms: &PayLockTerms, facts: &LockFacts<'_>) -> Vec<String> {
         why.push(format!(
             "the lock's floor F ({}) is above the anchor of its own block ({})",
             terms.floor, facts.lock_anchor
+        ));
+    }
+    if terms.floor >= facts.btc_tip {
+        why.push(format!(
+            "the lock's floor F ({}) is not below Bitcoin's tip {}",
+            terms.floor, facts.btc_tip
         ));
     }
     if terms.deadline > facts.btc_tip.saturating_add(MAX_DEADLINE_AHEAD) {
@@ -1457,6 +1473,39 @@ pub fn check_own_payment(pay: &bitcoin::Transaction) -> Result<(), Error> {
     Ok(())
 }
 
+/// Refuses a payment that does not meet the swap's terms, before the buyer broadcasts it:
+/// it must pass [`check_own_payment`], have a size a proof can carry, pay the receiving
+/// script the price, and carry an enforced `nLockTime` of at least `F`, so that no Bitcoin
+/// reorganization, however deep, can mine it at or below the floor, where it would pay the
+/// seller and open nothing (section 8.2, step 5).
+pub fn check_swap_payment(terms: &PayLockTerms, payment_raw: &[u8]) -> Result<(), Error> {
+    let pay: bitcoin::Transaction = btc_deserialize(payment_raw).map_err(gen)?;
+    check_own_payment(&pay)?;
+    if pay.base_size() == 64 {
+        return Err(gen(
+            "the payment is 64 bytes without its witness, a size no proof can carry",
+        ));
+    }
+    if paying_outputs(terms, payment_raw)?.is_empty() {
+        return Err(gen(
+            "the payment does not pay the receiving address the price",
+        ));
+    }
+    let held = match pay.lock_time {
+        bitcoin::absolute::LockTime::Blocks(h) => {
+            h.to_consensus_u32() >= terms.floor && pay.is_lock_time_enabled()
+        }
+        bitcoin::absolute::LockTime::Seconds(_) => false,
+    };
+    if !held {
+        return Err(gen(format!(
+            "the payment needs an nLockTime of at least the floor F ({}), and an input that enforces it",
+            terms.floor
+        )));
+    }
+    Ok(())
+}
+
 fn payment_fee(pay: &bitcoin::Transaction, prevout_values: &[u64]) -> Result<u64, Error> {
     if prevout_values.len() != pay.input.len() {
         return Err(gen("one amount per payment input is needed"));
@@ -1721,7 +1770,7 @@ mod tests {
             lock_tx: &good,
             vout: 0,
             lock_anchor: 900_000,
-            btc_tip: 900_000,
+            btc_tip: 900_001,
         };
         assert!(
             check_lock(&t, &facts).is_empty(),
@@ -2034,10 +2083,14 @@ mod tests {
             lock_anchor: 900_000,
             btc_tip: tip,
         };
-        assert!(check_lock(&t, &facts(900_000)).is_empty());
+        assert!(check_lock(&t, &facts(900_001)).is_empty());
+        // A floor that is not below Bitcoin's tip.
+        assert!(check_lock(&t, &facts(900_000))
+            .iter()
+            .any(|w| w.contains("not below Bitcoin's tip")));
         // D more than a week above Bitcoin's tip, or a lock spanning more than a week.
         let mut far = t.clone();
-        far.deadline = 900_000 + MAX_DEADLINE_AHEAD + 1;
+        far.deadline = 900_001 + MAX_DEADLINE_AHEAD + 1;
         far.refund_at = far.deadline;
         let far_tx = Transaction {
             output: vec![explicit_out(
@@ -2051,7 +2104,7 @@ mod tests {
             &far,
             &LockFacts {
                 lock_tx: &far_tx,
-                ..facts(900_000)
+                ..facts(900_001)
             },
         );
         assert!(
@@ -2059,6 +2112,51 @@ mod tests {
             "{why:?}"
         );
         assert!(why.iter().any(|w| w.contains("spans")), "{why:?}");
+    }
+
+    #[test]
+    fn a_floor_is_one_below_the_anchor() {
+        assert_eq!(floor_for(900_000), 899_999);
+        assert_eq!(floor_for(0), 0);
+    }
+
+    #[test]
+    fn a_payment_is_held_above_the_floor_and_pays_the_price() {
+        use crate::bitcoin::absolute::LockTime as BtcLockTime;
+        let t = terms();
+        let pay = |lock_time, sequence, sat, inputs: usize| bitcoin::Transaction {
+            version: bitcoin::transaction::Version::TWO,
+            lock_time,
+            input: vec![
+                bitcoin::TxIn {
+                    sequence: bitcoin::Sequence(sequence),
+                    ..Default::default()
+                };
+                inputs
+            ],
+            output: vec![bitcoin::TxOut {
+                value: bitcoin::Amount::from_sat(sat),
+                script_pubkey: t.receive_script_pubkey(),
+            }],
+        };
+        let at = |h| BtcLockTime::from_height(h).unwrap();
+        let check = |tx: bitcoin::Transaction| check_swap_payment(&t, &btc_serialize(&tx));
+        let rbf = 0xffff_fffd;
+        assert!(check(pay(at(t.floor), rbf, t.price_sat, 1)).is_ok());
+        assert!(check(pay(at(t.floor + 1), 0xffff_fffe, t.price_sat + 1, 7)).is_ok());
+        // Below the floor, none, a time, or one no input enforces.
+        for (lock, seq) in [
+            (at(t.floor - 1), rbf),
+            (BtcLockTime::ZERO, rbf),
+            (BtcLockTime::from_time(1_700_000_000).unwrap(), rbf),
+            (at(t.floor), 0xffff_ffff),
+        ] {
+            let e = check(pay(lock, seq, t.price_sat, 1)).unwrap_err();
+            assert!(e.to_string().contains("nLockTime"), "{e}");
+        }
+        // One satoshi short, and heavier than the fee tiers are priced for.
+        assert!(check(pay(at(t.floor), rbf, t.price_sat - 1, 1)).is_err());
+        assert!(check(pay(at(t.floor), rbf, t.price_sat, 10)).is_err());
     }
 
     #[test]

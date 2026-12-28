@@ -729,7 +729,7 @@ A crate of this fork's own, over `lwk_wollet::btc::paylock`: the reads the
 payment lock needs from a Sequentia node and a Bitcoin daemon (JSON-RPC), the
 claim completed with a proof linked to the lowest anchor the chain recorded at
 or above the payment, the activation read from the node's `getdeploymentinfo`
-(`btc_payment` and `lost_blocks`; an entry the node does not report is not
+(`btc_payment`; an entry the node does not report is not
 active), the claim's fee routes judged by the node's `getfeeassetinfo`, the
 completion service (one job per lock, into which every post merges; the
 payment known from Bitcoin alone, any transaction mined in the lock's heights

@@ -3,16 +3,14 @@
 
 Against real nodes and against a stub that answers `getdeploymentinfo` only:
 
-  inactive   a node with `-con_btc_payment_height` far ahead: neither rule active;
-  partial    a node on a chain without proof-of-stake: `btc_payment` active and
-             `lost_blocks` not reported;
-  stubs      the reports `btc_payment` off with `lost_blocks` on (the review's
-             reproduction), the reverse, and both on.
+  inactive   a node with `-con_btc_payment_height` far ahead;
+  active     a node with the rule from genesis;
+  stubs      reports with `btc_payment` off, without its `active`, and without the entry.
 
 Gated, `terms` answers `"payment_lock": false` with no lock and no receiving address,
-before it reads Bitcoin at all (the Bitcoin URL given is closed). With both on, it goes
-past the gate to read the chains (the stub then has nothing to say). The active case on a
-real proof-of-stake chain is `paylock_regtest.py`'s `path`.
+before it reads Bitcoin at all (the Bitcoin URL given is closed). Active, it goes past the
+gate to read Bitcoin, which does not answer here. The active case on a real proof-of-stake
+chain is `paylock_finality.py`'s `path`.
 
 Run from anywhere:
   PAYLOCK_SEQUENTIAD=<node>/src/sequentiad PAYLOCK_BIN=<target>/debug/paylock \\
@@ -123,37 +121,28 @@ try:
     p, url = node("inactive", ["-con_btc_payment_height=100000000"])
     procs.append(p)
     a, t = activation(url), terms(url)
-    assert not a["btc_payment"] and not a["lost_blocks"], a
+    assert not a["btc_payment"] and not a["payment_lock"], a
     gated(t)
     results["inactive (real node)"] = {"activation": a, "terms": t}
     stop(p)
 
-    p, url = node("partial", [])
+    p, url = node("active", [])
     procs.append(p)
     a, t = activation(url), terms(url)
-    assert a["btc_payment"] and not a["lost_blocks"], a
-    gated(t)
-    results["partial (real node)"] = {"activation": a, "terms": t}
+    assert a["btc_payment"] and a["payment_lock"], a
+    assert "error" in t and "payment_lock" not in t, t
+    results["active (real node)"] = {"activation": a, "terms": t}
     stop(p)
 
     # Stubs.
-    for name, rep in [("btc off, lost on (stub)", {"btc_payment": {"type": "buried", "active": False},
-                                                   "lost_blocks": {"type": "buried", "active": True, "window": 6}}),
-                      ("btc on, lost off (stub)", {"btc_payment": {"type": "buried", "active": True, "height": 0},
-                                                   "lost_blocks": {"type": "buried", "active": False, "window": 6}}),
-                      ("neither reported (stub)", {"taproot": {"type": "buried", "active": True}})]:
+    for name, rep in [("off (stub)", {"btc_payment": {"type": "buried", "active": False}}),
+                      ("no active field (stub)", {"btc_payment": {"type": "buried", "height": 0}}),
+                      ("not reported (stub)", {"taproot": {"type": "buried", "active": True}})]:
         srv, url = stub({"deployments": rep})
         t = terms(url)
         gated(t)
         results[name] = t
         srv.shutdown()
-    srv, url = stub({"deployments": {"btc_payment": {"type": "buried", "active": True, "height": 0},
-                                     "lost_blocks": {"type": "buried", "active": True, "window": 6}}})
-    t = terms(url)
-    # Past the gate: it now reads the chain, which the stub cannot answer.
-    assert "error" in t and "stub: no" in t["error"], t
-    results["both on (stub)"] = t
-    srv.shutdown()
 finally:
     for p in procs:
         if p.poll() is None:
