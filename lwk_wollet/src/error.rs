@@ -227,6 +227,13 @@ pub enum Error {
     #[error("the answer from {url} is larger than {limit} bytes: refused")]
     ResponseTooLarge { url: String, limit: usize },
 
+    /// A request to the server, or reading its answer, took longer than the client's time bound
+    #[error("the request to {url} timed out after {}s", .timeout.as_secs_f64())]
+    RequestTimedOut {
+        url: String,
+        timeout: std::time::Duration,
+    },
+
     /// An answer from the server was not UTF-8 text
     #[error("the answer from {url} is not UTF-8 text: refused")]
     ResponseNotUtf8 { url: String },
