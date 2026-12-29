@@ -167,6 +167,24 @@ check that takes no node. `POST /check-funding` with `{"txids"}` answers
 The wallet takes the service's word for the rest (the certified child, the live
 tip, the ancestry), so it should ask more than one operator.
 
+A seller hands the service its refund before it sends the lock, so the asset comes home
+whatever becomes of the seller's records: `POST /refunds` with `{"terms", "lock", "lock_tx",
+"refunds", "note"}`. The refund needs the buyer's key, which a recovery phrase cannot
+rebuild. `lock_tx` is the lock's signed transaction, which shows that the terms make this
+lock; `refunds` are one to four refunds signed at rising fees; `note` is up to 1,024 bytes
+of the wallet's own, in hex, sealed to a key of its own. Each refund must spend the lock
+through the refund leaf with the seller's signature, so only the seller can post one. It
+is on disk before the answer (`{"id", "held"}`): a wallet sends its lock on that answer.
+
+The service sends the refund once it is due (60 Sequentia blocks after the first one
+anchored at `D`) and no payment is mined in the lock's heights, the next fee when one is
+refused, and again after a reorganization. It never sends one against a payment.
+`GET /refunds/<txid>:<vout>` answers `{"state", "refund_txids", "note"}` (`waiting`,
+`paid`, `sent`, `refunded`, `spent`) and none of the terms. A wallet restored from its
+phrase finds its locks in its own history, opens the notes, and follows each sale to its
+end. A sale is kept for 30 days after it ends, and for three hours when its lock never
+appears. Refunds count toward `--jobs-per-client`, and 10,000 are kept at once.
+
 The Sequentia node must be fully synced and hold four outgoing connections on a
 public network: with fewer it reports `chain_operational: false`, and no lock is payable.
 

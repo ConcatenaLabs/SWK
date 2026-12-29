@@ -106,6 +106,7 @@ use lwk_wollet::elements::hashes::{sha256, Hash};
 use lwk_wollet::elements::{AssetId, OutPoint, Transaction};
 use serde_json::{json, Value};
 
+use crate::refunds::{self, Refunds, Sale};
 pub use crate::CANCEL_KEEP_BLOCKS;
 use crate::{
     http, outpoint, prove_claim, proven_payment, refused_for_weight, script_key, Accept, Advance,
@@ -614,6 +615,8 @@ pub struct Limits {
     /// none); intake refuses it more, but never a job whose payment the Bitcoin daemon
     /// vouches for. 0: no limit.
     pub jobs_per_client: usize,
+    /// Refunds of open sales kept at once ([`crate::refunds`]).
+    pub max_refunds: usize,
 }
 
 impl Default for Limits {
@@ -632,6 +635,7 @@ impl Default for Limits {
             watch_every: Duration::from_secs(30),
             archive_days: 30,
             jobs_per_client: 50,
+            max_refunds: 10_000,
         }
     }
 }
@@ -910,7 +914,7 @@ fn payment_key(p: &Payment) -> String {
     }
 }
 
-fn now_secs() -> u64 {
+pub(crate) fn now_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -3821,6 +3825,7 @@ fn handle(
     limits: &Limits,
     access: &Access,
     intake: &Intake,
+    refunds: &Mutex<Refunds>,
     req: &http::Request,
 ) -> http::Answer {
     if !authorized(req, access) {
@@ -3880,6 +3885,41 @@ fn handle(
         }
         ("POST", "/check-lock") => check(intake, &req.body, check_lock_route),
         ("POST", "/check-funding") => check(intake, &req.body, check_funding_route),
+        ("POST", "/refunds") => {
+            let sale = serde_json::from_slice(&req.body)
+                .map_err(|e| Error(e.to_string()))
+                .and_then(|v: Value| match intake.genesis() {
+                    Ok(g) => Ok(Sale::from_request(&v, g)),
+                    Err(e) => Err(e),
+                });
+            match sale {
+                Ok(Ok(s)) => {
+                    let id = s.id.clone();
+                    let kept = refunds.lock().unwrap_or_else(|e| e.into_inner()).add(
+                        s,
+                        &req.client,
+                        limits.max_refunds,
+                        limits.jobs_per_client,
+                    );
+                    match kept {
+                        Ok(new) => (200, json!({"id": id, "held": !new})),
+                        Err(e) => (429, json!({"error": e.0})),
+                    }
+                }
+                Ok(Err(e)) => (400, json!({"error": e.0})),
+                Err(e) => (503, json!({"error": e.0})),
+            }
+        }
+        ("GET", p) if p.starts_with("/refunds/") => match crate::outpoint(&p[9..]) {
+            Ok(l) => {
+                let st = refunds.lock().unwrap_or_else(|e| e.into_inner());
+                match st.sales.get(&job_id(&l)) {
+                    Some(s) => (200, s.public_json()),
+                    None => (404, json!({"error": "no such sale"})),
+                }
+            }
+            Err(e) => (400, json!({"error": e.0})),
+        },
         ("GET", "/jobs") => {
             let list: Vec<Value> = lock(store)
                 .jobs
@@ -3955,6 +3995,7 @@ pub fn serve(
         )));
     }
     let store = Arc::new(Mutex::new(Store::open(dir)?));
+    let sales = Arc::new(Mutex::new(Refunds::open(dir)?));
     let listener =
         std::net::TcpListener::bind(listen).map_err(|e| Error(format!("listen {listen}: {e}")))?;
     let (s3, l3) = (store.clone(), limits.clone());
@@ -3972,8 +4013,9 @@ pub fn serve(
         max_body: limits.max_body,
         ..http::HttpLimits::default()
     };
+    let kept = sales.clone();
     let handler: http::Handler =
-        Arc::new(move |req: &http::Request| handle(&s2, &l2, &access, &intake, req));
+        Arc::new(move |req: &http::Request| handle(&s2, &l2, &access, &intake, &kept, req));
     std::thread::spawn(move || http::serve(listener, http_limits, handler));
     std::thread::spawn(move || loop {
         let _ = send_due_cancels(&s3, &btc_cancels, &seq_cancels, &l3);
@@ -3983,6 +4025,7 @@ pub fn serve(
     lock(&store).prune_archive(limits.archive_days);
     loop {
         let (_, moved) = round(&store, &seq, &btc, &limits);
+        refunds::tick(&sales, &seq, &btc, limits.archive_days);
         if pruned.elapsed() > Duration::from_secs(600) {
             let st = lock(&store);
             st.prune_archive(limits.archive_days);

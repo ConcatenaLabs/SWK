@@ -1359,6 +1359,58 @@ pub fn sign_refund_with(
     Ok(spend.tx)
 }
 
+/// Checks a signed refund the way a node will, short of its heights: its one input spends
+/// `lock` through the terms' refund leaf and control block, with the anchor floor's record
+/// and the seller's signature over this very transaction. A refund that passes can be sent
+/// by anyone, and pays only whom the seller named. One paying its fee from a pot or a coin
+/// is refused: it has a second input.
+pub fn verify_refund(
+    terms: &PayLockTerms,
+    lock: OutPoint,
+    refund: &Transaction,
+    genesis: BlockHash,
+) -> Result<(), Error> {
+    use crate::elements::secp256k1_zkp::schnorr;
+
+    let [input] = refund.input.as_slice() else {
+        return Err(gen("the refund spends more than the lock"));
+    };
+    if input.previous_output != lock {
+        return Err(gen("the refund does not spend the lock"));
+    }
+    if refund.lock_time != LockTime::ZERO {
+        return Err(gen("the refund is time-locked"));
+    }
+    let tree = terms.tree()?;
+    let w = &input.witness.script_witness;
+    if w.len() != 3 || w[1] != tree.refund.to_bytes() || w[2] != tree.refund_control {
+        return Err(gen(
+            "the refund does not spend through the terms' refund leaf",
+        ));
+    }
+    if input.witness.pegin_witness != [floor_record(terms.refund_at)] {
+        return Err(gen("the refund does not carry its anchor floor"));
+    }
+    let sig = schnorr::Signature::from_slice(&w[0])
+        .map_err(|_| gen("the refund carries no 64-byte signature of the default sighash"))?;
+    let sighash = SighashCache::new(refund)
+        .taproot_script_spend_signature_hash(
+            0,
+            &Prevouts::All(&[lock_txout(terms)?]),
+            ScriptPath::with_defaults(&tree.refund),
+            SchnorrSighashType::Default,
+            genesis,
+        )
+        .map_err(gen)?;
+    Secp256k1::verification_only()
+        .verify_schnorr(
+            &sig,
+            &Message::from_digest(sighash.to_byte_array()),
+            &terms.seller,
+        )
+        .map_err(|_| gen("the refund is not signed by the terms' seller for this transaction"))
+}
+
 /// The fee a claim or a refund pays: the asset and atoms of its fee output.
 pub fn fee_of(tx: &Transaction) -> Option<(AssetId, u64)> {
     tx.output

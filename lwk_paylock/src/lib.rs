@@ -18,6 +18,7 @@
 //! to decide that a swap is complete.
 
 pub mod http;
+pub mod refunds;
 pub mod service;
 
 use std::time::Duration;
