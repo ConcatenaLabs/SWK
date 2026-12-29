@@ -195,6 +195,104 @@ impl Signer {
         )?;
         Ok(pl::hex_encode(&serialize(&refund)))
     }
+
+    /// The seller's move of a payment of `sat` at `txid:vout` from lock `index`'s receiving
+    /// script to `to` (a scriptPubKey, hex) for `fee`, as hex. The script takes only a
+    /// confirmed payment and a wallet's ordinary sends cannot spend it, so a seller sends
+    /// this as soon as the payment confirms.
+    #[wasm_bindgen(js_name = payLockCollect)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn pay_lock_collect(
+        &self,
+        index: u32,
+        terms_json: &str,
+        txid: &str,
+        vout: u32,
+        sat: u64,
+        to: &str,
+        fee: u64,
+    ) -> Result<String, Error> {
+        use lwk_wollet::bitcoin::{self, secp256k1::SecretKey};
+        let key =
+            SecretKey::from_slice(&self.paylock_secret(Role::Receive, index)?).map_err(bad)?;
+        let tx = pl::sign_collect(
+            &terms(terms_json)?,
+            bitcoin::OutPoint::new(txid.parse().map_err(bad)?, vout),
+            sat,
+            bitcoin::ScriptBuf::from(pl::hex_decode(to)?),
+            fee,
+            &key,
+        )?;
+        Ok(pl::hex_encode(&bitcoin::consensus::encode::serialize(&tx)))
+    }
+}
+
+/// What a completed claim is made from, as an Esplora server gives it. Transaction ids are
+/// in their usual display order; the rest is raw hex.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ProofJson {
+    /// The payment block's height, header and every transaction id, in order.
+    height: u32,
+    header: String,
+    txids: Vec<String>,
+    /// Its coinbase, and the payment.
+    coinbase: String,
+    payment: String,
+    /// The headers after it, up to the one a Sequentia block is anchored at.
+    links: Vec<String>,
+    /// The anchor height of the block that mined the lock.
+    coin_anchor: u32,
+}
+
+/// Completes a signed claim with the proof of a mined payment, as hex ready to broadcast:
+/// what the completion service does, for a wallet that is open. `source` is JSON:
+/// `{height, header, txids, coinbase, payment, links, coinAnchor}`. The proof is checked as
+/// the node checks it, short of its anchor.
+#[wasm_bindgen(js_name = payLockComplete)]
+pub fn pay_lock_complete(terms_json: &str, claim: &str, source: &str) -> Result<String, Error> {
+    let t = terms(terms_json)?;
+    let s: ProofJson =
+        serde_json::from_str(source).map_err(|e| bad(format!("the proof's source: {e}")))?;
+    let header = |h: &str| -> Result<[u8; 80], Error> {
+        pl::hex_decode(h)?
+            .try_into()
+            .map_err(|_| bad("a Bitcoin header is 80 bytes"))
+    };
+    let txid = |h: &String| -> Result<[u8; 32], Error> {
+        let mut b: [u8; 32] = pl::hex_decode(h)?
+            .try_into()
+            .map_err(|_| bad("a transaction id is 32 bytes"))?;
+        b.reverse();
+        Ok(b)
+    };
+    let payment = pl::hex_decode(&s.payment)?;
+    if s.height <= t.floor || s.height > t.deadline {
+        return Err(bad("the payment was not mined in the lock's heights"));
+    }
+    let vout = *pl::paying_outputs(&t, &payment)?
+        .first()
+        .ok_or_else(|| bad("the payment does not pay the seller the price"))?;
+    let proof = pl::PaymentProof::build(
+        &pl::ProofSource {
+            height: s.height,
+            header: header(&s.header)?,
+            txids: s.txids.iter().map(txid).collect::<Result<_, _>>()?,
+            coinbase: pl::hex_decode(&s.coinbase)?,
+            payment,
+            links: s
+                .links
+                .iter()
+                .map(|l| header(l))
+                .collect::<Result<_, _>>()?,
+        },
+        s.coin_anchor,
+    )?;
+    Ok(pl::hex_encode(&serialize(&pl::attach_proof(
+        &tx(claim)?,
+        &proof,
+        vout,
+    )?)))
 }
 
 /// The lock these terms make: `{scriptPubkey, receiveAddress, receiveScriptPubkey}`.

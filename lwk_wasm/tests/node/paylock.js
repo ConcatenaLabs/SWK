@@ -4,6 +4,7 @@
 // same library against real nodes.
 
 const assert = require('assert');
+const crypto = require('crypto');
 const lwk = require('lwk_node');
 
 const GENESIS = '11'.repeat(32);
@@ -85,5 +86,30 @@ assert.ok(lwk.payLockCancel(pay, new BigUint64Array([1_231_000n]), spk, 0n).star
 // The refund: the seller's key alone.
 assert.ok(seller.payLockSignRefund(9, T, tx, 0, TO, 5_000n, false, GENESIS).length > 0);
 assert.throws(() => buyer.payLockSignRefund(4, T, tx, 0, TO, 5_000n, false, GENESIS), /seller key/);
+
+
+// The seller moves the confirmed payment out of the receiving script.
+const collected = seller.payLockCollect(9, T, '66'.repeat(32), 0, 1_230_000n, spk, 500n);
+assert.ok(collected.includes('01000000' + '01' + le(1_229_500, 8) + script(spk)), 'sequence 1, one output');
+assert.throws(() => seller.payLockCollect(8, T, '66'.repeat(32), 0, 1_230_000n, spk, 500n), /receiving key/);
+
+// A claim completed from what an Esplora server gives: a block of the coinbase and the payment.
+const dsha = (b) => crypto.createHash('sha256').update(crypto.createHash('sha256').update(b).digest()).digest();
+const id = (hex) => dsha(Buffer.from(hex, 'hex'));
+const coinbase = '01000000' + '01' + '00'.repeat(32) + 'ffffffff' + '03' + '510101' + 'ffffffff' + '01' + le(1, 8) +
+    '0151' + '00000000';
+const root = dsha(Buffer.concat([id(coinbase), id(pay)])).toString('hex');
+const source = {
+    height: 900_002, header: '00000020' + '77'.repeat(32) + root + '00'.repeat(12),
+    txids: [coinbase, pay].map((h) => id(h).reverse().toString('hex')), coinbase, payment: pay, links: [],
+    coinAnchor: 900_000,
+};
+const complete = (s) => lwk.payLockComplete(T, going, JSON.stringify(s));
+const done = complete(source);
+assert.strictEqual(new lwk.Transaction(done).txid().toString(), new lwk.Transaction(going).txid().toString());
+assert.ok(done.length > going.length);
+assert.throws(() => complete({ ...source, height: 900_007 }), /heights/);
+assert.throws(() => complete({ ...source, header: '00'.repeat(80) }), /merkle root/);
+assert.throws(() => complete({ ...source, payment: payment(TO, terms.price_sat, terms.floor) }), /price/);
 
 console.log('paylock: ok');
