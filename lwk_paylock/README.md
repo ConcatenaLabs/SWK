@@ -158,6 +158,18 @@ two fee assets. `cancels` may carry several cancels. `payment` (a Bitcoin
 transaction id) may stand in for `payment_hex` once the payment is broadcast:
 it is only a hint, to take the payment from the daemon's mempool.
 
+A wallet without nodes of its own also asks the service two things, neither of
+which changes anything there. `POST /check-lock` with `{"terms", "lock"}` answers
+what `paylock check-lock` does, and once the lock is mined `lock_tx`,
+`lock_anchor`, `anchor_hash` and `btc_tip`, so the wallet repeats by itself every
+check that takes no node. `POST /check-funding` with `{"txids"}` answers
+`{"ok", "refused"}`, what `paylock check-funding` does, for a seller choosing coins.
+The wallet takes the service's word for the rest (the certified child, the live
+tip, the ancestry), so it should ask more than one operator.
+
+The Sequentia node must be fully synced and hold four outgoing connections on a
+public network: with fewer it reports `chain_operational: false`, and no lock is payable.
+
 There is one job per lock, named by the lock. Every post for a lock merges into
 its job and never takes a place of its own: claims it lacks are added, and so
 are payments and cancels. So a client that posts the buyer's claims first, with

@@ -1469,7 +1469,14 @@ pub struct Intake {
     /// The Bitcoin daemon.
     pub btc: BtcChain,
     genesis: Mutex<Option<lwk_wollet::elements::BlockHash>>,
+    checks: std::sync::atomic::AtomicUsize,
 }
+
+/// How many `/check-lock` and `/check-funding` requests are worked at once: each may read
+/// up to [`crate::LOCK_ANCESTRY_BUDGET`] transactions.
+const MAX_CHECKS: usize = 4;
+/// The most transactions one `/check-funding` names.
+const MAX_FUNDING: usize = 50;
 
 impl Intake {
     /// Intake over these clients.
@@ -1478,6 +1485,7 @@ impl Intake {
             seq,
             btc,
             genesis: Mutex::new(None),
+            checks: Default::default(),
         }
     }
 
@@ -3739,6 +3747,72 @@ fn authorized(req: &http::Request, access: &Access) -> bool {
         .unwrap_or(false)
 }
 
+/// Runs one read-only check for a wallet without nodes, [`MAX_CHECKS`] at a time.
+fn check(intake: &Intake, body: &[u8], f: fn(&Intake, &Value) -> http::Answer) -> http::Answer {
+    use std::sync::atomic::Ordering::SeqCst;
+    let v: Value = match serde_json::from_slice(body) {
+        Ok(v) => v,
+        Err(e) => return (400, json!({"error": e.to_string()})),
+    };
+    struct Slot<'a>(&'a std::sync::atomic::AtomicUsize);
+    impl Drop for Slot<'_> {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, SeqCst);
+        }
+    }
+    let busy = intake.checks.fetch_add(1, SeqCst) >= MAX_CHECKS;
+    let _slot = Slot(&intake.checks);
+    if busy {
+        return (503, json!({"error": "the service is busy: try again"}));
+    }
+    f(intake, &v)
+}
+
+fn unanswered(e: Error) -> http::Answer {
+    let m = format!("a chain did not answer, try again: {}", e.0);
+    (503, json!({ "error": m }))
+}
+
+/// `POST /check-lock` `{terms, lock}`: [`crate::lock_report`].
+fn check_lock_route(intake: &Intake, v: &Value) -> http::Answer {
+    let terms = PayLockTerms::from_json(&v["terms"]).map_err(Error::from);
+    let lock = crate::outpoint(v["lock"].as_str().unwrap_or_default());
+    match (terms, lock) {
+        (Ok(t), Ok(l)) => match crate::lock_report(&intake.seq, &intake.btc, &t, &l, &[]) {
+            Ok(r) => (200, r),
+            Err(e) => unanswered(e),
+        },
+        (Err(e), _) | (_, Err(e)) => (400, json!({"error": e.0})),
+    }
+}
+
+/// `POST /check-funding` `{txids}`: the transactions a buyer would refuse a lock funded
+/// from, and why ([`SeqChain::funding_reason`]). A seller runs it before it locks.
+fn check_funding_route(intake: &Intake, v: &Value) -> http::Answer {
+    let ids: Vec<&str> = v["txids"]
+        .as_array()
+        .map(|a| a.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    if ids.is_empty() || ids.len() > MAX_FUNDING {
+        let m = format!("txids names 1 to {MAX_FUNDING} transactions");
+        return (400, json!({ "error": m }));
+    }
+    let mut refused = serde_json::Map::new();
+    for id in ids {
+        let Ok(txid) = id.parse() else {
+            return (400, json!({"error": "txids holds transaction ids"}));
+        };
+        match intake.seq.funding_reason(&intake.btc, &txid) {
+            Ok(Some(why)) => {
+                refused.insert(id.to_string(), json!(why));
+            }
+            Ok(None) => {}
+            Err(e) => return unanswered(e),
+        }
+    }
+    (200, json!({"ok": refused.is_empty(), "refused": refused}))
+}
+
 /// Answers one request, read whole by [`http::serve`] (which bounds its size and time).
 /// A post's checks against the chains run outside the store's lock, so no read waits
 /// on them.
@@ -3804,6 +3878,8 @@ fn handle(
                 Err(e) => refused(e),
             }
         }
+        ("POST", "/check-lock") => check(intake, &req.body, check_lock_route),
+        ("POST", "/check-funding") => check(intake, &req.body, check_funding_route),
         ("GET", "/jobs") => {
             let list: Vec<Value> = lock(store)
                 .jobs

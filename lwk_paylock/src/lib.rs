@@ -26,8 +26,8 @@ use std::time::Instant;
 
 use lwk_wollet::bitcoin;
 use lwk_wollet::btc::paylock::{
-    self, attach_proof, fee_pot_vout, hex_decode, hex_encode, payment_state, FeeSource,
-    PayLockTerms, PaymentProof, PaymentState, ProofSource,
+    self, attach_proof, check_lock, fee_pot_vout, hex_decode, hex_encode, payment_state, FeeSource,
+    LockFacts, PayLockTerms, PaymentProof, PaymentState, ProofSource,
 };
 use lwk_wollet::elements::encode::{deserialize, serialize};
 use lwk_wollet::elements::{confidential, AssetId, OutPoint, Transaction, TxOut, Txid};
@@ -651,10 +651,14 @@ pub fn lock_block_reasons(
     if tip["anchorstatus"].as_str() != Some("standing")
         || tip["chain_operational"].as_bool() != Some(true)
     {
-        why.push(
+        // An operator's fault, and the one a new node shows: name it.
+        why.push(if tip["peers_synced"].as_bool() == Some(false) {
+            "the Sequentia node is still syncing or has too few outgoing connections to vouch for its view (a public network needs 4)"
+                .into()
+        } else {
             "the Sequentia chain is not live in this node's view (stalled, out of sync, or its anchor not standing)"
-                .into(),
-        );
+                .into()
+        });
     }
     match (block["anchorhash"].as_str(), btc_hash) {
         (Some(a), Some(b)) if a == b => {}
@@ -2305,6 +2309,65 @@ impl FeeRoute {
     }
 }
 
+/// Everything a buyer checks before it pays against a lock (section 8.2, step 3), as
+/// `{payable, reasons, fee_routes}` and, once the lock is mined, `lock_tx`, `lock_anchor`,
+/// `anchor_hash` and `btc_tip`: what a wallet without nodes needs to repeat for itself the
+/// checks that take no node. `coins` are the buyer's own, for the claim's fee.
+pub fn lock_report(
+    seq: &SeqChain,
+    btc: &BtcChain,
+    terms: &PayLockTerms,
+    lock: &OutPoint,
+    coins: &[OutPoint],
+) -> Result<Value, Error> {
+    let mut reasons = vec![];
+    if !activation(seq)? {
+        reasons.push(
+            "this node does not put its next block under the payment lock's rule".to_string(),
+        );
+    }
+    let Some((tx, TxStatus::Mined(h))) = seq.tx(&lock.txid)? else {
+        reasons
+            .push("the lock is not in a block of the active chain: wait until it is mined".into());
+        return Ok(json!({"payable": false, "reasons": reasons, "fee_routes": []}));
+    };
+    let (block, btc_tip) = (seq.at(h)?, btc.tip()?);
+    reasons.extend(check_lock(
+        terms,
+        &LockFacts {
+            lock_tx: &tx,
+            vout: lock.vout,
+            lock_anchor: block.anchor_height,
+            btc_tip,
+        },
+    ));
+    reasons.extend(seq.lock_reasons(btc, &lock.txid)?);
+    // The claim must be able to pay its fee in an asset producers accept, or it is never
+    // mined and the seller refunds (section 8.1).
+    let routes = fee_routes(seq, terms, &tx, lock.vout, coins);
+    if !routes.iter().any(|r| r.usable) {
+        reasons.push(format!(
+            "the claim cannot pay its fee in an asset block producers accept ({}); \
+             it would never be mined and the seller would refund. Pay only with a fee \
+             pot in the lock or a coin of your own in an accepted asset (--fee-coin)",
+            routes
+                .iter()
+                .filter_map(|r| r.why_not.clone())
+                .collect::<Vec<_>>()
+                .join("; ")
+        ));
+    }
+    Ok(json!({
+        "payable": reasons.is_empty(),
+        "reasons": reasons,
+        "fee_routes": routes.iter().map(FeeRoute::to_json).collect::<Vec<_>>(),
+        "lock_tx": hex_encode(&serialize(&tx)),
+        "lock_anchor": block.anchor_height,
+        "anchor_hash": hex_encode(&block.anchor_hash.iter().rev().copied().collect::<Vec<_>>()),
+        "btc_tip": btc_tip,
+    }))
+}
+
 /// Every way the claim on `lock_tx`'s output `lock_vout` can pay its fee: the locked
 /// asset, the terms' fee pot, and each coin in `coins` (the buyer's own). A route is
 /// usable only when its source is there, unspent and in the clear, and the node accepts
@@ -2590,6 +2653,11 @@ mod tests {
         ] {
             assert_eq!(n(&block, Some(&child), &with(&tip, k, x), Some("bb")), 1);
         }
+        // A node with too few connections is named as the cause.
+        let lonely = json!({"unresolvedconflict": false, "anchorstatus": "standing",
+            "chain_operational": false, "peers_synced": false});
+        let why = lock_block_reasons(&block, Some(&child), &lonely, Some("bb"));
+        assert!(why.len() == 1 && why[0].contains("connections"), "{why:?}");
         // The anchor is not on the buyer's Bitcoin chain, or above its tip.
         assert_eq!(n(&block, Some(&child), &tip, Some("ee")), 1);
         assert_eq!(n(&block, Some(&child), &tip, None), 1);

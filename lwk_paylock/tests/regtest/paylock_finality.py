@@ -286,6 +286,17 @@ class PayLockFinality(HappyPath):
         assert child["posstatus"] in ("certified", "final"), child
         self.log.info("payable once block %d is %s", h + 1, child["posstatus"])
 
+        # What a wallet without nodes asks the service: the same answer, and the lock to check itself.
+        v = self.http("POST", "/check-lock", {"terms": s["terms"], "lock": s["lock"]})
+        assert v["payable"] and not v["reasons"], v
+        assert_equal(self.node.decoderawtransaction(v["lock_tx"])["txid"], s["txid"])
+        assert_equal(self.btc().getblockhash(v["lock_anchor"]), v["anchor_hash"])
+        other = dict(s["terms"], atoms=s["terms"]["atoms"] + 1)
+        assert not self.http("POST", "/check-lock", {"terms": other, "lock": s["lock"]})["payable"]
+        assert "error" in self.http("POST", "/check-lock", {"terms": s["terms"], "lock": "x"})
+        assert_equal(self.http("POST", "/check-funding", {"txids": [s["txid"]]}), {"ok": True, "refused": {}})
+        assert "error" in self.http("POST", "/check-funding", {"txids": []})
+
         r = self.check_payment(s, self.payment(s, 0))
         assert not r["ok"] and "nLockTime" in r["reason"], r
         self.buy(s)

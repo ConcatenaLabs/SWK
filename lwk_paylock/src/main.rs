@@ -53,13 +53,12 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use lwk_paylock::{
-    activation, complete_claim, fee_routes, outpoint, service, BtcChain, Completion, Error, Rpc,
-    SeqChain, TxStatus,
+    activation, complete_claim, lock_report, outpoint, service, BtcChain, Completion, Error, Rpc,
+    SeqChain,
 };
 use lwk_wollet::bitcoin;
 use lwk_wollet::btc::paylock::{
-    self, check_lock, fee_of, fee_pot_vout, hex_decode, hex_encode, FeePlan, FeePot, FeeSource,
-    LockFacts, PayLockTerms,
+    self, fee_of, fee_pot_vout, hex_decode, hex_encode, FeePlan, FeePot, FeeSource, PayLockTerms,
 };
 use lwk_wollet::elements::encode::{deserialize, serialize};
 use lwk_wollet::elements::secp256k1_zkp::{SecretKey, XOnlyPublicKey};
@@ -344,49 +343,14 @@ fn run(cmd: &str, a: &Args) -> Result<Value, Error> {
             Ok(json!({"ok": refused.is_empty(), "refused": refused}))
         }
         "check-lock" => {
-            let t = terms_of(a)?;
-            let lock = outpoint(arg(a, "lock")?)?;
             let (seq, btc) = (seq()?, btc()?);
-            let mut reasons = vec![];
-            let mut routes: Vec<Value> = vec![];
-            if !activation(&seq)? {
-                reasons.push(
-                    "this node does not put its next block under the payment lock's rule"
-                        .to_string(),
-                );
-            }
-            match seq.tx(&lock.txid)? {
-                Some((tx, TxStatus::Mined(h))) => {
-                    let facts = LockFacts {
-                        lock_tx: &tx,
-                        vout: lock.vout,
-                        lock_anchor: seq.at(h)?.anchor_height,
-                        btc_tip: btc.tip()?,
-                    };
-                    reasons.extend(check_lock(&t, &facts));
-                    reasons.extend(seq.lock_reasons(&btc, &lock.txid)?);
-                    // The claim must be able to pay its fee in an asset producers accept,
-                    // or it is never mined and the seller refunds (section 8.1).
-                    let coins = coins_of(a)?;
-                    let r = fee_routes(&seq, &t, &tx, lock.vout, &coins);
-                    if !r.iter().any(|r| r.usable) {
-                        reasons.push(format!(
-                            "the claim cannot pay its fee in an asset block producers accept ({}); \
-                             it would never be mined and the seller would refund. Pay only with a fee \
-                             pot in the lock or a coin of your own in an accepted asset (--fee-coin)",
-                            r.iter()
-                                .filter_map(|r| r.why_not.clone())
-                                .collect::<Vec<_>>()
-                                .join("; ")
-                        ));
-                    }
-                    routes = r.iter().map(|r| r.to_json()).collect();
-                }
-                _ => reasons.push(
-                    "the lock is not in a block of the active chain: wait until it is mined".into(),
-                ),
-            }
-            Ok(json!({"payable": reasons.is_empty(), "reasons": reasons, "fee_routes": routes}))
+            lock_report(
+                &seq,
+                &btc,
+                &terms_of(a)?,
+                &outpoint(arg(a, "lock")?)?,
+                &coins_of(a)?,
+            )
         }
         "sign-claim" => {
             let t = terms_of(a)?;

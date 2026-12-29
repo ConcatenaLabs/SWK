@@ -1589,6 +1589,59 @@ pub enum PaymentState {
     Late(u32),
 }
 
+/// The seller's spend of a payment to its receiving script, signed: `sat` less `fee` to
+/// `to`. The script takes only a confirmed payment, through a relative time lock of one
+/// block (section 8.3), so a wallet's ordinary sends cannot spend it: a seller moves it to
+/// an ordinary address with this.
+pub fn sign_collect(
+    terms: &PayLockTerms,
+    payment: bitcoin::OutPoint,
+    sat: u64,
+    to: bitcoin::ScriptBuf,
+    fee: u64,
+    receive_key: &bitcoin::secp256k1::SecretKey,
+) -> Result<bitcoin::Transaction, Error> {
+    use bitcoin::sighash::{EcdsaSighashType, SighashCache};
+    let secp = bitcoin::secp256k1::Secp256k1::new();
+    let key = bitcoin::PublicKey::new(receive_key.public_key(&secp));
+    if key != terms.receive_key {
+        return Err(Error::Generic(
+            "the key is not the terms' receiving key".into(),
+        ));
+    }
+    let left = sat
+        .checked_sub(fee)
+        .filter(|v| *v >= to.minimal_non_dust().to_sat())
+        .ok_or_else(|| Error::Generic("the payment does not cover the fee".into()))?;
+    let mut tx = bitcoin::Transaction {
+        version: bitcoin::transaction::Version::TWO,
+        lock_time: bitcoin::absolute::LockTime::ZERO,
+        input: vec![bitcoin::TxIn {
+            previous_output: payment,
+            sequence: bitcoin::Sequence(1),
+            ..Default::default()
+        }],
+        output: vec![bitcoin::TxOut {
+            value: bitcoin::Amount::from_sat(left),
+            script_pubkey: to,
+        }],
+    };
+    let script = terms.receive_witness_script();
+    let hash = SighashCache::new(&tx)
+        .p2wsh_signature_hash(
+            0,
+            &script,
+            bitcoin::Amount::from_sat(sat),
+            EcdsaSighashType::All,
+        )
+        .map_err(|e| Error::Generic(e.to_string()))?;
+    let msg = bitcoin::secp256k1::Message::from(hash);
+    let sig = bitcoin::ecdsa::Signature::sighash_all(secp.sign_ecdsa(&msg, receive_key));
+    tx.input[0].witness.push(sig.to_vec());
+    tx.input[0].witness.push(script.as_bytes());
+    Ok(tx)
+}
+
 /// Classifies a mined payment's height against the terms.
 pub fn payment_state(terms: &PayLockTerms, mined_at: Option<u32>) -> PaymentState {
     match mined_at {
@@ -2039,6 +2092,40 @@ mod tests {
         );
         let over = FeePlan { fee: 9_001, ..plan };
         assert!(lock_spend(&t, lock, to, &over, CLAIM_SEQUENCE).is_err());
+    }
+
+    /// The seller's coin moves with the sequence and the signature its script asks for.
+    #[test]
+    fn a_seller_collects_its_payment() {
+        use bitcoin::sighash::{EcdsaSighashType, SighashCache};
+        let t = terms();
+        let sk = |b| bitcoin::secp256k1::SecretKey::from_slice(&[b; 32]).unwrap();
+        let to = bitcoin::ScriptBuf::from(hex_decode(&format!("0014{}", "55".repeat(20))).unwrap());
+        let coin = bitcoin::OutPoint::null();
+        let tx = sign_collect(&t, coin, 1_230_000, to.clone(), 500, &sk(3)).unwrap();
+        assert_eq!(tx.input[0].sequence, bitcoin::Sequence(1));
+        assert_eq!(tx.version, bitcoin::transaction::Version::TWO);
+        assert_eq!(tx.output[0].value.to_sat(), 1_229_500);
+        let w = &tx.input[0].witness;
+        let script = bitcoin::ScriptBuf::from(w.nth(1).unwrap().to_vec());
+        assert_eq!(script.to_p2wsh(), t.receive_script_pubkey());
+        let hash = SighashCache::new(&tx)
+            .p2wsh_signature_hash(
+                0,
+                &script,
+                bitcoin::Amount::from_sat(1_230_000),
+                EcdsaSighashType::All,
+            )
+            .unwrap();
+        let sig = bitcoin::ecdsa::Signature::from_slice(w.nth(0).unwrap()).unwrap();
+        let secp = bitcoin::secp256k1::Secp256k1::new();
+        secp.verify_ecdsa(&hash.into(), &sig.signature, &t.receive_key.inner)
+            .unwrap();
+        assert!(sign_collect(&t, coin, 1_230_000, to.clone(), 500, &sk(4)).is_err());
+        assert!(
+            sign_collect(&t, coin, 700, to, 500, &sk(3)).is_err(),
+            "dust"
+        );
     }
 
     #[test]
