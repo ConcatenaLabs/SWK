@@ -1990,6 +1990,43 @@ impl BtcChain {
         }
     }
 
+    /// The outputs a transaction spends, in order, from the chain or the mempool; `None` when
+    /// the daemon does not have one of them unspent in a block, nor its parent in the mempool.
+    pub fn prevouts(
+        &self,
+        tx: &bitcoin::Transaction,
+    ) -> Result<Option<Vec<bitcoin::TxOut>>, Error> {
+        let mut outs = vec![];
+        for i in &tx.input {
+            let (id, vout) = (i.previous_output.txid.to_string(), i.previous_output.vout);
+            // Without the mempool: the payment itself, once there, spends them.
+            let v = self.rpc.call("gettxout", json!([id, vout, false]))?;
+            let coin = v
+                .get("value")
+                .and_then(Value::as_f64)
+                .zip(v.pointer("/scriptPubKey/hex").and_then(Value::as_str));
+            outs.push(match coin {
+                Some((value, spk)) => bitcoin::TxOut {
+                    value: bitcoin::Amount::from_sat((value * 1e8).round() as u64),
+                    script_pubkey: bitcoin::ScriptBuf::from(hex_decode(spk)?),
+                },
+                None => {
+                    let Some(hex) = self.mempool_tx(&id)? else {
+                        return Ok(None);
+                    };
+                    let parent: bitcoin::Transaction =
+                        bitcoin::consensus::encode::deserialize(&hex_decode(&hex)?)
+                            .map_err(|e| Error(format!("a mempool transaction: {e}")))?;
+                    let Some(o) = parent.output.get(vout as usize) else {
+                        return Ok(None);
+                    };
+                    o.clone()
+                }
+            });
+        }
+        Ok(Some(outs))
+    }
+
     /// What the daemon would do with a transaction now, without relaying it
     /// (`testmempoolaccept`): it checks every signature and, against a transaction it
     /// pools that spends the same coins, the replacement rules. With no fee ceiling
@@ -2028,6 +2065,12 @@ pub enum Accept {
 }
 
 impl Accept {
+    /// Whether a refusal says only that the transaction's lock time is ahead of the chain.
+    /// The daemon says so before it looks at anything else.
+    pub fn not_final(reason: &str) -> bool {
+        reason.contains("non-final")
+    }
+
     /// Whether a refusal is the transaction's own signatures or scripts failing: no later
     /// state of the chain makes it valid.
     pub fn scripts_fail(reason: &str) -> bool {

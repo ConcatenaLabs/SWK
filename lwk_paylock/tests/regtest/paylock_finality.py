@@ -14,6 +14,8 @@ time in separate processes with their own --tmpdir and --portseed:
            unburied, and is once it is buried;
   reorg    Bitcoin replaces the payment's block and the payment is double-spent: the mined
            claim leaves the chain, cannot be sent again, and the job ends cancelled;
+  cancel   the payment does not confirm: Bitcoin takes its cancel from nobody before two
+           blocks below the deadline, then the service's replaces it and is mined;
   refund   nobody pays: the seller's refund is refused before its 60 blocks and mined after.
 
 Run from anywhere:
@@ -43,7 +45,7 @@ from test_framework.messages import COutPoint, CTransaction, CTxIn, CTxOut, CTxO
 from test_framework.script import CScript, OP_TRUE  # noqa: E402
 from test_framework.util import assert_equal, get_auth_cookie, p2p_port, rpc_port  # noqa: E402
 
-CASES = os.environ.get("PAYLOCK_CASES", "path,reorg,refund").split(",")
+CASES = os.environ.get("PAYLOCK_CASES", "path,reorg,cancel,refund").split(",")
 COIN = 100_000_000
 FEE = 100_000
 ATOMS = 1_000_000_000
@@ -249,9 +251,12 @@ class PayLockFinality(HappyPath):
         values = [int(self.buyer.gettransaction(i["txid"], True, True)["decoded"]["vout"][i["vout"]]["value"] * COIN)
                   for i in d["vin"]]
         spk = self.buyer.getaddressinfo(self.buyer.getnewaddress())["scriptPubKey"]
-        cancel = self.pl("cancel", "--payment-hex", s["pay_hex"], "--values", ",".join(map(str, values)), "--to", spk,
-                         "--fee", 50_000)
-        s["cancel_hex"] = self.buyer.signrawtransactionwithwallet(cancel["hex"])["hex"]
+        def back(deadline):
+            c = self.pl("cancel", "--payment-hex", s["pay_hex"], "--values", ",".join(map(str, values)), "--to", spk,
+                        "--fee", 50_000, "--deadline", deadline)
+            return self.buyer.signrawtransactionwithwallet(c["hex"])["hex"]
+        s["cancel_hex"] = back(s["terms"]["deadline"])
+        s["double_hex"] = back(2)    # the buyer's own double-spend, good at any height
         r = self.http("POST", "/jobs", {"terms": s["terms"], "lock": s["lock"], "claims": s["claims"],
                                         "payment_hex": s["pay_hex"], "cancel": s["cancel_hex"]})
         assert "id" in r, r
@@ -329,10 +334,10 @@ class PayLockFinality(HappyPath):
         self.wait_until(lambda: self.mined_claim(s), timeout=60)
         claim = self.mined_claim(s)
         raw = self.node.getrawtransaction(claim)
-        # Bitcoin replaces the payment's block; the buyer's cancel is mined in its place.
+        # Bitcoin replaces the payment's block; the buyer's double-spend is mined in its place.
         self.btc().invalidateblock(block)
         self.wait_until(lambda: s["pay"] in self.btc().getrawmempool(), timeout=20)
-        self.btc().sendrawtransaction(s["cancel_hex"])
+        self.btc().sendrawtransaction(s["double_hex"])
         self.advance(3)
         self.wait_until(lambda: not self.mined_claim(s), timeout=90)
         self.wait_job(s, "cancelled")
@@ -344,6 +349,36 @@ class PayLockFinality(HappyPath):
             self.log.info("the claim is refused: %s", e.error["message"])
             assert "btcpay-not-in-anchor-chain" in e.error["message"], e.error
         assert self.mined_claim(s) is None
+
+    def case_cancel(self):
+        s = self.lock("cancel")
+        self.buy(s)
+        b, d = self.btc(), s["terms"]["deadline"]
+        # The service checked it at hand-over, though Bitcoin does not judge it yet.
+        j = self.http("GET", "/jobs/" + s["job"])
+        assert_equal((j["cancels"], j["pending_cancels"], j["cancel_sent"]), (1, 0, False))
+        cancel = b.decoderawtransaction(s["cancel_hex"])
+        assert_equal(cancel["locktime"], d - 2)
+
+        def early():
+            try:
+                return b.sendrawtransaction(s["cancel_hex"], 0)
+            except JSONRPCException as e:
+                return e.error["message"]
+        addr = self.buyer.getnewaddress()
+        assert_equal(early(), "non-final")
+        while b.getblockcount() < d - 3:
+            b.generateblock(addr, [])
+        time.sleep(2)
+        assert_equal(early(), "non-final")
+        assert s["pay"] in b.getrawmempool()
+        self.log.info("at tip D - 3 the cancel is refused by Bitcoin, whoever sends it: non-final")
+        b.generateblock(addr, [])
+        self.wait_until(lambda: cancel["txid"] in b.getrawmempool(), timeout=30)
+        assert s["pay"] not in b.getrawmempool()
+        b.generateblock(addr, [cancel["txid"]])
+        self.wait_job(s, "cancelled")
+        self.log.info("the service's cancel replaced the payment at D - 2 and is mined at D - 1")
 
     def case_refund(self):
         s = self.lock("refund")

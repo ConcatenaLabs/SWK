@@ -18,7 +18,7 @@
 //!                    [--fee-pot | --fee-coin TXID:VOUT [--change SPK] [--wallet-signed HEX,...]]
 //! paylock complete   --terms T --lock TXID:VOUT --claim HEX --payment TXID [--send]
 //! paylock check-payment --terms T --payment-hex HEX
-//! paylock cancel     --payment-hex HEX --values V,V --to SPK [--fee SAT]
+//! paylock cancel     --payment-hex HEX --values V,V --to SPK --deadline D [--fee SAT]
 //! paylock sign-refund --terms T --lock TXID:VOUT --key-file F --to SPK --fee N [--send] [--despite-payment]
 //!                    [--fee-pot | --fee-coin TXID:VOUT [--change SPK] [--wallet-signed HEX]]
 //! paylock serve      --data DIR --listen HOST:PORT [--interval SECS] [--token-file F] [--max-jobs N]
@@ -547,7 +547,7 @@ fn run(cmd: &str, a: &Args) -> Result<Value, Error> {
                 Some(_) => num(a, "fee")?,
                 None => floor,
             };
-            let tx = paylock::cancel_template(&pay, &values, to, fee)?;
+            let tx = paylock::cancel_template(&pay, &values, to, fee, num(a, "deadline")? as u32)?;
             Ok(json!({
                 "hex": hex_encode(&bitcoin::consensus::encode::serialize(&tx)),
                 "txid": tx.compute_txid().to_string(),

@@ -183,7 +183,7 @@ pub struct Cancel {
     /// Its fee in satoshis, as the daemon reported it (0 while it cannot be checked).
     pub fee: u64,
     /// Whether the daemon vouched for this very copy, witness included: it accepted it,
-    /// or holds it in its mempool. A cancel already mined is kept unvouched: the daemon
+    /// or holds it in its mempool; or, before its lock time, its signatures were checked here. A cancel already mined is kept unvouched: the daemon
     /// answers for its id, not its witness.
     pub vouched: bool,
     /// For a cancel not checked yet, the client that handed it over.
@@ -1551,7 +1551,8 @@ pub enum CancelCheck {
     /// The daemon pools the same transaction with another witness: keep the daemon's copy.
     PooledCopy,
     /// The daemon does not know the coins it spends (the payment's parent is not
-    /// broadcast yet, say): it cannot say. Kept, and checked again until it can. A
+    /// broadcast yet, say), or the cancel's lock time is ahead and its scripts are not of
+    /// the kinds checked here: it cannot say. Kept, and checked again until it can. A
     /// missing coin is never read as a confirmed spend.
     Unknown(String),
     /// Refused: its signatures fail, or the daemon will not take it as it stands.
@@ -1584,11 +1585,50 @@ pub fn judge_cancel(a: &Accept) -> CancelCheck {
         Accept::Refused(r) if Accept::scripts_fail(r) => {
             CancelCheck::Invalid(format!("the cancel's signatures do not verify: {r}"))
         }
-        Accept::Refused(r) if Accept::coins_missing(r) => CancelCheck::Unknown(r.clone()),
+        Accept::Refused(r) if Accept::coins_missing(r) || Accept::not_final(r) => {
+            CancelCheck::Unknown(r.clone())
+        }
         Accept::Refused(r) => CancelCheck::Invalid(format!(
             "the Bitcoin daemon does not accept the cancel: {r}; a cancel must be valid as it stands and pay enough to replace the payment"
         )),
     }
+}
+
+/// [`judge_cancel`] of the daemon's answer on `cancel`, a spend of the coins of the payment
+/// `payment_hex`. The daemon does not look at a cancel until its lock time, two blocks
+/// before `deadline`: until then its signatures and fee are checked here
+/// ([`paylock::check_early_cancel`]), over the outputs the daemon says it spends. What
+/// cannot be told yet is [`CancelCheck::Unknown`], and is asked again until it can.
+fn check_cancel(
+    btc: &BtcChain,
+    cancel: &str,
+    payment_hex: &str,
+    deadline: u32,
+) -> Result<(CancelCheck, Accept), Error> {
+    let a = btc.test_accept(cancel)?;
+    let r = match &a {
+        Accept::Refused(r) if Accept::not_final(r) => r.clone(),
+        _ => return Ok((judge_cancel(&a), a)),
+    };
+    let tx = btc_tx(cancel, "cancel")?;
+    let unknown = |a| Ok((CancelCheck::Unknown(r), a));
+    if payment_hex.is_empty() {
+        return unknown(a);
+    }
+    let payment = btc_tx(payment_hex, "signed payment")?;
+    let Some(outs) = btc.prevouts(&tx)? else {
+        return unknown(a);
+    };
+    let checked = match paylock::check_early_cancel(&tx, &outs, &payment, deadline) {
+        Ok(Some(fee)) => CancelCheck::Valid {
+            fee: Some(fee),
+            vouched: true,
+            note: None,
+        },
+        Ok(None) => return unknown(a),
+        Err(e) => CancelCheck::Invalid(e.to_string()),
+    };
+    Ok((checked, a))
 }
 
 /// What the Bitcoin daemon's answer on a signed payment (`testmempoolaccept`) makes of it.
@@ -1818,7 +1858,12 @@ pub fn check_intake(
                 "the cancel is the payment itself".into(),
             )));
         }
-        match judge_cancel(&intake.btc.test_accept(&c.hex).map_err(down)?) {
+        let deadline = job.terms.deadline;
+        let payment = job.payment_for(&spent).expect("placed").hex.clone();
+        match check_cancel(&intake.btc, &c.hex, &payment, deadline)
+            .map_err(down)?
+            .0
+        {
             CancelCheck::Valid { fee, vouched, note } => {
                 c.vouched = vouched;
                 c.fee = match fee {
@@ -1848,7 +1893,7 @@ pub fn check_intake(
             }
             CancelCheck::Unknown(r) => {
                 notes.push(format!(
-                    "the cancel {} is kept unchecked: the Bitcoin daemon does not know the coins it spends yet ({r}); it is checked again until it does, and sent two blocks before the deadline",
+                    "the cancel {} is kept unchecked: the Bitcoin daemon cannot say yet ({r}); it is checked again until it does, and sent two blocks before the deadline",
                     c.txid
                 ));
                 c.by = client.clone();
@@ -1928,8 +1973,8 @@ fn recheck_payments(btc: &BtcChain, job: &mut Job) -> Result<(), Error> {
             continue;
         }
         for c in p.pending.clone() {
-            let a = btc.test_accept(&c.hex)?;
-            match judge_cancel(&a) {
+            let (check, a) = check_cancel(btc, &c.hex, &p.hex, terms.deadline)?;
+            match check {
                 CancelCheck::Valid { fee, vouched, .. } => {
                     let fee = match fee {
                         Some(f) => f,
@@ -1952,7 +1997,7 @@ fn recheck_payments(btc: &BtcChain, job: &mut Job) -> Result<(), Error> {
                         p.keep_cancel(k);
                     }
                 }
-                CancelCheck::Invalid(m) if matches!(&a, Accept::Refused(r) if Accept::scripts_fail(r)) =>
+                CancelCheck::Invalid(m) if matches!(&a, Accept::Refused(r) if Accept::scripts_fail(r) || Accept::not_final(r)) =>
                 {
                     p.pending.retain(|x| x.wtxid != c.wtxid);
                     note = Some(format!("an unchecked cancel was dropped: {m}"));

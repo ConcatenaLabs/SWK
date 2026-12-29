@@ -284,6 +284,11 @@ and refuses what fails, whoever posts it:
   that the daemon will not take as it stands (too low a fee to replace the
   payment, say), is refused, and so is one of coins no payment held spends. The
   answer's `notes` say what was kept and how;
+- a cancel is locked at height `D - 2` (`cancel_template`), so Bitcoin takes it from
+  nobody, the seller included, while the payment still has time. The Bitcoin daemon
+  does not look at it before that height either: until then the service checks its
+  signatures and its fee itself, for P2WPKH and P2TR key-spend coins the daemon
+  knows, and keeps any other unchecked, as above;
 - a cancel is known by its witness id, not its transaction id alone, which does
   not cover the witness. A copy of the buyer's cancel with another witness is
   held as a copy of its own beside the buyer's, never in its place: while

@@ -1026,7 +1026,7 @@ fn every_answer_of_the_daemon_is_judged() {
         (refused("min relay fee not met, 100 < 141"), "invalid", "kept"),
         (refused("mempool min fee not met"), "invalid", "kept"),
         (refused("dust"), "invalid", "kept"),
-        (refused("non-final"), "invalid", "kept"),
+        (refused("non-final"), "unknown", "kept"),
     ];
     for (a, c, p) in cases {
         let got_c = match judge_cancel(&a) {
@@ -2844,4 +2844,95 @@ fn a_payment_of_many_coins_costs_each_job_no_more() {
         .values()
         .all(|j| j.payments.len() == 1 && j.payments[0].coins.len() == 300));
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A cancel whose lock time is ahead of the chain, which the daemon answers `non-final`: its
+/// signature and fee are checked by the service itself, over the coin the daemon says it
+/// spends. One it cannot check yet is kept unchecked; one badly signed is refused.
+#[test]
+fn a_cancel_is_checked_before_its_lock_time() {
+    use bitcoin::sighash::{EcdsaSighashType, SighashCache};
+    let t = terms(1_000, 1_006);
+    let ltx = lock_tx(&t);
+    let lock = OutPoint::new(ltx.txid(), 0);
+    let sk = bitcoin::secp256k1::SecretKey::from_slice(&[7; 32]).unwrap();
+    let secp = bitcoin::secp256k1::Secp256k1::new();
+    let pk = bitcoin::CompressedPublicKey(sk.public_key(&secp));
+    let spk = bitcoin::ScriptBuf::new_p2wpkh(&pk.wpubkey_hash());
+    let sign = |tx: &mut bitcoin::Transaction| {
+        let h = SighashCache::new(tx.clone())
+            .p2wpkh_signature_hash(
+                0,
+                &spk,
+                bitcoin::Amount::from_sat(100_000),
+                EcdsaSighashType::All,
+            )
+            .unwrap();
+        let m = bitcoin::secp256k1::Message::from_digest(h.to_byte_array());
+        let sig = bitcoin::ecdsa::Signature::sighash_all(secp.sign_ecdsa(&m, &sk));
+        tx.input[0].witness = bitcoin::Witness::p2wpkh(&sig, &pk.0);
+    };
+    let (mut pay, mut cancel) = payment_for(&t, 42, 1_000);
+    cancel.lock_time = paylock::cancel_lock_time(t.deadline).unwrap();
+    sign(&mut pay);
+    sign(&mut cancel);
+    let coin_known = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let daemon = |known: Arc<std::sync::atomic::AtomicBool>| {
+        let (spk, pay_id) = (hex_encode(spk.as_bytes()), pay.compute_txid().to_string());
+        fake_node(Box::new(move |m, p| match m {
+            "testmempoolaccept" => {
+                let tx: bitcoin::Transaction = bitcoin::consensus::encode::deserialize(
+                    &paylock::hex_decode(p[0][0].as_str().unwrap()).unwrap(),
+                )
+                .unwrap();
+                Ok(if tx.compute_txid().to_string() == pay_id {
+                    json!([{"allowed": false, "reject-reason": "txn-already-in-mempool"}])
+                } else {
+                    json!([{"allowed": false, "reject-reason": "non-final"}])
+                })
+            }
+            "gettxout" if known.load(std::sync::atomic::Ordering::SeqCst) => {
+                Ok(json!({"value": 0.001, "scriptPubKey": {"hex": spk}}))
+            }
+            "gettxout" => Ok(Value::Null),
+            "getrawtransaction" => Err((-5, "No such mempool transaction".into())),
+            _ => Err((-32601, "no such method".into())),
+        }))
+    };
+    let post = |name: &str, c: &bitcoin::Transaction, known: bool| {
+        coin_known.store(known, std::sync::atomic::Ordering::SeqCst);
+        let locks: Locks = Default::default();
+        locks
+            .lock()
+            .unwrap()
+            .insert(lock.txid.to_string(), ltx.clone());
+        let intake = intake_with(&daemon(coin_known.clone()), locks);
+        let mut st = Store::open(&tmpdir(name)).unwrap();
+        let mut v = request_for(&t, lock, &pay.compute_txid().to_string(), Some(btc_hex(c)));
+        v["payment_hex"] = json!(btc_hex(&pay));
+        post_job(&mut st, &intake, &v).map(|(id, _)| {
+            let p = &st.jobs[&id].payments[0];
+            (
+                p.cancels
+                    .iter()
+                    .map(|c| (c.vouched, c.fee))
+                    .collect::<Vec<_>>(),
+                p.pending.len(),
+            )
+        })
+    };
+    assert_eq!(
+        post("early", &cancel, true).unwrap(),
+        (vec![(true, 10_000)], 0)
+    );
+    assert_eq!(post("earlyunknown", &cancel, false).unwrap(), (vec![], 1));
+    let mut forged = cancel.clone();
+    forged.output[0].value = bitcoin::Amount::from_sat(89_999);
+    let e = post("earlyforged", &forged, true).unwrap_err();
+    assert!(e.contains("does not verify"), "{e}");
+    let mut late = cancel.clone();
+    late.lock_time = bitcoin::absolute::LockTime::from_consensus(t.deadline);
+    sign(&mut late);
+    let e = post("earlylate", &late, true).unwrap_err();
+    assert!(e.contains("past two blocks"), "{e}");
 }
