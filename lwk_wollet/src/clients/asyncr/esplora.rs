@@ -78,10 +78,9 @@ pub struct EsploraClient {
     /// the token provider is `TokenProvider::Blockstream`
     token: Mutex<Option<String>>,
 
-    /// The builder's timeout in seconds. Natively the client applies it to every request; in a
-    /// browser, where the client has none, each request is given it (or
-    /// [`DEFAULT_WASM_REQUEST_TIMEOUT_SECS`]) on its own ([`Self::bounded`]).
-    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    /// The builder's timeout in seconds. Natively the client applies it to every request when
+    /// set; in wasm, where the client has none, each request is given it (or
+    /// [`DEFAULT_WASM_REQUEST_TIMEOUT_SECS`]) across waiting for headers and streaming the body.
     timeout: Option<u8>,
 }
 
@@ -1199,28 +1198,39 @@ impl EsploraClient {
 
     const MAX_HTTP_RETRIES: u32 = 6;
 
-    /// A request bounded in time. Natively the client's own timeout (the builder's, when it sets
-    /// one) applies and this changes nothing. In a browser the client has no timeout of its own,
-    /// and a fetch has none either: a server that never finishes its answer would hold the
-    /// request for ever. So each request is given the builder's timeout, or
-    /// [`DEFAULT_WASM_REQUEST_TIMEOUT_SECS`]; past it the fetch is aborted and the request fails
-    /// with a timeout error. The bound covers reading the answer as well as waiting for it.
-    fn bounded(&self, builder: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+    /// The time bound on one request, when one applies: natively the builder's `timeout` (none
+    /// when unset); in wasm the builder's `timeout`, or [`DEFAULT_WASM_REQUEST_TIMEOUT_SECS`].
+    fn request_timeout(&self) -> Option<std::time::Duration> {
         #[cfg(target_arch = "wasm32")]
         {
             let secs = self
                 .timeout
                 .map(u64::from)
                 .unwrap_or(DEFAULT_WASM_REQUEST_TIMEOUT_SECS);
-            builder.timeout(std::time::Duration::from_secs(secs))
+            Some(std::time::Duration::from_secs(secs))
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
-            builder
+            self.timeout
+                .map(|secs| std::time::Duration::from_secs(u64::from(secs)))
         }
     }
 
-    async fn get_with_retry(&self, url: &str) -> Result<Response, Error> {
+    /// A request bounded in time. Natively the client's own timeout (the builder's, when it sets
+    /// one) applies and this changes nothing. In wasm the client has no timeout of its own, and a
+    /// fetch has none either: a server that never finishes its answer would hold the request for
+    /// ever. So each request is given [`Self::request_timeout`], and [`read_body`] enforces the
+    /// remaining deadline while streaming chunks as well, so a body that keeps arriving under node
+    /// stops at the bound too ([`Error::RequestTimedOut`]).
+    fn bounded(&self, builder: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        #[cfg(target_arch = "wasm32")]
+        if let Some(timeout) = self.request_timeout() {
+            return builder.timeout(timeout);
+        }
+        builder
+    }
+
+    async fn get_with_retry(&self, url: &str) -> Result<BoundedResponse, Error> {
         self.get_with_retry_as(url, false).await
     }
 
@@ -1233,11 +1243,11 @@ impl EsploraClient {
     /// it asks for no CORS preflight): the browser neither answers from its own cache nor stores
     /// the answer, and by the Fetch standard sends `Cache-Control: no-cache` and
     /// `Pragma: no-cache` itself.
-    async fn get_fresh_with_retry(&self, url: &str) -> Result<Response, Error> {
+    async fn get_fresh_with_retry(&self, url: &str) -> Result<BoundedResponse, Error> {
         self.get_with_retry_as(url, true).await
     }
 
-    async fn get_with_retry_as(&self, url: &str, fresh: bool) -> Result<Response, Error> {
+    async fn get_with_retry_as(&self, url: &str, fresh: bool) -> Result<BoundedResponse, Error> {
         let mut num_attempts = 0;
         let mut last_status = StatusCode::default();
 
@@ -1264,6 +1274,7 @@ impl EsploraClient {
                             let token = fetch_oauth_token(
                                 &self.client,
                                 |b| self.bounded(b),
+                                self.request_timeout(),
                                 url,
                                 client_id,
                                 client_secret,
@@ -1275,9 +1286,10 @@ impl EsploraClient {
                     }
                 }
             };
-            let response = builder.send().await?;
+            let bounded = send_bounded(url, builder, self.request_timeout()).await?;
+            let status = bounded.status();
 
-            let level = if response.status() == 200 {
+            let level = if status == 200 {
                 log::Level::Trace
             } else {
                 log::Level::Info
@@ -1286,23 +1298,23 @@ impl EsploraClient {
                 level,
                 "{} status_code:{} - body bytes:{:?}",
                 &url,
-                response.status(),
-                response.content_length(),
+                status,
+                bounded.content_length(),
             );
 
             // 429 Too many requests
             // 503 Service Temporarily Unavailable
-            if response.status() == 429 || response.status() == 503 {
+            if status == 429 || status == 503 {
                 let secs = 1 << num_attempts;
 
                 log::debug!("{url} waiting {secs}");
 
                 async_sleep(secs * 1000).await?;
-            } else if response.status() == 401 {
+            } else if status == 401 {
                 // 401 Unauthorized, the token is expired, so we need to refresh it
                 let mut cached_token = self.token.lock().await;
                 *cached_token = None;
-            } else if response.status() != 422 && !response.status().is_success() {
+            } else if status != 422 && !status.is_success() {
                 // Surface the server's status and message instead of letting
                 // callers misparse an error body (e.g. a JSON `{"error": ...}`)
                 // as the expected success payload.
@@ -1312,13 +1324,13 @@ impl EsploraClient {
                 // as a signal that the server recipient rotated and recovers by
                 // clearing its caches and retrying. Erroring here would make
                 // that recovery unreachable.
-                return Err(error_for_status(url, response).await);
+                return Err(error_for_status(url, bounded).await);
             } else {
-                return Ok(response);
+                return Ok(bounded);
             }
 
             num_attempts += 1;
-            last_status = response.status();
+            last_status = status;
         }
 
         log::warn!("{url} tried {num_attempts} times, failing");
@@ -1327,7 +1339,7 @@ impl EsploraClient {
         )))
     }
 
-    async fn post_with_retry(&self, url: &str, body: &str) -> Result<Response, Error> {
+    async fn post_with_retry(&self, url: &str, body: &str) -> Result<BoundedResponse, Error> {
         let mut num_attempts = 0;
         let mut last_status = StatusCode::default();
 
@@ -1353,6 +1365,7 @@ impl EsploraClient {
                             let token = fetch_oauth_token(
                                 &self.client,
                                 |b| self.bounded(b),
+                                self.request_timeout(),
                                 url,
                                 client_id,
                                 client_secret,
@@ -1364,9 +1377,10 @@ impl EsploraClient {
                     }
                 }
             };
-            let response = builder.send().await?;
+            let bounded = send_bounded(url, builder, self.request_timeout()).await?;
+            let status = bounded.status();
 
-            let level = if response.status() == 200 {
+            let level = if status == 200 {
                 log::Level::Trace
             } else {
                 log::Level::Info
@@ -1375,33 +1389,33 @@ impl EsploraClient {
                 level,
                 "{} status_code:{} - body bytes:{:?}",
                 &url,
-                response.status(),
-                response.content_length(),
+                status,
+                bounded.content_length(),
             );
 
             // 429 Too many requests
             // 503 Service Temporarily Unavailable
-            if response.status() == 429 || response.status() == 503 {
+            if status == 429 || status == 503 {
                 let secs = 1 << num_attempts;
 
                 log::debug!("{url} waiting {secs}");
 
                 async_sleep(secs * 1000).await?;
-            } else if response.status() == 401 {
+            } else if status == 401 {
                 // 401 Unauthorized, the token is expired, so we need to refresh it
                 let mut cached_token = self.token.lock().await;
                 *cached_token = None;
-            } else if !response.status().is_success() {
+            } else if !status.is_success() {
                 // Surface the server's status and message instead of letting
                 // callers misparse an error body (e.g. a JSON `{"error": ...}`)
                 // as the expected success payload.
-                return Err(error_for_status(url, response).await);
+                return Err(error_for_status(url, bounded).await);
             } else {
-                return Ok(response);
+                return Ok(bounded);
             }
 
             num_attempts += 1;
-            last_status = response.status();
+            last_status = status;
         }
 
         log::warn!("{url} tried {num_attempts} times, failing");
@@ -1753,85 +1767,423 @@ fn encrypt(plaintext: &str, recipient: Recipient) -> Result<String, Error> {
     Ok(result)
 }
 
-/// The most bytes the client reads of one answer, natively: 128 MiB. The largest honest answers
-/// are an Esplora address's first answer (up to 50 unconfirmed and 25 confirmed transactions, in
-/// full) and a Waterfalls descriptor page (with the server's defaults, 2 paths of 1,000
-/// addresses of up to 100 confirmed entries, about 42 MB of JSON at 208 bytes an entry). The
-/// largest first answer measured on the testnet is 3.3 MB: 29 transactions, one of 2,755 inputs
-/// and 2.2 MB of JSON. The cap is about 40 times that, and 3.2 times a full Waterfalls page. A
-/// larger answer is refused ([`Error::ResponseTooLarge`]) before more is read. Each request in
-/// flight holds up to the cap: one at a time, or `concurrency` at a time where the client asks
-/// for many at once (transactions, headers, Esplora histories).
+/// The most bytes the client reads of one answer, natively and in wasm alike: 128 MiB. The
+/// largest honest answers are an Esplora address's first answer (up to 50 unconfirmed and 25
+/// confirmed transactions, in full) and a Waterfalls descriptor page (with the server's defaults,
+/// 2 paths of 1,000 addresses of up to 100 confirmed entries, about 42 MB of JSON at 208 bytes an
+/// entry). The largest first answer measured on the testnet is 3.3 MB: 29 transactions, one of
+/// 2,755 inputs and 2.2 MB of JSON. The cap is about 40 times that, and 3.2 times a full
+/// Waterfalls page. A larger answer is refused ([`Error::ResponseTooLarge`]) before more is read.
+/// Each request in flight holds up to the cap: one at a time, or `concurrency` at a time where
+/// the client asks for many at once (transactions, headers, Esplora histories).
 ///
-/// In a browser the answer is read whole, with no cap: reqwest reads a body in pieces there only
-/// with its `stream` feature, which adds `wasm-streams` to the wasm package (SWK #116). The
-/// request's time bound ([`EsploraClient::bounded`]) aborts the fetch; in Chromium that also ends
-/// a body still arriving, while under node the abort leaves a body that keeps arriving being
-/// read to its end.
+/// Natively the body is read piece by piece with [`Response::chunk`]; in wasm it is read piece by
+/// piece with [`Response::bytes_stream`], enforcing both [`MAX_ANSWER_BYTES`] and the request's
+/// remaining deadline so a body that keeps arriving under node stops at the time bound too
+/// ([`Error::RequestTimedOut`]).
 #[cfg(not(test))]
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 const MAX_ANSWER_BYTES: usize = 128 * 1024 * 1024;
 /// In tests, which send endless answers, the cap is 1 MiB.
 #[cfg(test)]
 const MAX_ANSWER_BYTES: usize = 1024 * 1024;
 
-/// The time bound on one request in a browser when the builder sets no timeout, in seconds.
+/// Cap on upfront buffer preallocation from an untrusted `Content-Length` header, so a server
+/// declaring `MAX_ANSWER_BYTES` on a tiny or trickling answer cannot force a 128 MiB allocation
+/// before sending the bytes.
+const MAX_INITIAL_ANSWER_CAPACITY: usize = 64 * 1024;
+
+/// Maximum bytes read from an unsuccessful HTTP response to extract its diagnostic status snippet.
+const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
+
+/// The time bound on one request in wasm when the builder sets no timeout, in seconds.
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 pub const DEFAULT_WASM_REQUEST_TIMEOUT_SECS: u64 = 60;
 
-/// An answer's body, natively at most [`MAX_ANSWER_BYTES`], read piece by piece and refused as
-/// soon as it goes past (or as soon as its declared length does). The buffer grows by doubling
-/// but never past the cap, so one answer holds at most the cap, and up to half again as much
-/// for the moment the buffer moves.
-#[cfg(not(target_arch = "wasm32"))]
-async fn read_body(mut response: Response) -> Result<Vec<u8>, Error> {
-    let url = response.url().to_string();
-    let too_large = |url: String| Error::ResponseTooLarge {
-        url,
-        limit: MAX_ANSWER_BYTES,
-    };
-    let declared = response
-        .content_length()
-        .map(|n| usize::try_from(n).unwrap_or(usize::MAX));
-    if declared.is_some_and(|n| n > MAX_ANSWER_BYTES) {
-        return Err(too_large(url));
+/// An HTTP response paired with the request's remaining deadline, when bounded in time.
+struct BoundedResponse {
+    response: Response,
+    deadline: Option<(Deadline, std::time::Duration)>,
+}
+
+impl BoundedResponse {
+    fn new(response: Response, deadline: Option<(Deadline, std::time::Duration)>) -> Self {
+        Self { response, deadline }
     }
-    let mut body = Vec::with_capacity(declared.unwrap_or(0));
-    while let Some(chunk) = response.chunk().await? {
-        let needed = body.len() + chunk.len();
-        if needed > MAX_ANSWER_BYTES {
-            return Err(too_large(url));
+
+    #[cfg(test)]
+    fn unbounded(response: Response) -> Self {
+        Self {
+            response,
+            deadline: None,
         }
+    }
+
+    fn status(&self) -> StatusCode {
+        self.response.status()
+    }
+
+    fn content_length(&self) -> Option<u64> {
+        self.response.content_length()
+    }
+
+    fn url(&self) -> &reqwest::Url {
+        self.response.url()
+    }
+}
+
+/// Monotonic deadline for a single HTTP request attempt (waiting for headers plus reading the
+/// response body).
+#[derive(Clone, Copy, Debug)]
+struct Deadline {
+    #[cfg(not(target_arch = "wasm32"))]
+    at: tokio::time::Instant,
+    #[cfg(target_arch = "wasm32")]
+    at_ms: u64,
+}
+
+impl Deadline {
+    fn after(duration: std::time::Duration) -> Self {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let now = tokio::time::Instant::now();
+            let at = now
+                .checked_add(duration)
+                .unwrap_or_else(|| now + std::time::Duration::from_secs(365 * 24 * 3600));
+            Self { at }
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let millis = u64::try_from(duration.as_millis()).unwrap_or(u64::MAX);
+            Self {
+                at_ms: monotonic_now_ms().saturating_add(millis),
+            }
+        }
+    }
+
+    fn remaining(self) -> Option<std::time::Duration> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.at
+                .checked_duration_since(tokio::time::Instant::now())
+                .filter(|d| !d.is_zero())
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let now = monotonic_now_ms();
+            (self.at_ms > now).then(|| std::time::Duration::from_millis(self.at_ms - now))
+        }
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn monotonic_now_ms() -> u64 {
+    let perf_now = js_sys::Reflect::get(
+        &js_sys::global(),
+        &wasm_bindgen::JsValue::from_str("performance"),
+    )
+    .ok()
+    .filter(|p| p.is_object())
+    .and_then(|p| {
+        let now_fn = js_sys::Reflect::get(&p, &wasm_bindgen::JsValue::from_str("now")).ok()?;
+        let func = wasm_bindgen::JsCast::dyn_ref::<js_sys::Function>(&now_fn)?;
+        func.call0(&p).ok()?.as_f64()
+    });
+    perf_now.unwrap_or_else(js_sys::Date::now).max(0.0) as u64
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+async fn sleep_until(deadline: Deadline) -> Result<(), Error> {
+    tokio::time::sleep_until(deadline.at).await;
+    Ok(())
+}
+
+/// Sleeps until `deadline` on the JavaScript global scope's `setTimeout`, clearing the timer on
+/// drop so a completed request leaves no active timer handle holding node's event loop open.
+#[cfg(target_arch = "wasm32")]
+async fn sleep_until(deadline: Deadline) -> Result<(), Error> {
+    use wasm_bindgen::closure::Closure;
+    use wasm_bindgen::JsCast;
+
+    #[wasm_bindgen::prelude::wasm_bindgen]
+    extern "C" {
+        #[wasm_bindgen(js_name = setTimeout, catch)]
+        fn set_timeout(
+            handler: &js_sys::Function,
+            millis: i32,
+        ) -> Result<wasm_bindgen::JsValue, wasm_bindgen::JsValue>;
+
+        #[wasm_bindgen(js_name = clearTimeout, catch)]
+        fn clear_timeout(
+            handle: &wasm_bindgen::JsValue,
+        ) -> Result<wasm_bindgen::JsValue, wasm_bindgen::JsValue>;
+    }
+
+    struct TimerGuard {
+        id: Option<wasm_bindgen::JsValue>,
+        _closure: Closure<dyn FnMut()>,
+    }
+
+    impl Drop for TimerGuard {
+        fn drop(&mut self) {
+            if let Some(id) = self.id.take() {
+                let _ = clear_timeout(&id);
+            }
+        }
+    }
+
+    let Some(remaining) = deadline.remaining() else {
+        return Ok(());
+    };
+    let millis = i32::try_from(remaining.as_millis()).unwrap_or(i32::MAX);
+    let (tx, rx) = futures::channel::oneshot::channel::<()>();
+    let closure = Closure::once(move || {
+        let _ = tx.send(());
+    });
+    let id = set_timeout(closure.as_ref().unchecked_ref(), millis)
+        .map_err(|err| Error::AsyncSleepFailed(format!("{err:?}")))?;
+    let mut guard = TimerGuard {
+        id: Some(id),
+        _closure: closure,
+    };
+    let _ = rx.await;
+    guard.id = None;
+    Ok(())
+}
+
+/// Sends `builder`, recording a single per-attempt [`Deadline`] before sending and, in wasm,
+/// racing `send()` against [`sleep_until`] as well so stalled response headers do not rely solely
+/// on `reqwest`'s internal abort timer.
+async fn send_bounded(
+    url: &str,
+    builder: reqwest::RequestBuilder,
+    timeout: Option<std::time::Duration>,
+) -> Result<BoundedResponse, Error> {
+    let deadline = timeout.map(|t| (Deadline::after(t), t));
+    #[cfg(target_arch = "wasm32")]
+    let send_res = match deadline {
+        Some((dl, t)) => {
+            let send_fut = std::pin::pin!(builder.send());
+            let timer_fut = std::pin::pin!(sleep_until(dl));
+            match futures::future::select(timer_fut, send_fut).await {
+                futures::future::Either::Left((Ok(()), _)) => {
+                    return Err(Error::RequestTimedOut {
+                        url: url.to_string(),
+                        timeout: t,
+                    });
+                }
+                futures::future::Either::Left((Err(err), _)) => return Err(err),
+                futures::future::Either::Right((res, _)) => res,
+            }
+        }
+        None => builder.send().await,
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    let send_res = builder.send().await;
+
+    let response = send_res.map_err(|e| map_reqwest_error(url, timeout, e))?;
+    Ok(BoundedResponse::new(response, deadline))
+}
+
+fn is_reqwest_timeout(err: &reqwest::Error) -> bool {
+    if err.is_timeout() {
+        return true;
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        use std::error::Error as _;
+        if err
+            .source()
+            .is_some_and(|s| s.to_string().contains("reqwest::errors::TimedOut"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn map_reqwest_error(
+    url: &str,
+    timeout: Option<std::time::Duration>,
+    err: reqwest::Error,
+) -> Error {
+    if is_reqwest_timeout(&err) {
+        if let Some(timeout) = timeout {
+            return Error::RequestTimedOut {
+                url: url.to_string(),
+                timeout,
+            };
+        }
+    }
+    Error::Reqwest(err)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LimitPolicy {
+    /// Refuse the response with [`Error::ResponseTooLarge`] as soon as declared or streamed bytes
+    /// exceed `limit`.
+    Refuse,
+    /// Stop reading and drop the stream once `limit` bytes have been collected, returning that
+    /// prefix (used for diagnostic HTTP error snippets).
+    Truncate,
+}
+
+/// Collects chunks from `stream` into a buffer bounded to `limit` bytes (under `policy`) and,
+/// when `deadline` is set, to the remaining time of the request. The buffer grows by doubling,
+/// clamped to `declared` (`Content-Length`) while bytes remain within it and never past `limit`;
+/// upfront preallocation from `declared` is capped at [`MAX_INITIAL_ANSWER_CAPACITY`]. Dropping
+/// `stream` on an error or truncation cancels the underlying HTTP stream immediately.
+async fn collect_bounded_chunks<S, B>(
+    url: &str,
+    declared: Option<u64>,
+    limit: usize,
+    policy: LimitPolicy,
+    deadline: Option<(Deadline, std::time::Duration)>,
+    stream: S,
+) -> Result<Vec<u8>, Error>
+where
+    S: futures::Stream<Item = Result<B, reqwest::Error>>,
+    B: AsRef<[u8]>,
+{
+    let too_large = || Error::ResponseTooLarge {
+        url: url.to_string(),
+        limit,
+    };
+    let timed_out = |timeout: std::time::Duration| Error::RequestTimedOut {
+        url: url.to_string(),
+        timeout,
+    };
+    let declared = declared.map(|n| usize::try_from(n).unwrap_or(usize::MAX));
+    if policy == LimitPolicy::Refuse && declared.is_some_and(|n| n > limit) {
+        return Err(too_large());
+    }
+    if let Some((dl, timeout)) = deadline {
+        if dl.remaining().is_none() {
+            return Err(timed_out(timeout));
+        }
+    }
+    let initial_cap = declared
+        .unwrap_or(0)
+        .min(limit)
+        .min(MAX_INITIAL_ANSWER_CAPACITY);
+    let mut body = Vec::with_capacity(initial_cap);
+    let mut stream = std::pin::pin!(stream);
+    let mut timer = std::pin::pin!(async {
+        match deadline {
+            Some((dl, timeout)) => match sleep_until(dl).await {
+                Ok(()) => Err(timed_out(timeout)),
+                Err(err) => Err(err),
+            },
+            None => futures::future::pending().await,
+        }
+    });
+
+    loop {
+        if let Some((dl, timeout)) = deadline {
+            if dl.remaining().is_none() {
+                return Err(timed_out(timeout));
+            }
+        }
+        let next_chunk = match futures::future::select(timer.as_mut(), stream.next()).await {
+            futures::future::Either::Left((err, _)) => return err,
+            futures::future::Either::Right((item, _)) => item,
+        };
+        let Some(chunk) = next_chunk else {
+            break;
+        };
+        let chunk = chunk.map_err(|e| map_reqwest_error(url, deadline.map(|(_, t)| t), e))?;
+        let slice = match policy {
+            LimitPolicy::Refuse => chunk.as_ref(),
+            LimitPolicy::Truncate => {
+                let remaining_space = limit.saturating_sub(body.len());
+                let all = chunk.as_ref();
+                &all[..all.len().min(remaining_space)]
+            }
+        };
+        let needed = body
+            .len()
+            .checked_add(slice.len())
+            .filter(|&n| n <= limit)
+            .ok_or_else(too_large)?;
         if needed > body.capacity() {
-            let grown = (body.capacity() * 2).max(needed).min(MAX_ANSWER_BYTES);
+            let ceiling = match declared {
+                Some(d) if needed <= d && d <= limit => d,
+                _ => limit,
+            };
+            let grown = body.capacity().saturating_mul(2).max(needed).min(ceiling);
             body.reserve_exact(grown - body.len());
         }
-        body.extend_from_slice(&chunk);
+        body.extend_from_slice(slice);
+        if policy == LimitPolicy::Truncate && body.len() >= limit {
+            break;
+        }
     }
     Ok(body)
 }
 
-/// An answer's body, in a browser read whole (see [`MAX_ANSWER_BYTES`]).
+#[cfg(not(target_arch = "wasm32"))]
+async fn read_body_with_policy(
+    bounded: BoundedResponse,
+    limit: usize,
+    policy: LimitPolicy,
+) -> Result<Vec<u8>, Error> {
+    let BoundedResponse { response, deadline } = bounded;
+    let url = response.url().to_string();
+    let declared = response.content_length();
+    let chunks = futures::stream::unfold(response, |mut resp| async move {
+        resp.chunk().await.transpose().map(|item| (item, resp))
+    });
+    collect_bounded_chunks(&url, declared, limit, policy, deadline, chunks).await
+}
+
 #[cfg(target_arch = "wasm32")]
-async fn read_body(response: Response) -> Result<Vec<u8>, Error> {
-    Ok(Vec::from(response.bytes().await?))
+async fn read_body_with_policy(
+    bounded: BoundedResponse,
+    limit: usize,
+    policy: LimitPolicy,
+) -> Result<Vec<u8>, Error> {
+    let BoundedResponse { response, deadline } = bounded;
+    let url = response.url().to_string();
+    let declared = response.content_length();
+    collect_bounded_chunks(
+        &url,
+        declared,
+        limit,
+        policy,
+        deadline,
+        response.bytes_stream(),
+    )
+    .await
+}
+
+/// An answer's body, at most [`MAX_ANSWER_BYTES`], read piece by piece (`Response::chunk`
+/// natively, `Response::bytes_stream` in wasm) and refused as soon as it goes past the size cap or
+/// the request's remaining deadline.
+async fn read_body(bounded: BoundedResponse) -> Result<Vec<u8>, Error> {
+    read_body_with_policy(bounded, MAX_ANSWER_BYTES, LimitPolicy::Refuse).await
 }
 
 /// An answer's body as text ([`read_body`]), taken as it is: a body that is not UTF-8 is
 /// refused ([`Error::ResponseNotUtf8`]) rather than altered.
-async fn read_text(response: Response) -> Result<String, Error> {
+async fn read_text(response: BoundedResponse) -> Result<String, Error> {
     let url = response.url().to_string();
     String::from_utf8(read_body(response).await?).map_err(|_| Error::ResponseNotUtf8 { url })
 }
 
-/// Builds an [`Error`] describing an unsuccessful HTTP response, including the
-/// status code and (a bounded prefix of) the response body so failures like an
-/// authenticated backend returning `402 Insufficient credits` are reported
-/// clearly rather than as a downstream JSON parsing error.
-async fn error_for_status(url: &str, response: Response) -> Error {
+/// Builds an [`Error`] describing an unsuccessful HTTP response, reading at most
+/// [`MAX_ERROR_BODY_BYTES`] (64 KiB) for a 500-character diagnostic snippet so failures like
+/// `402 Insufficient credits` are surfaced clearly without buffering large error pages. If reading
+/// that diagnostic prefix exceeds the request's remaining deadline, [`Error::RequestTimedOut`] is
+/// propagated directly rather than swallowed.
+async fn error_for_status(url: &str, response: BoundedResponse) -> Error {
     let status = response.status().as_u16();
-    let body = read_text(response).await.unwrap_or_default();
-    let snippet: String = body.trim().chars().take(500).collect();
+    let bytes =
+        match read_body_with_policy(response, MAX_ERROR_BODY_BYTES, LimitPolicy::Truncate).await {
+            Ok(bytes) => bytes,
+            Err(err @ Error::RequestTimedOut { .. }) => return err,
+            Err(_) => Vec::new(),
+        };
+    let text = String::from_utf8_lossy(&bytes);
+    let snippet: String = text.trim().chars().take(500).collect();
     Error::EsploraHttpError {
         url: url.to_string(),
         status,
@@ -1845,20 +2197,20 @@ async fn error_for_status(url: &str, response: Response) -> Error {
 async fn fetch_oauth_token(
     client: &reqwest::Client,
     bound: impl FnOnce(reqwest::RequestBuilder) -> reqwest::RequestBuilder,
+    timeout: Option<std::time::Duration>,
     url: &str,
     client_id: &str,
     client_secret: &str,
 ) -> Result<String, Error> {
-    let response = bound(client.post(url))
+    let builder = bound(client.post(url))
         .header("Content-Type", "application/x-www-form-urlencoded")
         .form(&[
             ("client_id", client_id),
             ("client_secret", client_secret),
             ("grant_type", "client_credentials"),
             ("scope", "openid"),
-        ])
-        .send()
-        .await?;
+        ]);
+    let response = send_bounded(url, builder, timeout).await?;
 
     // Surface OAuth/HTTP errors from the token endpoint (e.g. a 401 with
     // `{"error":"invalid_client"}` for bad credentials) instead of falling
@@ -1897,7 +2249,7 @@ mod tests {
         let url = format!("{base_url}/block/{hash}/raw");
         let client = EsploraClient::new(Network::Liquid, base_url);
         let response = client.get_with_retry(&url).await.unwrap();
-        elements::Block::consensus_decode(&response.bytes().await.unwrap()[..]).unwrap()
+        elements::Block::consensus_decode(&super::read_body(response).await.unwrap()[..]).unwrap()
     }
 
     #[ignore = "Should be integration test, but it is testing private function"]
@@ -2200,9 +2552,11 @@ mod tests {
             3_000,
         )
         .await;
-        let body = super::read_body(reqwest::get(&base).await.unwrap())
-            .await
-            .unwrap();
+        let body = super::read_body(super::BoundedResponse::unbounded(
+            reqwest::get(&base).await.unwrap(),
+        ))
+        .await
+        .unwrap();
         assert_eq!(body.len(), cap - 10);
         assert!(body.capacity() <= cap, "capacity {}", body.capacity());
 
@@ -2213,9 +2567,11 @@ mod tests {
             3_000,
         )
         .await;
-        let err = super::read_body(reqwest::get(&base).await.unwrap())
-            .await
-            .unwrap_err();
+        let err = super::read_body(super::BoundedResponse::unbounded(
+            reqwest::get(&base).await.unwrap(),
+        ))
+        .await
+        .unwrap_err();
         assert!(
             matches!(err, crate::Error::ResponseTooLarge { .. }),
             "{err:?}"
@@ -2230,9 +2586,11 @@ mod tests {
             1,
         )
         .await;
-        let err = super::read_body(reqwest::get(&base).await.unwrap())
-            .await
-            .unwrap_err();
+        let err = super::read_body(super::BoundedResponse::unbounded(
+            reqwest::get(&base).await.unwrap(),
+        ))
+        .await
+        .unwrap_err();
         assert!(
             matches!(err, crate::Error::ResponseTooLarge { .. }),
             "{err:?}"
@@ -2248,9 +2606,11 @@ mod tests {
             4,
         )
         .await;
-        let err = super::read_text(reqwest::get(&base).await.unwrap())
-            .await
-            .unwrap_err();
+        let err = super::read_text(super::BoundedResponse::unbounded(
+            reqwest::get(&base).await.unwrap(),
+        ))
+        .await
+        .unwrap_err();
         assert!(
             matches!(err, crate::Error::ResponseNotUtf8 { .. }),
             "{err:?}"
@@ -2261,10 +2621,567 @@ mod tests {
     #[tokio::test]
     async fn the_token_answer_is_read_through_the_capped_reader() {
         let base = serve("200 OK", r#"{"access_token":"tok"}"#).await;
-        let token = fetch_oauth_token(&reqwest::Client::new(), |b| b, &base, "id", "secret")
+        let token = fetch_oauth_token(&reqwest::Client::new(), |b| b, None, &base, "id", "secret")
             .await
             .unwrap();
         assert_eq!(token, "tok");
+    }
+
+    async fn read_via_bytes_stream(
+        resp: reqwest::Response,
+        limit: usize,
+        deadline: Option<(super::Deadline, Duration)>,
+    ) -> Result<Vec<u8>, crate::Error> {
+        let url = resp.url().to_string();
+        let declared = resp.content_length();
+        super::collect_bounded_chunks(
+            &url,
+            declared,
+            limit,
+            super::LimitPolicy::Refuse,
+            deadline,
+            resp.bytes_stream(),
+        )
+        .await
+    }
+
+    /// Normal answers under the cap succeed with `Content-Length`, with `Transfer-Encoding:
+    /// chunked`, without `Content-Length`, and right at `MAX_ANSWER_BYTES` across Esplora,
+    /// Waterfalls, and `bytes_stream()`.
+    #[tokio::test]
+    async fn honest_answers_with_content_length_and_chunked_succeed() {
+        let script =
+            elements::Script::from_str("001414fe45f2c2a2b7c00d0940d694a3b6af6c9bf165").unwrap();
+        let address =
+            elements::Address::from_script(&script, None, Network::Liquid.address_params())
+                .unwrap();
+
+        // 1. With Content-Length on Esplora history.
+        let body_json = esplora_txs(0..3);
+        let base = serve_raw(
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body_json.len()
+            ),
+            body_json.clone().into_bytes(),
+            64,
+        )
+        .await;
+        let history = EsploraClient::new(Network::Liquid, &base)
+            .get_address_history_esplora(&address)
+            .await
+            .unwrap();
+        assert_eq!(history.len(), 3);
+
+        // 2. Chunked transfer encoding (no Content-Length) split across multiple HTTP chunks on
+        //    both Esplora and Waterfalls history endpoints.
+        let encode_chunked = |payload: &[u8], chunk_size: usize| -> Vec<u8> {
+            let mut out = Vec::new();
+            for part in payload.chunks(chunk_size) {
+                out.extend_from_slice(format!("{:x}\r\n", part.len()).as_bytes());
+                out.extend_from_slice(part);
+                out.extend_from_slice(b"\r\n");
+            }
+            out.extend_from_slice(b"0\r\n\r\n");
+            out
+        };
+
+        let chunked_esplora = encode_chunked(body_json.as_bytes(), 37);
+        let base = serve_raw(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n".to_string(),
+            chunked_esplora,
+            29,
+        )
+        .await;
+        let history = EsploraClient::new(Network::Liquid, &base)
+            .get_address_history_esplora(&address)
+            .await
+            .unwrap();
+        assert_eq!(history.len(), 3);
+
+        let wf_json = format!(
+            r#"{{"txs_seen":{{"addresses":[[{{"txid":"{:064x}","height":10,"block_hash":null,"block_timestamp":null,"v":0}},{{"txid":"{:064x}","height":11,"block_hash":null,"block_timestamp":null,"v":0}}]]}},"page":0,"tip":null,"has_more":null}}"#,
+            1, 2
+        );
+        let chunked_wf = encode_chunked(wf_json.as_bytes(), 41);
+        let base = serve_raw(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n".to_string(),
+            chunked_wf,
+            31,
+        )
+        .await;
+        let wf_client = EsploraClientBuilder::new(&base, Network::Liquid)
+            .waterfalls(true)
+            .build()
+            .unwrap();
+        let wf_history = wf_client
+            .get_address_history_waterfalls(&address.to_string())
+            .await
+            .unwrap();
+        assert_eq!(wf_history.len(), 2);
+
+        // 3. Exact cap boundary (`len == MAX_ANSWER_BYTES`) succeeds via `bytes_stream()` (the
+        //    wasm streaming path) without growing the buffer past the cap.
+        let cap = super::MAX_ANSWER_BYTES;
+        let exact = vec![b'x'; cap];
+        let base = serve_raw(
+            "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n".to_string(),
+            exact,
+            8_192,
+        )
+        .await;
+        let resp = reqwest::get(&base).await.unwrap();
+        let got = read_via_bytes_stream(resp, cap, None).await.unwrap();
+        assert_eq!(got.len(), cap);
+        assert_eq!(got.capacity(), cap);
+
+        // 4. When `Content-Length` is declared (`<= cap`), doubling growth clamps to the declared
+        //    length (400_000 bytes stops at 400_000, not 512 KiB).
+        let declared_len = 400_000usize;
+        let base = serve_raw(
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {declared_len}\r\nConnection: close\r\n\r\n"
+            ),
+            vec![b'y'; declared_len],
+            16_384,
+        )
+        .await;
+        let resp = reqwest::get(&base).await.unwrap();
+        let got = read_via_bytes_stream(resp, cap, None).await.unwrap();
+        assert_eq!(got.len(), declared_len);
+        assert_eq!(got.capacity(), declared_len);
+
+        // Sanity-check the static X25519 recipient vector used by the Node wasm test.
+        assert!(
+            "age1pyqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq8r66x"
+                .parse::<age::x25519::Recipient>()
+                .is_ok()
+        );
+    }
+
+    /// Oversized answers are refused early with `Error::ResponseTooLarge` whether `Content-Length`
+    /// lies high, lies low on a larger decoded stream, or is absent on chunked Esplora/Waterfalls
+    /// responses and `bytes_stream()`.
+    #[tokio::test]
+    async fn oversized_answers_with_lied_or_missing_content_length_abort_early() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let cap = super::MAX_ANSWER_BYTES;
+
+        // 1. A server declaring `Content-Length: MAX_ANSWER_BYTES` (at the cap) on a tiny 2-byte
+        //    body cannot force a `MAX_ANSWER_BYTES` upfront allocation.
+        let declared_at_cap: Vec<Result<&[u8], reqwest::Error>> = vec![Ok(&b"[]"[..])];
+        let got = super::collect_bounded_chunks(
+            "http://127.0.0.1/txs",
+            Some(cap as u64),
+            cap,
+            super::LimitPolicy::Refuse,
+            None,
+            futures::stream::iter(declared_at_cap),
+        )
+        .await
+        .unwrap();
+        assert_eq!(got, b"[]");
+        assert!(
+            got.capacity() <= super::MAX_INITIAL_ANSWER_CAPACITY,
+            "upfront capacity {} exceeded MAX_INITIAL_ANSWER_CAPACITY",
+            got.capacity()
+        );
+
+        // 2. A server declaring a tiny `Content-Length: 16` whose decoded stream yields more than
+        //    `MAX_ANSWER_BYTES` (e.g. a compressed fetch stream in wasm) is stopped as soon as the
+        //    streamed bytes cross the cap, without polling the remaining chunks.
+        let polled = Arc::new(AtomicUsize::new(0));
+        let polled_stream = {
+            let polled = polled.clone();
+            let piece = vec![b'z'; 64 * 1024];
+            futures::stream::unfold(0usize, move |idx| {
+                let polled = polled.clone();
+                let piece = piece.clone();
+                async move {
+                    if idx >= 100 {
+                        return None;
+                    }
+                    polled.fetch_add(1, Ordering::SeqCst);
+                    Some((Ok::<Vec<u8>, reqwest::Error>(piece), idx + 1))
+                }
+            })
+        };
+        let err = super::collect_bounded_chunks(
+            "http://127.0.0.1/compressed",
+            Some(16),
+            cap,
+            super::LimitPolicy::Refuse,
+            None,
+            polled_stream,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, crate::Error::ResponseTooLarge { limit, .. } if limit == cap),
+            "{err:?}"
+        );
+        // 1 MiB / 64 KiB = 16 chunks fit; the 17th crosses the cap and stops the stream well
+        // before all 100 chunks are read.
+        assert_eq!(polled.load(Ordering::SeqCst), (cap / (64 * 1024)) + 1);
+
+        // 3. Endless chunked Waterfalls page and `bytes_stream()` both abort at the cap and close
+        //    the socket so the server stops sending.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let sent = Arc::new(AtomicUsize::new(0));
+        let counted = sent.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
+                let counted = counted.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let _ = sock.read(&mut buf).await;
+                    let head = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n";
+                    if sock.write_all(head.as_bytes()).await.is_err() {
+                        return;
+                    }
+                    let piece = "a".repeat(16 * 1024);
+                    let chunk = format!("{:x}\r\n{}\r\n", piece.len(), piece);
+                    loop {
+                        if sock.write_all(chunk.as_bytes()).await.is_err() {
+                            return;
+                        }
+                        counted.fetch_add(piece.len(), Ordering::Relaxed);
+                    }
+                });
+            }
+        });
+        let base = format!("http://{addr}");
+
+        // Waterfalls reader path:
+        let wf_client = EsploraClientBuilder::new(&base, Network::Liquid)
+            .waterfalls(true)
+            .build()
+            .unwrap();
+        let err = wf_client
+            .get_address_history_waterfalls("addr")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, crate::Error::ResponseTooLarge { limit, .. } if limit == cap),
+            "{err:?}"
+        );
+
+        // `bytes_stream()` path (used on wasm32):
+        let resp = reqwest::get(&base).await.unwrap();
+        let err = read_via_bytes_stream(resp, cap, None).await.unwrap_err();
+        assert!(
+            matches!(err, crate::Error::ResponseTooLarge { limit, .. } if limit == cap),
+            "{err:?}"
+        );
+
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let then = sent.load(Ordering::Relaxed);
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let now = sent.load(Ordering::Relaxed);
+        assert_eq!(then, now, "both streams dropped their connections");
+    }
+
+    /// Unsuccessful HTTP responses read at most `MAX_ERROR_BODY_BYTES` (64 KiB) for their 500-char
+    /// diagnostic snippet (even on endless error streams), and propagate `Error::RequestTimedOut`
+    /// when an error body trickles past the client's time bound.
+    #[tokio::test]
+    async fn error_responses_bound_diagnostic_body_and_propagate_timeouts() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let script =
+            elements::Script::from_str("001414fe45f2c2a2b7c00d0940d694a3b6af6c9bf165").unwrap();
+
+        // 1. Endless chunked 500 response stops reading at 64 KiB, drops the socket, and surfaces
+        //    `EsploraHttpError` with the truncated 500-character snippet.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let sent = Arc::new(AtomicUsize::new(0));
+        let counted = sent.clone();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = sock.read(&mut buf).await;
+            let head = "HTTP/1.1 500 Internal Server Error\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\n\r\n";
+            if sock.write_all(head.as_bytes()).await.is_err() {
+                return;
+            }
+            let _ = sock.write_all(b"e\r\ncredits-error:\r\n").await;
+            let piece = "x".repeat(8 * 1024);
+            let chunk = format!("{:x}\r\n{}\r\n", piece.len(), piece);
+            loop {
+                if sock.write_all(chunk.as_bytes()).await.is_err() {
+                    return;
+                }
+                counted.fetch_add(piece.len(), Ordering::Relaxed);
+            }
+        });
+        let client = EsploraClient::new(Network::Liquid, &format!("http://{addr}"));
+        let err = client.get_scripts_history(&[&script]).await.unwrap_err();
+        match err {
+            crate::Error::EsploraHttpError {
+                status: 500,
+                body: Some(snippet),
+                ..
+            } => {
+                assert!(snippet.starts_with("credits-error:"), "{snippet}");
+                assert_eq!(snippet.chars().count(), 500);
+            }
+            other => panic!("expected EsploraHttpError(500), got {other:?}"),
+        }
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let then = sent.load(Ordering::Relaxed);
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let now = sent.load(Ordering::Relaxed);
+        assert_eq!(then, now, "error body reader closed the endless 500 stream");
+
+        // 2. Trickling 500 response past `timeout(1)` propagates `Error::RequestTimedOut` rather
+        //    than swallowing the timeout into `EsploraHttpError`.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = sock.read(&mut buf).await;
+            let head = "HTTP/1.1 500 Internal Server Error\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\n\r\n";
+            if sock.write_all(head.as_bytes()).await.is_err() {
+                return;
+            }
+            loop {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                if sock.write_all(b"1\r\nx\r\n").await.is_err() {
+                    return;
+                }
+                let _ = sock.flush().await;
+            }
+        });
+        let client = EsploraClientBuilder::new(&format!("http://{addr}"), Network::Liquid)
+            .timeout(1)
+            .build()
+            .unwrap();
+        let err = client.get_scripts_history(&[&script]).await.unwrap_err();
+        assert!(
+            matches!(
+                err,
+                crate::Error::RequestTimedOut { timeout, .. } if timeout == Duration::from_secs(1)
+            ),
+            "expected RequestTimedOut on trickling 500 body, got {err:?}"
+        );
+    }
+
+    /// A server that answers `200 OK` right away and then trickles body chunks past the client's
+    /// timeout is cut off at the time bound with `Error::RequestTimedOut`, and its connection is
+    /// closed.
+    #[tokio::test]
+    async fn a_trickling_body_past_the_time_bound_aborts_at_the_deadline() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let chunks_sent = Arc::new(AtomicUsize::new(0));
+        let counted = chunks_sent.clone();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = sock.read(&mut buf).await;
+            let head = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n";
+            if sock.write_all(head.as_bytes()).await.is_err() {
+                return;
+            }
+            if sock.write_all(b"1\r\n[\r\n").await.is_err() {
+                return;
+            }
+            // Trickle one tiny chunk every 50 ms: no individual gap exceeds 1 s, and total bytes
+            // at 1 s are < 1 KiB (nowhere near MAX_ANSWER_BYTES), yet total elapsed time passes 1 s.
+            loop {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                if sock.write_all(b"1\r\n \r\n").await.is_err() {
+                    return;
+                }
+                let _ = sock.flush().await;
+                counted.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+
+        let base = format!("http://{addr}");
+        let client = EsploraClientBuilder::new(&base, Network::Liquid)
+            .timeout(1)
+            .build()
+            .unwrap();
+        let script =
+            elements::Script::from_str("001414fe45f2c2a2b7c00d0940d694a3b6af6c9bf165").unwrap();
+        let started = tokio::time::Instant::now();
+        let err = client.get_scripts_history(&[&script]).await.unwrap_err();
+        let elapsed = started.elapsed();
+
+        assert!(
+            matches!(
+                err,
+                crate::Error::RequestTimedOut { timeout, .. } if timeout == Duration::from_secs(1)
+            ),
+            "{err:?}"
+        );
+        assert!(
+            elapsed >= Duration::from_millis(850) && elapsed < Duration::from_millis(5000),
+            "expected ~1s timeout, elapsed {elapsed:?}"
+        );
+
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let then = chunks_sent.load(Ordering::Relaxed);
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let now = chunks_sent.load(Ordering::Relaxed);
+        assert_eq!(then, now, "the client closed the trickling connection");
+    }
+
+    /// Reproduces the wasm-under-node situation directly on `bytes_stream()` from a `reqwest`
+    /// client that has NO body timeout of its own: `collect_bounded_chunks` enforces the remaining
+    /// request deadline across trickling bodies, stalled bodies, and bodies preceded by slow
+    /// headers.
+    #[tokio::test]
+    async fn bytes_stream_deadline_stops_trickling_stalled_and_header_delayed_bodies() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let raw_client = reqwest::Client::new();
+
+        // 1. Trickling body: headers arrive immediately, chunks arrive every 25 ms for 5 s,
+        //    deadline is 120 ms.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = sock.read(&mut buf).await;
+            let _ = sock
+                .write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\n[\r\n")
+                .await;
+            for _ in 0..200 {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                if sock.write_all(b"1\r\n \r\n").await.is_err() {
+                    return;
+                }
+                let _ = sock.flush().await;
+            }
+            let _ = sock.write_all(b"1\r\n]\r\n0\r\n\r\n").await;
+        });
+        let timeout = Duration::from_millis(120);
+        let started = tokio::time::Instant::now();
+        let deadline = Some((super::Deadline::after(timeout), timeout));
+        let resp = raw_client
+            .get(format!("http://{addr}/trickle"))
+            .send()
+            .await
+            .unwrap();
+        let err = read_via_bytes_stream(resp, super::MAX_ANSWER_BYTES, deadline)
+            .await
+            .unwrap_err();
+        let elapsed = started.elapsed();
+        assert!(
+            matches!(err, crate::Error::RequestTimedOut { timeout: t, .. } if t == timeout),
+            "{err:?}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(2500),
+            "trickling stream stopped at deadline, not after 5s: {elapsed:?}"
+        );
+
+        // 2. Stalled body: headers and one chunk arrive, then the server holds the stream open.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = sock.read(&mut buf).await;
+            let _ = sock
+                .write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\n[\r\n")
+                .await;
+            let _ = sock.flush().await;
+            tokio::time::sleep(Duration::from_secs(10)).await;
+        });
+        let timeout = Duration::from_millis(100);
+        let started = tokio::time::Instant::now();
+        let deadline = Some((super::Deadline::after(timeout), timeout));
+        let resp = raw_client
+            .get(format!("http://{addr}/stall"))
+            .send()
+            .await
+            .unwrap();
+        let err = read_via_bytes_stream(resp, super::MAX_ANSWER_BYTES, deadline)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, crate::Error::RequestTimedOut { timeout: t, .. } if t == timeout),
+            "{err:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_millis(2500),
+            "stalled stream stopped at deadline"
+        );
+
+        // 3. Header delay + body trickle share ONE deadline: 300 ms total bound, 160 ms spent
+        //    before headers arrive, then a finite body trickles for 200 ms before closing cleanly.
+        //    Either phase alone (< 300 ms) would succeed under separate timers, so failing with
+        //    `RequestTimedOut` proves the body read inherits the remaining post-header deadline
+        //    by outcome without depending on a tight upper wall-clock assertion.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = sock.read(&mut buf).await;
+            tokio::time::sleep(Duration::from_millis(160)).await;
+            let _ = sock
+                .write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\n[\r\n")
+                .await;
+            let _ = sock.flush().await;
+            for _ in 0..8 {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                if sock.write_all(b"1\r\n \r\n").await.is_err() {
+                    return;
+                }
+                let _ = sock.flush().await;
+            }
+            let _ = sock.write_all(b"1\r\n]\r\n0\r\n\r\n").await;
+        });
+        let timeout = Duration::from_millis(300);
+        let started = tokio::time::Instant::now();
+        let deadline = Some((super::Deadline::after(timeout), timeout));
+        let resp = raw_client
+            .get(format!("http://{addr}/combined"))
+            .send()
+            .await
+            .unwrap();
+        let err = read_via_bytes_stream(resp, super::MAX_ANSWER_BYTES, deadline)
+            .await
+            .unwrap_err();
+        let elapsed = started.elapsed();
+        assert!(
+            matches!(err, crate::Error::RequestTimedOut { timeout: t, .. } if t == timeout),
+            "{err:?}"
+        );
+        assert!(
+            elapsed >= Duration::from_millis(250) && elapsed < Duration::from_millis(2500),
+            "combined header + body time bounded by single 300ms deadline, elapsed {elapsed:?}"
+        );
     }
 
     /// A timeout of 0 seconds would fail every request: the client refuses to be built with it.
@@ -2679,6 +3596,7 @@ mod tests {
         let token_id = fetch_oauth_token(
             &reqwest::Client::new(),
             |b| b,
+            None,
             staging_login,
             &client_id,
             &client_secret,
