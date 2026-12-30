@@ -114,4 +114,15 @@ assert.throws(() => complete({ ...source, height: 900_007 }), /heights/);
 assert.throws(() => complete({ ...source, header: '00'.repeat(80) }), /merkle root/);
 assert.throws(() => complete({ ...source, payment: payment(TO, terms.price_sat, terms.floor) }), /price/);
 
+// The buyer sets an output aside for this lock: a transaction that spends nothing real, and the
+// signature that comes back is checked against the output's own script.
+const maker = '02' + '44'.repeat(32);
+const set = (over = {}) => lwk.payLockNotice(over.T || T, '33'.repeat(32), 1, spk, over.maker || maker);
+const { message, tx: toSign } = set();
+for (const part of ['33'.repeat(32) + ':1', String(terms.deadline), maker]) assert.ok(message.includes(part), part);
+assert.ok(toSign.startsWith('00000000' + '01') && toSign.includes('01' + '00'.repeat(8) + '016a'), 'no value, one empty output');
+assert.notStrictEqual(set({ maker: '03' + '44'.repeat(32) }).tx, toSign);
+assert.throws(() => set({ maker: 'x' }), /33 bytes/);
+assert.throws(() => lwk.payLockNoticeSignature(message, spk, toSign), /not signed/);
+
 console.log('paylock: ok');

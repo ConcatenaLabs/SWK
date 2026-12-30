@@ -194,6 +194,28 @@ whose lock spans more than 1,008 Bitcoin blocks or a buyer would refuse for an a
 moves, and refunds whose fee block producers do not accept. A refund paying its fee from a
 pot or a coin is not taken: it has a second input. Refunds count toward `--jobs-per-client`, and 10,000 are kept at once.
 
+**The buyer's notice.** The seller locks first, so a buyer who never pays holds the asset for
+hours at no cost. Before it locks, a seller may ask the buyer to name the bitcoin outputs it
+will pay from and to sign, with the key that owns each, that they are set aside for this one
+lock and this seller (BIP-322, `lwk_wollet::btc::notice`). It moves no bitcoin and asks the user
+nothing. `paylock notice` gives a node's wallet what to sign; `paylock check-notice` says why a
+seller should not lock, given the notices it knows, its own and those other sellers showed it.
+It asks the seller's own two nodes (the Bitcoin one needs no transaction index) and refuses an
+output that
+
+- is spent, is not the signer's, or does not cover the price;
+- is set aside for a lock still open, or came from one that is. What confirmed before the
+  oldest open lock cannot have, and is accepted without a look; the rest is followed back to
+  that height, over 25 transactions (`--trace`) and 24 blocks (`--window`) at most, however
+  many hops it made. What cannot be followed is refused only with `--surge`, for a seller that
+  is being flooded;
+- was set aside for a lock nobody paid, or was returned by that swap's own cancel, for 24 hours
+  after its deadline (`--cooldown`). Nothing further along is followed.
+
+A paid swap frees its bitcoin once the payment is in a block. A notice counts only when the
+output's owner signed it and its lock is on the chain (or was announced in the last two
+minutes), so nobody can set aside another's bitcoin.
+
 The Sequentia node must be fully synced and hold four outgoing connections on a
 public network: with fewer it reports `chain_operational: false`, and no lock is payable.
 

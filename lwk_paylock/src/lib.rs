@@ -18,6 +18,7 @@
 //! to decide that a swap is complete.
 
 pub mod http;
+pub mod notice;
 pub mod refunds;
 pub mod service;
 
