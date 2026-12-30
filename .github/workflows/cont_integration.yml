@@ -100,7 +100,20 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@stable
-      - run: choco install just
+      - name: Install just
+        shell: pwsh
+        run: |
+          $maxAttempts = 4
+          for ($attempt = 1; $attempt -le $maxAttempts; $attempt++) {
+            choco install just -y
+            # Chocolatey can exit 0 without installing the just shim.
+            if ($LASTEXITCODE -eq 0 -and (Get-Command just -ErrorAction SilentlyContinue)) {
+              just --version
+              if ($LASTEXITCODE -eq 0) { exit 0 }
+            }
+            if ($attempt -lt $maxAttempts) { Start-Sleep -Seconds (5 * $attempt) }
+          }
+          throw "Failed to install and verify just after $maxAttempts attempts"
       - run: just csharp-windows
       - run: ls target/release/csharp
       - uses: actions/setup-dotnet@v5
