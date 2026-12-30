@@ -696,9 +696,13 @@ Changes by file:
     code: the taker reveals the preimage only after ITS OWN nodes confirm the
     Sequentia funding's Bitcoin anchor height is at or above the BTC funding
     height, `anchorstatus` is ok, and the anchor is D confirmations deep
-    (D is a taker dial, default 1); the Sequentia transaction's finality IS its
-    anchor's Bitcoin finality, so no extra reorg timelocks are needed and the
-    CLTV timelocks are liveness only.
+    (the taker chooses D, which defaults to 1). A Sequentia block follows its
+    Bitcoin anchor. If a reorg replaces the anchor, the block leaves the chain,
+    but its transactions stay valid, return to the mempool, and can be mined
+    again even if the BTC lock disappears (see ConcatenaLabs/seqdex#156).
+    Waiting for more Bitcoin confirmations reduces the risk of such a reorg
+    but cannot eliminate it. CLTV timelocks are liveness only: they determine
+    when a refund becomes possible.
 - `examples/sequentia_sync.rs`: end-to-end watch-only sync against the live
   explorer (`cargo run -p lwk_wollet --example sequentia_sync`).
 - `tests/sequentia_stake_records.rs`: every stake record transaction the kit
