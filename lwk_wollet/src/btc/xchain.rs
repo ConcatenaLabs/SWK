@@ -11,10 +11,13 @@
 //! reveal the preimage only when, read from her OWN nodes (never the maker), the
 //! SEQ funding's Bitcoin anchor height A satisfies A >= H_btc, `anchorstatus` is
 //! "ok", and A is at least D Bitcoin-confirmations deep (D default 1, a TAKER dial
-//! — the same security as accepting that much BTC at 1 conf). There is NO
-//! value-scaled depth and NO reorg-protection timelock; the SEQ tx's finality IS
-//! its anchor Bitcoin block's finality (the chain follows Bitcoin reorgs in real
-//! time). The CLTV refund timelocks are LIVENESS only.
+//! with no automatic adjustment for swap value). A Sequentia block follows its
+//! Bitcoin anchor. If a reorg replaces the anchor, the block leaves the chain,
+//! but its transactions stay valid, return to the mempool, and can be mined
+//! again even if the BTC lock disappears (see ConcatenaLabs/seqdex#156).
+//! Waiting for more Bitcoin confirmations reduces the risk of such a reorg
+//! but cannot eliminate it. CLTV timelocks are liveness only: they determine
+//! when a refund becomes possible.
 //!
 //! Ported verbatim (logic-wise) from ambra_core's xchain.rs, swapping SwSigner for
 //! the kit's [`super::core`] derivation and reqwest::blocking for the blocking +

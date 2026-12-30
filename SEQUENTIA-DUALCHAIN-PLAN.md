@@ -35,12 +35,16 @@
 >
 > **Deviations from the plan**
 > - Safety requirements 2 and 3 (value-scaled BTC reorg buffer, wall-clock
->   timelock comparison) were deliberately superseded: Sequentia follows
->   Bitcoin reorgs in real time, so the Sequentia leg's finality IS its anchor
->   block's Bitcoin finality. The shipped reveal gate requires anchor height at
->   or above the BTC funding height, `anchorstatus` ok, and a taker-chosen
->   anchor confirmation depth (default 1); the CLTV timelocks are liveness
->   only. See `lwk_wollet/src/btc/xchain.rs`.
+>   timelock comparison) were deliberately superseded. A Sequentia block follows
+>   its Bitcoin anchor: if a reorg replaces the anchor, the block leaves the
+>   chain, but its transactions stay valid, return to the Sequentia mempool, and
+>   can be mined again even if the BTC lock disappears (see
+>   ConcatenaLabs/seqdex#156). Waiting for more Bitcoin confirmations reduces
+>   that risk without eliminating it. The shipped reveal gate requires anchor
+>   height at or above the BTC funding height, `anchorstatus` ok, and a
+>   taker-chosen anchor confirmation depth (default 1); the CLTV timelocks are
+>   liveness only (they determine when a refund becomes possible). See
+>   `lwk_wollet/src/btc/xchain.rs`.
 > - No `SwSigner::sign_btc_psbt`: the btc module derives its BIP84 keychain
 >   directly (bip39 + bip32, byte-identical results) and does not depend on
 >   `lwk_signer`, keeping the wasm build free of the jade/ledger deps.

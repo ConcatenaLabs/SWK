@@ -204,8 +204,12 @@ pub fn xchain_btc_claim(
 /// THE ANCHOR REVEAL GATE, evaluated from the wallet's OWN nodes. Returns
 /// `AnchorEvidence` (`{ ok, depth, seqAnchorHeight, ... }`). Reveal only when ok:
 /// the Sequentia block holding the asset leg must anchor at or above the
-/// Bitcoin-leg height, so a Bitcoin reorg that could undo the BTC lock also undoes
-/// the asset leg. This is the browser taker's entry to the audited Rust gate.
+/// Bitcoin funding height. This block follows its Bitcoin anchor. If a reorg
+/// replaces the anchor, the block leaves the chain, but its transactions stay
+/// valid, return to the Sequentia mempool, and can be mined again even if the BTC lock
+/// disappears. Waiting for more Bitcoin confirmations reduces the risk of
+/// such a reorg but cannot eliminate it. This is the browser taker's entry
+/// to the audited Rust gate.
 #[wasm_bindgen(js_name = xchainVerifySeqLeg)]
 pub async fn xchain_verify_seq_leg(
     seq_esplora: String,
