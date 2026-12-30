@@ -52,18 +52,42 @@ signs:
 * A taproot input is read as the wallet's by its key path only. The kit does not parse a
   descriptor with script paths, and the software signer signs key paths only.
 
-So: build the wallet from the signer's own descriptor (`Signer::wpkh_slip77_descriptor` and the
-like), show the user the reading, and sign with a scoped call, of either signer: one that signs
-only the inputs that reading names. `Signer.sign` and `SecretKey.sign` sign every input they can.
-The scoped calls, by binding:
+Build the wallet from the signer's own descriptor, such as `Signer::wpkh_slip77_descriptor`.
+Show the user the reading and sign only the inputs it names. Both `Signer` and `SecretKey`
+support the scoped calls below. Their plain `sign` methods sign every input they can.
 
-* JavaScript: `signOwn` for a transaction the wallet built, `signScoped` for one built by anyone
-  else, on `Signer` and on `SecretKey`.
-* Rust: `Wollet::own_inputs` or `Wollet::signing_scope` names the inputs, and
-  `SwSigner::sign_filtered` or `sign_with_seckey_filtered` signs only those.
-* Python, Kotlin, Swift and Go: `Wollet.own_inputs` names the inputs of a transaction the wallet
-  built, and `Signer.sign_inputs` or `SecretKey.sign_inputs` signs only those. These bindings
-  have no reading that names the inputs to sign of a PSET built by anyone else.
+| Binding | Wallet inputs | Sign a wallet-built PSET | Read a third-party PSET | Sign after approval |
+| --- | --- | --- | --- | --- |
+| Python | `own_inputs` | `sign_own` | `signing_scope` | `sign_scoped` |
+| Kotlin | `ownInputs` | `signOwn` | `signingScope` | `signScoped` |
+| Swift | `ownInputs` | `signOwn` | `signingScope` | `signScoped` |
+| JavaScript | selected by `signOwn` | `signOwn` | `signingScope` | `signScoped` |
+| Go | `OwnInputs` | `SignOwn` | `SigningScope` | `SignScoped` |
+| Rust | `Wollet::own_inputs` | `SwSigner::sign_filtered` | `Wollet::signing_scope` | `SwSigner::sign_filtered` |
+
+For a wallet-built PSET, `signer.sign_own(wollet, pset, allowed)` selects the wallet's
+inputs itself. To inspect the indices separately, use `wollet.own_inputs(pset)`.
+
+For a PSET from a site, counterparty or coordinator, use the following steps.
+The calls use Python spelling. Pass an empty list for `allowed` unless you need one
+of the additional hash types described below.
+
+1. Parse the JSON returned by `wollet.signing_scope(pset, allowed)`. If `refusal` is
+   non-null, stop and use `refusal.code` to explain why.
+2. Show the reading, including which inputs and outputs the signatures cover. Amounts
+   are decimal strings in atoms. Blinded outputs marked `hiddenToWallet` are excluded
+   from the balance.
+3. After approval, call `signer.sign_scoped(wollet, pset, allowed, digest)` with the
+   **digest from the reading the user saw** and the same list. The signer reads the PSET
+   again, ignoring supplied key origins. It refuses a changed reading (`digest-mismatch`)
+   or an incomplete set of new signatures (`not-all-signed`). The returned PSET has its
+   key origins removed.
+
+In Rust, pass the selected indices and allowed hash types to `SwSigner::sign_filtered` or
+`sign_with_seckey_filtered`. For a third-party PSET, call `lwk_wollet::strip_key_origins`
+before reading, check the scope digest again before signing, and use `Wollet::add_details`
+to restore the wallet's own origins. Check the signature count against the number of signed
+coins in the scope and strip key origins again before returning the PSET.
 
 ### Hash types
 
@@ -118,8 +142,8 @@ so offline `Signer`s can have `Wollet`s instance to enhance the validation perfo
 ## Sign the PSET
 Once you have performed enough validation, sign with a scoped call, which adds the signer's
 signatures to the inputs the reading named and to no other (the call in each binding is listed
-above). `Signer::sign`, used in the examples below on a transaction the wallet built itself,
-signs every input the signer can, whatever the reading showed.
+above). The examples below use a transaction the wallet built itself. The Python example
+uses `sign_own`. The plain `sign` calls in the other examples sign every input the signer can.
 
 Once the PSET has enough signatures, you can broadcast to the Liquid Network.
 

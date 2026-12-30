@@ -78,7 +78,7 @@ details = wollet.pset_details(pset)
 # ANCHOR_END: pset-details
 
 # ANCHOR: sign
-pset = signer.sign(pset)
+pset = signer.sign_own(wollet, pset, [])
 # ANCHOR_END: sign
 
 # ANCHOR: broadcast
