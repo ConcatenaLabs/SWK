@@ -1,5 +1,6 @@
-use crate::{LwkError, Mnemonic, Network, Pset, WolletDescriptor};
 use std::sync::Arc;
+
+use crate::{LwkError, Mnemonic, Network, Pset, Wollet, WolletDescriptor};
 
 #[derive(uniffi::Enum)]
 pub enum Singlesig {
@@ -98,7 +99,7 @@ impl Signer {
 
     /// Sign the given `pset`, with the hash type `all` (or `default`) only: a PSET that asks for
     /// any other is refused, signing nothing. To sign `single`, `all|anyonecanpay` or
-    /// `single|anyonecanpay`, name it in `sign_inputs`.
+    /// `single|anyonecanpay`, name it in `sign_own`, `sign_scoped` or `sign_inputs`.
     ///
     /// Note from an API perspective it would be better to consume the `pset` parameter so it would
     /// be clear the signed PSET is the returned one, but it's not possible with uniffi bindings
@@ -106,6 +107,49 @@ impl Signer {
         let mut pset = pset.inner();
         lwk_common::Signer::sign(&self.inner, &mut pset)?;
         Ok(Arc::new(pset.into()))
+    }
+
+    /// Sign a PSET this wallet built, limited to `Wollet::own_inputs`. Pass an empty
+    /// `allow_sighash` list for the default policy.
+    ///
+    /// **Warning:** Never call `sign_own` on a PSET you did not build yourself. It trusts
+    /// supplied key origins and can sign an issuance on a wallet coin. Use `sign_scoped`
+    /// for third-party PSETs.
+    ///
+    /// Scope and sighash refusals carry JSON (`{"refusal":{"code":...}}`). Wallet lock
+    /// errors and other signing errors are plain messages, including `No signature added`
+    /// when no new signature was added, as in JavaScript's `signOwn`.
+    pub fn sign_own(
+        &self,
+        wollet: &Wollet,
+        pset: &Pset,
+        allow_sighash: Vec<String>,
+    ) -> Result<Arc<Pset>, LwkError> {
+        crate::signing_scope::sign(wollet, pset, &allow_sighash, None, |p, only, allowed| {
+            self.inner.sign_filtered(p, Some(only), Some(allowed))
+        })
+    }
+
+    /// Sign a third-party PSET only if `Wollet::signing_scope` still gives `shown_digest`.
+    /// Returns a copy without key origins and with a signature added for each named coin.
+    ///
+    /// Scope, sighash, digest (`digest-mismatch`) and completeness (`not-all-signed`)
+    /// refusals carry JSON (`{"refusal":{"code":...}}`). Wallet lock errors and other
+    /// signing errors are plain messages.
+    pub fn sign_scoped(
+        &self,
+        wollet: &Wollet,
+        pset: &Pset,
+        allow_sighash: Vec<String>,
+        shown_digest: &str,
+    ) -> Result<Arc<Pset>, LwkError> {
+        crate::signing_scope::sign(
+            wollet,
+            pset,
+            &allow_sighash,
+            Some(shown_digest),
+            |p, only, allowed| self.inner.sign_filtered(p, Some(only), Some(allowed)),
+        )
     }
 
     /// Sign only the inputs of `pset` at the indices in `inputs`, those a reading of it named
@@ -119,7 +163,7 @@ impl Signer {
         inputs: Vec<u32>,
         allow_sighash: Vec<String>,
     ) -> Result<Arc<Pset>, LwkError> {
-        let allowed = crate::signer::allowed_sighash(&allow_sighash)?;
+        let allowed = crate::signer::allowed_sighash(&allow_sighash).map_err(|e| e.to_string())?;
         let mut pset = pset.inner();
         let only: Vec<usize> = inputs.iter().map(|i| *i as usize).collect();
         self.inner
@@ -197,13 +241,12 @@ impl Signer {
 
 /// The hash types a caller allows besides `all`, from the kit's names
 /// (`lwk_common::allowed_sighash_from_name`).
-pub(crate) fn allowed_sighash(names: &[String]) -> Result<Vec<u32>, LwkError> {
+pub(crate) fn allowed_sighash(
+    names: &[String],
+) -> Result<Vec<u32>, lwk_common::SighashNameRefusal> {
     names
         .iter()
-        .map(|n| {
-            lwk_common::allowed_sighash_from_name(n)
-                .map_err(|e| LwkError::Generic { msg: e.to_string() })
-        })
+        .map(|n| lwk_common::allowed_sighash_from_name(n))
         .collect()
 }
 

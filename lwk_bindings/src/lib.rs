@@ -27,6 +27,7 @@ mod precision;
 mod pset;
 mod pset_details;
 mod signer;
+mod signing_scope;
 mod store;
 mod test_env;
 mod tx_builder;

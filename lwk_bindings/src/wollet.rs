@@ -236,6 +236,22 @@ impl Wollet {
         Ok(own.into_iter().map(|i| i as u32).collect())
     }
 
+    /// Read what this wallet would sign on a PSET built by someone else, ignoring key origins.
+    ///
+    /// Returns the same JSON as JavaScript's `signingScope`. A refusal has a `refusal` object
+    /// with a stable `code`. Otherwise `refusal` is null and the reading includes `signed`,
+    /// `outputs`, `covered`, `balance`, `fees`, `issuances` and `digest`. Amounts are decimal
+    /// strings in atoms. Blinded outputs to this wallet are marked `hiddenToWallet` and
+    /// excluded from its balance. After approval, pass the displayed reading's `digest` and
+    /// the same `allow_sighash` list to `Signer::sign_scoped` or `SecretKey::sign_scoped`.
+    pub fn signing_scope(
+        &self,
+        pset: &Pset,
+        allow_sighash: Vec<String>,
+    ) -> Result<String, LwkError> {
+        crate::signing_scope::read(self, pset, &allow_sighash)
+    }
+
     /// Add wallet details to the PSET
     pub fn add_details(&self, pset: &Pset) -> Result<Arc<Pset>, LwkError> {
         let mut pset = pset.inner();
