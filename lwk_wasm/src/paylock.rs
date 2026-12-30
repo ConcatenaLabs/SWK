@@ -71,6 +71,13 @@ struct LockJson {
     receive_script_pubkey: String,
 }
 
+/// What a buyer signs to set a bitcoin output aside.
+#[derive(Serialize)]
+struct NoticeJson {
+    message: String,
+    tx: String,
+}
+
 /// The key roles of a payment lock, each its own branch under `m/7`.
 #[derive(Clone, Copy)]
 enum Role {
@@ -375,6 +382,45 @@ pub fn pay_lock_verify_claim(
         &mut |_| Ok(None),
     )?;
     Ok(())
+}
+
+/// What the owner of the bitcoin output `txid:vout` (at `script`, hex) signs to set it aside
+/// for this one lock: `{message, tx}`. `tx` spends an output that exists nowhere, at a value of
+/// zero, so signing it can move no bitcoin. Sign it as any transaction, then read the notice's
+/// signature with [`pay_lock_notice_signature`]. `maker` is the key the offer is signed with.
+#[wasm_bindgen(js_name = payLockNotice)]
+pub fn pay_lock_notice(
+    terms_json: &str,
+    txid: &str,
+    vout: u32,
+    script: &str,
+    maker: &str,
+) -> Result<JsValue, Error> {
+    use lwk_wollet::btc::notice;
+    let coin = lwk_wollet::bitcoin::OutPoint::new(txid.parse().map_err(bad)?, vout);
+    let script = lwk_wollet::bitcoin::ScriptBuf::from(pl::hex_decode(script)?);
+    let message = notice::message(&terms(terms_json)?, &coin, maker)?;
+    let tx = pl::hex_encode(&lwk_wollet::bitcoin::consensus::encode::serialize(
+        &notice::unsigned(&message, &script),
+    ));
+    Ok(serde_wasm_bindgen::to_value(&NoticeJson { message, tx })?)
+}
+
+/// The signature a notice carries, from the signed transaction of [`pay_lock_notice`], checked
+/// against the output's own script.
+#[wasm_bindgen(js_name = payLockNoticeSignature)]
+pub fn pay_lock_notice_signature(
+    message: &str,
+    script: &str,
+    signed: &str,
+) -> Result<String, Error> {
+    use lwk_wollet::btc::notice;
+    let tx = lwk_wollet::bitcoin::consensus::encode::deserialize(&pl::hex_decode(signed)?)
+        .map_err(bad)?;
+    let sig = notice::signature(&tx)?;
+    let script = lwk_wollet::bitcoin::ScriptBuf::from(pl::hex_decode(script)?);
+    notice::verify(message, &script, &sig)?;
+    Ok(sig)
 }
 
 /// The buyer's unsigned cancel of its own payment, as hex: every coin of the payment back

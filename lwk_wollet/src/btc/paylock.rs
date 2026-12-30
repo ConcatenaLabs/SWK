@@ -1537,9 +1537,6 @@ pub fn check_early_cancel(
     payment: &bitcoin::Transaction,
     deadline: u32,
 ) -> Result<Option<u64>, Error> {
-    use bitcoin::hashes::hash160;
-    use bitcoin::secp256k1::{Message, Secp256k1, XOnlyPublicKey};
-    use bitcoin::sighash::{Prevouts, SighashCache};
     if prevouts.len() != cancel.input.len() {
         return Err(gen("one output per input of the cancel is needed"));
     }
@@ -1568,76 +1565,8 @@ pub fn check_early_cancel(
             "the cancel's inputs must let its lock time count and hold no wait of their own (sequence 0xfffffffd)",
         ));
     }
-    let secp = Secp256k1::verification_only();
-    let mut cache = SighashCache::new(cancel);
-    let bad = |i: usize| {
-        gen(format!(
-            "the cancel's signature of input {i} does not verify"
-        ))
-    };
-    let partial = |i: usize| {
-        gen(format!(
-            "the cancel's signature of input {i} does not cover the whole transaction"
-        ))
-    };
-    for (i, (input, out)) in cancel.input.iter().zip(prevouts).enumerate() {
-        let (spk, w) = (&out.script_pubkey, &input.witness);
-        if !input.script_sig.is_empty() {
-            return if spk.is_witness_program() {
-                Err(bad(i))
-            } else {
-                Ok(None)
-            };
-        }
-        if spk.is_p2wpkh() {
-            let (Some(sig), Some(key), 2) = (w.nth(0), w.nth(1), w.len()) else {
-                return Err(bad(i));
-            };
-            if key.len() != 33
-                || hash160::Hash::hash(key).as_byte_array()[..] != spk.as_bytes()[2..]
-            {
-                return Err(bad(i));
-            }
-            let sig = bitcoin::ecdsa::Signature::from_slice(sig).map_err(|_| bad(i))?;
-            let mut low = sig.signature;
-            low.normalize_s();
-            if low != sig.signature {
-                return Err(bad(i)); // nodes do not relay it
-            }
-            if sig.sighash_type != bitcoin::EcdsaSighashType::All {
-                return Err(partial(i));
-            }
-            let hash = cache
-                .p2wpkh_signature_hash(i, spk, out.value, sig.sighash_type)
-                .map_err(gen)?;
-            let key = bitcoin::secp256k1::PublicKey::from_slice(key).map_err(|_| bad(i))?;
-            secp.verify_ecdsa(&Message::from_digest(hash.to_byte_array()), &low, &key)
-                .map_err(|_| bad(i))?;
-        } else if spk.is_p2tr() && w.is_empty() {
-            return Err(bad(i));
-        } else if spk.is_p2tr() && w.len() == 1 {
-            // BIP341: the default sighash is never written out, though the library reads it.
-            if w[0].len() == 65 && w[0][64] == 0 {
-                return Err(bad(i));
-            }
-            let sig = bitcoin::taproot::Signature::from_slice(&w[0]).map_err(|_| bad(i))?;
-            if !matches!(
-                sig.sighash_type,
-                bitcoin::TapSighashType::Default | bitcoin::TapSighashType::All
-            ) {
-                return Err(partial(i));
-            }
-            let hash = cache
-                .taproot_key_spend_signature_hash(i, &Prevouts::All(prevouts), sig.sighash_type)
-                .map_err(|_| bad(i))?;
-            let key = XOnlyPublicKey::from_slice(&spk.as_bytes()[2..]).map_err(|_| bad(i))?;
-            secp.verify_schnorr(
-                &sig.signature,
-                &Message::from_digest(hash.to_byte_array()),
-                &key,
-            )
-            .map_err(|_| bad(i))?;
-        } else {
+    for i in 0..cancel.input.len() {
+        if !verify_key_spend(cancel, prevouts, i)? {
             return Ok(None);
         }
     }
@@ -1659,6 +1588,86 @@ pub fn check_early_cancel(
         )));
     }
     Ok(Some(fee))
+}
+
+/// Checks the signature of input `i` of `tx`, over the outputs it spends (`prevouts`, in
+/// order). It must cover the whole transaction. `false` when the output is neither P2WPKH
+/// nor spent through a P2TR key: only a node can say.
+pub(crate) fn verify_key_spend(
+    tx: &bitcoin::Transaction,
+    prevouts: &[bitcoin::TxOut],
+    i: usize,
+) -> Result<bool, Error> {
+    use bitcoin::hashes::hash160;
+    use bitcoin::secp256k1::{Message, Secp256k1, XOnlyPublicKey};
+    use bitcoin::sighash::{Prevouts, SighashCache};
+    let secp = Secp256k1::verification_only();
+    let mut cache = SighashCache::new(tx);
+    let bad = || gen(format!("the cancel's signature of input {i} does not verify"));
+    let partial = || {
+        gen(format!(
+            "the cancel's signature of input {i} does not cover the whole transaction"
+        ))
+    };
+    let (input, out) = (&tx.input[i], &prevouts[i]);
+    let (spk, w) = (&out.script_pubkey, &input.witness);
+    if !input.script_sig.is_empty() {
+        return if spk.is_witness_program() {
+            Err(bad())
+        } else {
+            Ok(false)
+        };
+    }
+    if spk.is_p2wpkh() {
+        let (Some(sig), Some(key), 2) = (w.nth(0), w.nth(1), w.len()) else {
+            return Err(bad());
+        };
+        if key.len() != 33 || hash160::Hash::hash(key).as_byte_array()[..] != spk.as_bytes()[2..] {
+            return Err(bad());
+        }
+        let sig = bitcoin::ecdsa::Signature::from_slice(sig).map_err(|_| bad())?;
+        let mut low = sig.signature;
+        low.normalize_s();
+        if low != sig.signature {
+            return Err(bad()); // nodes do not relay it
+        }
+        if sig.sighash_type != bitcoin::EcdsaSighashType::All {
+            return Err(partial());
+        }
+        let hash = cache
+            .p2wpkh_signature_hash(i, spk, out.value, sig.sighash_type)
+            .map_err(gen)?;
+        let key = bitcoin::secp256k1::PublicKey::from_slice(key).map_err(|_| bad())?;
+        secp.verify_ecdsa(&Message::from_digest(hash.to_byte_array()), &low, &key)
+            .map_err(|_| bad())?;
+    } else if spk.is_p2tr() && w.is_empty() {
+        return Err(bad());
+    } else if spk.is_p2tr() && w.len() == 1 {
+        // BIP341: the default sighash is never written out, though the library reads it.
+        if w[0].len() == 65 && w[0][64] == 0 {
+            return Err(bad());
+        }
+        let sig = bitcoin::taproot::Signature::from_slice(&w[0]).map_err(|_| bad())?;
+        if !matches!(
+            sig.sighash_type,
+            bitcoin::TapSighashType::Default | bitcoin::TapSighashType::All
+        ) {
+            return Err(partial());
+        }
+        let hash = cache
+            .taproot_key_spend_signature_hash(i, &Prevouts::All(prevouts), sig.sighash_type)
+            .map_err(|_| bad())?;
+        let key = XOnlyPublicKey::from_slice(&spk.as_bytes()[2..]).map_err(|_| bad())?;
+        secp.verify_schnorr(
+            &sig.signature,
+            &Message::from_digest(hash.to_byte_array()),
+            &key,
+        )
+        .map_err(|_| bad())?;
+    } else {
+        return Ok(false);
+    }
+    Ok(true)
 }
 
 /// Refuses a swap's payment heavier than the fee tiers are priced for: above

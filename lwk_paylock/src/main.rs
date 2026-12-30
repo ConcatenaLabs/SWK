@@ -14,6 +14,9 @@
 //!                    [--fee-pot-asset A --fee-pot-atoms N]
 //! paylock check-funding --txid T,... [--asset A]
 //! paylock check-lock --terms T --lock TXID:VOUT [--fee-coin TXID:VOUT,...]
+//! paylock notice     --terms T --maker KEY --coin TXID:VOUT --script SPK [--signed HEX]
+//! paylock check-notice --terms T --maker KEY --coins C --book FILE [--surge] [--trace 25] [--window 24]
+//!                    [--cooldown SECS] [--unlocked SECS]
 //! paylock sign-claim --terms T --lock TXID:VOUT --key-file F --to SPK --fee N [--top-fee N|auto|none] [--value N]
 //!                    [--fee-pot | --fee-coin TXID:VOUT [--change SPK] [--wallet-signed HEX,...]]
 //! paylock complete   --terms T --lock TXID:VOUT --claim HEX --payment TXID [--send]
@@ -39,6 +42,12 @@
 //!
 //! `check-funding` says, for each transaction a seller's coins come from, whether a buyer
 //! would refuse a lock funded from it. A seller runs it before it locks.
+//!
+//! `notice` answers the transaction a buyer signs to set a bitcoin output aside for one lock
+//! (`tx`, spending `prevout` at a value of zero, which exists nowhere), and with `--signed` the
+//! signature the notice carries. `check-notice` says, before a seller locks, why it should not
+//! for a buyer who names the outputs `C` (`[{txid, vout, sig}]`); `FILE` holds the notices the
+//! seller knows, its own and other sellers' (see the `notice` module for the rules).
 //!
 //! `check-payment` says whether the buyer's signed payment meets the terms: it pays the
 //! price, a proof can carry it, and its `nLockTime` is at least the floor `F`. A wallet
@@ -529,6 +538,80 @@ fn run(cmd: &str, a: &Args) -> Result<Value, Error> {
             let checked =
                 paylock::check_swap_payment(&terms_of(a)?, &hex_decode(arg(a, "payment-hex")?)?);
             Ok(json!({"ok": checked.is_ok(), "reason": checked.err().map(|e| e.to_string())}))
+        }
+        "notice" => {
+            use lwk_wollet::btc::notice;
+            let coin: bitcoin::OutPoint = arg(a, "coin")?
+                .parse()
+                .map_err(|e| Error(format!("--coin: {e}")))?;
+            let script = bitcoin::ScriptBuf::from(hex_decode(arg(a, "script")?)?);
+            let message = notice::message(&terms_of(a)?, &coin, arg(a, "maker")?)?;
+            if let Some(h) = a.get("signed") {
+                let tx = bitcoin::consensus::encode::deserialize(&hex_decode(h)?)
+                    .map_err(|e| Error(format!("--signed: {e}")))?;
+                let sig = notice::signature(&tx)?;
+                notice::verify(&message, &script, &sig)?;
+                return Ok(json!({"message": message, "sig": sig}));
+            }
+            let first = notice::to_spend(&message, &script).compute_txid();
+            Ok(json!({
+                "message": message,
+                "tx": hex_encode(&bitcoin::consensus::encode::serialize(&notice::unsigned(&message, &script))),
+                "prevout": {"txid": first.to_string(), "vout": 0, "scriptPubKey": hex_encode(script.as_bytes()), "amount": 0},
+            }))
+        }
+        "check-notice" => {
+            use lwk_paylock::notice::{self, Notice, Rules};
+            let read = |k: &str| -> Result<Value, Error> {
+                let t = arg(a, k)?;
+                let text = if t.trim_start().starts_with('[') {
+                    t.to_string()
+                } else {
+                    std::fs::read_to_string(t).map_err(|e| Error(format!("{t}: {e}")))?
+                };
+                serde_json::from_str(&text).map_err(|e| Error(format!("--{k}: {e}")))
+            };
+            let mut rules = Rules {
+                surge: a.contains_key("surge"),
+                ..Rules::default()
+            };
+            let set = |k: &str, to: &mut u64| -> Result<(), Error> {
+                if a.contains_key(k) {
+                    *to = num(a, k)?;
+                }
+                Ok(())
+            };
+            let (mut trace, mut window) = (rules.trace as u64, rules.window as u64);
+            set("trace", &mut trace)?;
+            set("window", &mut window)?;
+            set("cooldown", &mut rules.cooldown)?;
+            set("unlocked", &mut rules.unlocked)?;
+            rules.trace = trace as usize;
+            rules.window = u32::try_from(window).map_err(|_| Error("--window".into()))?;
+            let coins = match notice::coins(&read("coins")?) {
+                Ok(c) => c,
+                Err(e) => {
+                    return Ok(json!({"ok": false, "refusal": {"code": "bad_notice", "why": e.0}}))
+                }
+            };
+            // Another's notice that does not read is nobody's.
+            let book: Vec<Notice> = read("book")?
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|n| Notice::from_json(n).ok())
+                .collect();
+            let r = notice::judge(
+                &btc()?,
+                &seq()?,
+                &terms_of(a)?,
+                arg(a, "maker")?,
+                &coins,
+                &book,
+                &rules,
+                service::now_secs(),
+            )?;
+            Ok(json!({"ok": r.is_none(), "refusal": r.map(|r| r.to_json())}))
         }
         "cancel" => {
             let values = arg(a, "values")?
