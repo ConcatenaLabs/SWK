@@ -379,18 +379,20 @@ pub fn pay_lock_verify_claim(
 
 /// The buyer's unsigned cancel of its own payment, as hex: every coin of the payment back
 /// to `to` (a scriptPubKey, hex), at the least fee that replaces it, or `fee` when higher.
-/// `values` are the satoshis its inputs spend, in order.
+/// `values` are the satoshis its inputs spend, in order. It is locked two blocks below
+/// `deadline`: sign it with that lock time, or whoever holds it can undo the payment.
 #[wasm_bindgen(js_name = payLockCancel)]
 pub fn pay_lock_cancel(
     payment: &str,
     values: Vec<u64>,
     to: &str,
     fee: u64,
+    deadline: u32,
 ) -> Result<String, Error> {
     let pay = pl::hex_decode(payment)?;
     let to = lwk_wollet::bitcoin::ScriptBuf::from(pl::hex_decode(to)?);
     let fee = fee.max(pl::cancel_fee_floor(&pay, &values, to.clone())?);
-    let tx = pl::cancel_template(&pay, &values, to, fee)?;
+    let tx = pl::cancel_template(&pay, &values, to, fee, deadline)?;
     Ok(pl::hex_encode(
         &lwk_wollet::bitcoin::consensus::encode::serialize(&tx),
     ))

@@ -81,7 +81,9 @@ lwk.payLockCheckPayment(T, pay);
 assert.throws(() => lwk.payLockCheckPayment(T, payment(lock.receiveScriptPubkey, terms.price_sat, 0)), /nLockTime/);
 assert.throws(() => lwk.payLockCheckPayment(T, payment(lock.receiveScriptPubkey, terms.price_sat - 1, terms.floor)), /price/);
 const spk = '0014' + '55'.repeat(20);
-assert.ok(lwk.payLockCancel(pay, new BigUint64Array([1_231_000n]), spk, 0n).startsWith('02000000' + '01' + '33'.repeat(32)));
+const cancel = lwk.payLockCancel(pay, new BigUint64Array([1_231_000n]), spk, 0n, terms.deadline);
+assert.ok(cancel.startsWith('02000000' + '01' + '33'.repeat(32)));
+assert.equal(Buffer.from(cancel.slice(-8), 'hex').readUInt32LE(), terms.deadline - 2);
 
 // The refund: the seller's key alone.
 assert.ok(seller.payLockSignRefund(9, T, tx, 0, TO, 5_000n, false, GENESIS).length > 0);
