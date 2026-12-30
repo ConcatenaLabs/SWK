@@ -62,9 +62,12 @@ transaction index (`-txindex=1`).
    - the lock's anchor is on the best chain of the buyer's own Bitcoin daemon;
    - no transaction in the lock's unburied ancestry (blocks anchored fewer than
      7 Bitcoin blocks below Bitcoin's tip) can fail for good after a Bitcoin
-     reorganization: a payment-proof claim, a peg-in, a stake record or a block
-     reward. So a seller that relocks what it just bought waits about an hour,
-       or funds the lock from older coins. `paylock check-funding` tells it which.
+     reorganization: a payment-proof claim, a peg-in, a stake or issuer record (or
+     the spend of one) or a block reward. Nor does any of them move an asset an
+     issuer can freeze, other than the one sold: one atom of a token of the seller's
+     own would let it freeze the lock out after a reorganization. So a seller that
+     relocks what it just bought waits about an hour, or funds the lock from older
+     coins. `paylock check-funding --asset <the asset sold>` tells it which.
 4. **The claim and the cancel.** `paylock sign-claim` signs the claim at the
    going fee and at the top tier (section 8.5). The fee is paid in the asset
    being moved, or from the fee pot (`--fee-pot`, spent beside the lock with the
@@ -162,7 +165,7 @@ A wallet without nodes of its own also asks the service two things, neither of
 which changes anything there. `POST /check-lock` with `{"terms", "lock"}` answers
 what `paylock check-lock` does, and once the lock is mined `lock_tx`,
 `lock_anchor`, `anchor_hash` and `btc_tip`, so the wallet repeats by itself every
-check that takes no node. `POST /check-funding` with `{"txids"}` answers
+check that takes no node. `POST /check-funding` with `{"txids", "asset"}` answers
 `{"ok", "refused"}`, what `paylock check-funding` does, for a seller choosing coins.
 The wallet takes the service's word for the rest (the certified child, the live
 tip, the ancestry), so it should ask more than one operator.
@@ -178,12 +181,18 @@ is on disk before the answer (`{"id", "held"}`): a wallet sends its lock on that
 
 The service sends the refund once it is due (60 Sequentia blocks after the first one
 anchored at `D`) and no payment is mined in the lock's heights, the next fee when one is
-refused, and again after a reorganization. It never sends one against a payment.
+refused or waits ten minutes in the mempool, and again after a reorganization. It never
+sends one against a payment, and looks for one again each time before it sends.
 `GET /refunds/<txid>:<vout>` answers `{"state", "refund_txids", "note"}` (`waiting`,
 `paid`, `sent`, `refunded`, `spent`) and none of the terms. A wallet restored from its
 phrase finds its locks in its own history, opens the notes, and follows each sale to its
 end. A sale is kept for 30 days after it ends, and for three hours when its lock never
-appears. Refunds count toward `--jobs-per-client`, and 10,000 are kept at once.
+appears and its deadline has passed. A lock that waits in the mempool, or that a node
+behind the chain does not show, is never a reason to forget it. `GET` adds `"problem"`
+when the last look stopped at one. The service refuses a sale, before its lock is sent,
+whose lock spans more than 1,008 Bitcoin blocks or a buyer would refuse for an asset it
+moves, and refunds whose fee block producers do not accept. A refund paying its fee from a
+pot or a coin is not taken: it has a second input. Refunds count toward `--jobs-per-client`, and 10,000 are kept at once.
 
 The Sequentia node must be fully synced and hold four outgoing connections on a
 public network: with fewer it reports `chain_operational: false`, and no lock is payable.

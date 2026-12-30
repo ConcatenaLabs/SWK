@@ -1506,7 +1506,7 @@ pub fn cancel_template(
     let total: u64 = prevout_values.iter().sum();
     let value = total
         .checked_sub(fee_sat)
-        .filter(|v| *v > 330)
+        .filter(|v| *v > 330 && *v >= to.minimal_non_dust().to_sat())
         .ok_or_else(|| gen("the cancel's fee leaves nothing to return"))?;
     let mut cancel = cancel_tx(&pay, value, to);
     cancel.lock_time = cancel_lock_time(deadline)?;
@@ -1517,13 +1517,19 @@ pub fn cancel_template(
 /// ([`cancel_due`]). Bitcoin takes a transaction locked at height `h` in block `h + 1`
 /// at the earliest, and its mempool from tip `h`.
 pub fn cancel_lock_time(deadline: u32) -> Result<bitcoin::absolute::LockTime, Error> {
-    bitcoin::absolute::LockTime::from_height(deadline.saturating_sub(CANCEL_BEFORE_DEADLINE))
+    let due = deadline
+        .checked_sub(CANCEL_BEFORE_DEADLINE)
+        .filter(|h| *h > 0)
+        .ok_or_else(|| gen("the deadline is too low for a cancel before it"))?;
+    bitcoin::absolute::LockTime::from_height(due)
         .map_err(|e| gen(format!("the deadline is not a block height: {e}")))
 }
 
 /// Checks a cancel no Bitcoin node judges yet, its lock time being ahead of the chain: the
 /// signature of every input against the output it spends (`prevouts`, in order), that it is
-/// final by the time it is due, and that it pays enough to replace `payment`. Returns its
+/// final by the time it is due, with no wait of its own on its inputs, and that it pays
+/// enough to replace `payment`, whose coins it spends. A signature must cover the whole
+/// transaction, or whoever sees the cancel could send its bitcoin elsewhere. Returns its
 /// fee, or `None` when an input is neither P2WPKH nor a P2TR key spend: only a node can say.
 pub fn check_early_cancel(
     cancel: &bitcoin::Transaction,
@@ -1545,11 +1551,33 @@ pub fn check_early_cancel(
             cancel.lock_time
         )));
     }
+    let coins = |t: &bitcoin::Transaction| {
+        let mut c: Vec<_> = t.input.iter().map(|i| i.previous_output).collect();
+        c.sort();
+        c
+    };
+    let spent = coins(cancel);
+    if spent.windows(2).any(|p| p[0] == p[1]) || spent != coins(payment) {
+        return Err(gen("the cancel does not spend exactly the payment's coins"));
+    }
+    // Bitcoin looks at the lock time first: a wait of an input's own would show only then.
+    if !cancel.is_lock_time_enabled()
+        || (cancel.version.0 >= 2 && cancel.input.iter().any(|i| i.sequence.is_relative_lock_time()))
+    {
+        return Err(gen(
+            "the cancel's inputs must let its lock time count and hold no wait of their own (sequence 0xfffffffd)",
+        ));
+    }
     let secp = Secp256k1::verification_only();
     let mut cache = SighashCache::new(cancel);
     let bad = |i: usize| {
         gen(format!(
             "the cancel's signature of input {i} does not verify"
+        ))
+    };
+    let partial = |i: usize| {
+        gen(format!(
+            "the cancel's signature of input {i} does not cover the whole transaction"
         ))
     };
     for (i, (input, out)) in cancel.input.iter().zip(prevouts).enumerate() {
@@ -1576,14 +1604,29 @@ pub fn check_early_cancel(
             if low != sig.signature {
                 return Err(bad(i)); // nodes do not relay it
             }
+            if sig.sighash_type != bitcoin::EcdsaSighashType::All {
+                return Err(partial(i));
+            }
             let hash = cache
                 .p2wpkh_signature_hash(i, spk, out.value, sig.sighash_type)
                 .map_err(gen)?;
             let key = bitcoin::secp256k1::PublicKey::from_slice(key).map_err(|_| bad(i))?;
             secp.verify_ecdsa(&Message::from_digest(hash.to_byte_array()), &low, &key)
                 .map_err(|_| bad(i))?;
+        } else if spk.is_p2tr() && w.is_empty() {
+            return Err(bad(i));
         } else if spk.is_p2tr() && w.len() == 1 {
+            // BIP341: the default sighash is never written out, though the library reads it.
+            if w[0].len() == 65 && w[0][64] == 0 {
+                return Err(bad(i));
+            }
             let sig = bitcoin::taproot::Signature::from_slice(&w[0]).map_err(|_| bad(i))?;
+            if !matches!(
+                sig.sighash_type,
+                bitcoin::TapSighashType::Default | bitcoin::TapSighashType::All
+            ) {
+                return Err(partial(i));
+            }
             let hash = cache
                 .taproot_key_spend_signature_hash(i, &Prevouts::All(prevouts), sig.sighash_type)
                 .map_err(|_| bad(i))?;
@@ -1599,14 +1642,18 @@ pub fn check_early_cancel(
         }
     }
     // The payment spends the same coins, in an order of its own.
-    let total: u64 = prevouts.iter().map(|o| o.value.to_sat()).sum();
-    let fee_of = |t: &bitcoin::Transaction| {
-        total.checked_sub(t.output.iter().map(|o| o.value.to_sat()).sum())
+    let sum = |outs: &[bitcoin::TxOut]| {
+        outs.iter()
+            .try_fold(0u64, |s, o| s.checked_add(o.value.to_sat()))
+            .filter(|s| *s <= bitcoin::Amount::MAX_MONEY.to_sat())
     };
+    let total = sum(prevouts).ok_or_else(|| gen("the coins are worth more than exist"))?;
+    let fee_of = |t: &bitcoin::Transaction| total.checked_sub(sum(&t.output)?);
     let fee = fee_of(cancel).ok_or_else(|| gen("the cancel spends less than it pays"))?;
     let pay_fee = fee_of(payment).ok_or_else(|| gen("the payment spends less than it pays"))?;
     let (size, pay_size) = (cancel.vsize() as u64, payment.vsize() as u64);
-    if fee < pay_fee + INCREMENTAL_RELAY_SAT_VB * size || fee * pay_size <= pay_fee * size {
+    if fee < pay_fee + INCREMENTAL_RELAY_SAT_VB * size || u128::from(fee) * u128::from(pay_size) <= u128::from(pay_fee) * u128::from(size)
+    {
         return Err(gen(format!(
             "the cancel pays {fee} sat, not enough to replace the payment, which pays {pay_fee}"
         )));
@@ -1651,14 +1698,15 @@ pub fn check_swap_payment(terms: &PayLockTerms, payment_raw: &[u8]) -> Result<()
     }
     let held = match pay.lock_time {
         bitcoin::absolute::LockTime::Blocks(h) => {
-            h.to_consensus_u32() >= terms.floor && pay.is_lock_time_enabled()
+            (terms.floor..terms.deadline).contains(&h.to_consensus_u32())
+                && pay.is_lock_time_enabled()
         }
         bitcoin::absolute::LockTime::Seconds(_) => false,
     };
     if !held {
         return Err(gen(format!(
-            "the payment needs an nLockTime of at least the floor F ({}), and an input that enforces it",
-            terms.floor
+            "the payment needs an nLockTime of at least the floor F ({}) and below the deadline D ({}), and an input that enforces it",
+            terms.floor, terms.deadline
         )));
     }
     Ok(())
@@ -2395,6 +2443,7 @@ mod tests {
             (BtcLockTime::ZERO, rbf),
             (BtcLockTime::from_time(1_700_000_000).unwrap(), rbf),
             (at(t.floor), 0xffff_ffff),
+            (at(t.deadline), rbf), // mined after the deadline at the earliest
         ] {
             let e = check(pay(lock, seq, t.price_sat, 1)).unwrap_err();
             assert!(e.to_string().contains("nLockTime"), "{e}");
@@ -2486,8 +2535,47 @@ mod tests {
                 .to_string()
                 .contains(&format!("input {i}")));
             t.input[i].witness = bitcoin::Witness::new();
-            assert!(!matches!(check(&t), Ok(Some(_))), "{i}");
+            assert!(check(&t).is_err(), "{i}");
         }
+        // A wait of an input's own, or inputs that switch the lock time off: Bitcoin says
+        // "non-final" and nothing of either until the cancel is due.
+        for seq in [[10, 0xffff_fffd], [0xffff_ffff, 0xffff_ffff]] {
+            let mut t = good.clone();
+            for (i, s) in t.input.iter_mut().zip(seq) {
+                i.sequence = bitcoin::Sequence(s);
+            }
+            sign(&mut t);
+            let e = check(&t).unwrap_err().to_string();
+            assert!(e.contains("no wait of their own"), "{e}");
+        }
+        // The default sighash written out: the library reads it, Bitcoin refuses it, and the
+        // transaction id is the good cancel's.
+        let mut t = good.clone();
+        let mut long = t.input[1].witness.nth(0).unwrap().to_vec();
+        long.push(0);
+        t.input[1].witness = bitcoin::Witness::from_slice(&[long]);
+        assert_eq!(t.compute_txid(), good.compute_txid());
+        assert!(check(&t).unwrap_err().to_string().contains("input 1"));
+        // A signature that leaves the outputs open to whoever sees it.
+        let mut t = good.clone();
+        let h = SighashCache::new(&t)
+            .p2wpkh_signature_hash(0, &wpkh, prev[0].value, EcdsaSighashType::None)
+            .unwrap();
+        t.input[0].witness = bitcoin::Witness::p2wpkh(
+            &bitcoin::ecdsa::Signature {
+                signature: secp.sign_ecdsa(&Message::from_digest(h.to_byte_array()), &sk),
+                sighash_type: EcdsaSighashType::None,
+            },
+            &pk.0,
+        );
+        let e = check(&t).unwrap_err().to_string();
+        assert!(e.contains("does not cover"), "{e}");
+        // Other coins than the payment's.
+        let mut t = good.clone();
+        t.input[1].previous_output.vout = 7;
+        sign(&mut t);
+        assert!(check(&t).unwrap_err().to_string().contains("exactly"));
+        assert!(cancel_lock_time(1).is_err() && cancel_lock_time(2).is_err());
         // Another's key, over the right transaction.
         let mut t = good.clone();
         let other = bitcoin::ScriptBuf::from([&[0x00, 0x14][..], &[9; 20]].concat());

@@ -12,7 +12,7 @@
 //! paylock activation
 //! paylock terms      --asset A --atoms N --price SAT --buyer X --seller X --receive-key K [--floor F] [--deadline D] [--margin 6]
 //!                    [--fee-pot-asset A --fee-pot-atoms N]
-//! paylock check-funding --txid T,...
+//! paylock check-funding --txid T,... [--asset A]
 //! paylock check-lock --terms T --lock TXID:VOUT [--fee-coin TXID:VOUT,...]
 //! paylock sign-claim --terms T --lock TXID:VOUT --key-file F --to SPK --fee N [--top-fee N|auto|none] [--value N]
 //!                    [--fee-pot | --fee-coin TXID:VOUT [--change SPK] [--wallet-signed HEX,...]]
@@ -330,16 +330,16 @@ fn run(cmd: &str, a: &Args) -> Result<Value, Error> {
         }
         "check-funding" => {
             let (seq, btc) = (seq()?, btc()?);
-            let mut refused = serde_json::Map::new();
-            for t in arg(a, "txid")?.split(',') {
-                let txid = t
-                    .trim()
-                    .parse()
-                    .map_err(|e| Error(format!("--txid: {e}")))?;
-                if let Some(why) = seq.funding_reason(&btc, &txid)? {
-                    refused.insert(t.trim().to_string(), json!(why));
-                }
-            }
+            let txids = arg(a, "txid")?
+                .split(',')
+                .map(|t| t.trim().parse())
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| Error(format!("--txid: {e}")))?;
+            let asset = a
+                .get("asset")
+                .map(|x| x.parse().map_err(|e| Error(format!("--asset: {e}"))))
+                .transpose()?;
+            let refused = seq.funding_reasons(&btc, &txids, asset.as_ref())?;
             Ok(json!({"ok": refused.is_empty(), "refused": refused}))
         }
         "check-lock" => {
@@ -547,7 +547,9 @@ fn run(cmd: &str, a: &Args) -> Result<Value, Error> {
                 Some(_) => num(a, "fee")?,
                 None => floor,
             };
-            let tx = paylock::cancel_template(&pay, &values, to, fee, num(a, "deadline")? as u32)?;
+            let deadline =
+                u32::try_from(num(a, "deadline")?).map_err(|_| Error("--deadline".into()))?;
+            let tx = paylock::cancel_template(&pay, &values, to, fee, deadline)?;
             Ok(json!({
                 "hex": hex_encode(&bitcoin::consensus::encode::serialize(&tx)),
                 "txid": tx.compute_txid().to_string(),
@@ -677,6 +679,10 @@ fn run(cmd: &str, a: &Args) -> Result<Value, Error> {
                 service::Clients {
                     seq: seq_with(t)?,
                     btc: BtcChain {
+                        rpc: rpc_with("BTC", t)?,
+                    },
+                    seq_refunds: seq_with(t)?,
+                    btc_refunds: BtcChain {
                         rpc: rpc_with("BTC", t)?,
                     },
                     seq_cancels: seq_with(tc)?,

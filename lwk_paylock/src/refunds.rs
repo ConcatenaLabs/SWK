@@ -22,7 +22,7 @@ use lwk_wollet::elements::{BlockHash, OutPoint, Transaction};
 use serde_json::{json, Value};
 
 use crate::service::{job_id, now_secs};
-use crate::{BtcChain, Error, SeqChain, TxStatus};
+use crate::{BtcChain, Error, Found, SeqChain, TxStatus};
 
 /// Signed refunds one sale carries: the same refund at rising fees.
 pub const MAX_REFUNDS: usize = 4;
@@ -30,8 +30,12 @@ pub const MAX_REFUNDS: usize = 4;
 pub const MAX_NOTE: usize = 1024;
 /// Sequentia blocks between the first block anchored at the deadline and the refund.
 pub const REFUND_AFTER: u32 = 60;
-/// How long a sale is kept whose lock never appeared on the chain.
+/// How long a sale is kept at least whose lock is not on the chain.
 const UNSEEN_SECS: u64 = 3 * 3600;
+/// How long a refund may wait in the mempool before the next fee is tried.
+const RAISE_SECS: u64 = 600;
+/// The Bitcoin blocks one look reads for a payment; the next look goes on from there.
+const SCAN_BLOCKS: u32 = 50;
 /// How often one sale is looked at, and how long one pass may take.
 const EVERY: u64 = 20;
 const PASS: Duration = Duration::from_secs(5);
@@ -92,10 +96,20 @@ pub struct Sale {
     pub state: State,
     /// Whether the lock was ever seen in a block.
     seen: bool,
-    received: u64,
+    /// When it was handed over.
+    pub received: u64,
     ended: u64,
-    looked: u64,
+    /// When it was last looked at.
+    pub looked: u64,
     client: String,
+    /// The last block read for a payment, none being in it or in the lock's heights below.
+    scanned: Option<(u32, String)>,
+    /// The payment found, by its block.
+    paid: Option<Found>,
+    /// The refund seen pooled last, by its place, and since when.
+    pooled: Option<(usize, u64)>,
+    /// Why the last look went no further, for whoever reads the sale.
+    problem: String,
 }
 
 fn tx(hex: &str) -> Result<Transaction, Error> {
@@ -105,8 +119,15 @@ fn tx(hex: &str) -> Result<Transaction, Error> {
 impl Sale {
     /// Reads `{terms, lock, lock_tx, refunds, note}` as a wallet posts it. The lock's
     /// transaction shows that these terms make this lock: nothing is on the chain yet.
-    pub fn from_request(v: &Value, genesis: BlockHash) -> Result<Sale, Error> {
+    /// The lock may span `max_window` Bitcoin blocks at most: they are all read for a payment.
+    pub fn from_request(v: &Value, genesis: BlockHash, max_window: u32) -> Result<Sale, Error> {
         let terms = PayLockTerms::from_json(&v["terms"])?;
+        let span = terms.deadline - terms.floor;
+        if span > max_window {
+            return Err(Error(format!(
+                "the lock spans {span} Bitcoin blocks from its floor to its deadline; this service takes at most {max_window}"
+            )));
+        }
         let lock = crate::outpoint(v["lock"].as_str().unwrap_or_default())?;
         let lock_tx = tx(v["lock_tx"].as_str().unwrap_or_default())?;
         if lock_tx.txid() != lock.txid
@@ -124,7 +145,7 @@ impl Sale {
     }
 
     fn parse(v: &Value, terms: PayLockTerms, lock: OutPoint) -> Result<Sale, Error> {
-        let refunds = v["refunds"]
+        let mut refunds = v["refunds"]
             .as_array()
             .into_iter()
             .flatten()
@@ -134,6 +155,13 @@ impl Sale {
             return Err(Error(format!(
                 "a sale carries 1 to {MAX_REFUNDS} signed refunds"
             )));
+        }
+        let fees: Vec<_> = refunds.iter().map(paylock::fee_of).collect();
+        if fees
+            .iter()
+            .all(|f| f.is_some() && f.map(|x| x.0) == fees[0].map(|x| x.0))
+        {
+            refunds.sort_by_key(|r| paylock::fee_of(r).map(|f| f.1));
         }
         let note = v["note"].as_str().unwrap_or_default().to_string();
         if note.len() > 2 * MAX_NOTE || hex_decode(&note).is_err() {
@@ -153,6 +181,10 @@ impl Sale {
             ended: 0,
             looked: 0,
             client: String::new(),
+            scanned: None,
+            paid: None,
+            pooled: None,
+            problem: String::new(),
         })
     }
 
@@ -178,8 +210,70 @@ impl Sale {
     /// What a read returns: where the sale stands, the refund's ids and the sealed note,
     /// and none of the terms.
     pub fn public_json(&self) -> Value {
-        json!({"id": self.id, "state": self.state.name(), "note": self.note,
-            "refund_txids": self.refunds.iter().map(|r| r.txid().to_string()).collect::<Vec<_>>()})
+        let mut v = json!({"id": self.id, "state": self.state.name(), "note": self.note,
+            "refund_txids": self.refunds.iter().map(|r| r.txid().to_string()).collect::<Vec<_>>()});
+        if !self.problem.is_empty() {
+            v["problem"] = json!(self.problem);
+        }
+        v
+    }
+
+    /// Counts the pooled refund as waiting `secs` longer.
+    pub fn waited(&mut self, secs: u64) {
+        if let Some(p) = &mut self.pooled {
+            p.1 = p.1.saturating_sub(secs);
+        }
+    }
+
+    /// Whether a lock that is not on the chain can be forgotten: it is in no mempool, the
+    /// wallet had its time, a node that is up to date says so, and the deadline has passed (no
+    /// buyer pays such a lock any more). One that was on the chain is kept a week of blocks
+    /// longer, in case a reorganization brings it back.
+    fn hopeless(&self, seq: &SeqChain, lock: &TxStatus, btc_tip: u32) -> Result<bool, Error> {
+        let kept = if self.seen {
+            paylock::MAX_DEADLINE_AHEAD
+        } else {
+            0
+        };
+        Ok(!matches!(lock, TxStatus::Pooled)
+            && btc_tip >= self.terms.deadline.saturating_add(kept)
+            && now_secs().saturating_sub(self.received) > UNSEEN_SECS
+            && seq.live()?)
+    }
+
+    /// Whether a payment is mined in the lock's heights; `None` when more blocks are left to
+    /// read. What was read stands while its last block does.
+    fn paid(&mut self, btc: &BtcChain) -> Result<Option<bool>, Error> {
+        if let Some(p) = &self.paid {
+            if btc.holds(p.height, &p.block)? {
+                return Ok(Some(true));
+            }
+            self.paid = None;
+        }
+        if let Some((h, hash)) = &self.scanned {
+            if !btc.holds(*h, hash)? {
+                self.scanned = None;
+            }
+        }
+        let from = self.scanned.as_ref().map_or(self.terms.floor, |s| s.0) + 1;
+        let to = self
+            .terms
+            .deadline
+            .min(from.saturating_add(SCAN_BLOCKS - 1));
+        let script = self.terms.receive_script_pubkey();
+        for h in from..=to {
+            let block = btc.block_hash(h)?;
+            if let Some(txid) = btc.paid_in(&block, script.as_bytes(), self.terms.price_sat)? {
+                self.paid = Some(Found {
+                    height: h,
+                    block,
+                    txid,
+                });
+                return Ok(Some(true));
+            }
+            self.scanned = Some((h, block));
+        }
+        Ok((to >= self.terms.deadline).then_some(false))
     }
 
     /// Reads where the lock stands and sends the refund when it is due. `Ok(false)` when
@@ -189,9 +283,10 @@ impl Sale {
             let mined = |t: &Transaction| -> Result<bool, Error> {
                 Ok(matches!(seq.status(&t.txid())?, TxStatus::Mined(_)))
             };
-            let state = if !matches!(seq.status(&self.lock.txid)?, TxStatus::Mined(_)) {
+            let lock = seq.status(&self.lock.txid)?;
+            let state = if !matches!(lock, TxStatus::Mined(_)) {
                 // Not mined yet, or dropped by a reorganization: the wallet sends it again.
-                if !self.seen && now_secs().saturating_sub(self.received) > UNSEEN_SECS {
+                if self.hopeless(seq, &lock, btc_tip)? {
                     return Ok(false);
                 }
                 State::Waiting
@@ -221,29 +316,48 @@ impl Sale {
         }
         match seq.first_anchored_at(self.terms.refund_at)? {
             // One block early costs a refusal; the node decides.
-            Some(b) if seq.height()? + 1 >= b.height + REFUND_AFTER => {}
+            Some(b) if seq.height()? + 1 >= b.height + REFUND_AFTER => {
+                // The heights below the deadline are read on the chain Sequentia stands on.
+                let mut hash = b.anchor_hash;
+                hash.reverse();
+                if !btc.holds(b.anchor_height, &hex_encode(&hash))? {
+                    return Err(Error(
+                        "the Bitcoin daemon does not have the block Sequentia is anchored to: the refund waits".into(),
+                    ));
+                }
+            }
             _ => return Ok(true),
         }
-        if self.state != State::Sent {
-            let paid = btc.paid_to(
-                self.terms.receive_script_pubkey().as_bytes(),
-                self.terms.price_sat,
-                self.terms.floor + 1,
-                self.terms.deadline,
-            )?;
-            if paid.is_some() {
+        // Asked again after the refund was sent too: a reorganization of Bitcoin can bring a
+        // payment in, and then the lock is the buyer's.
+        match self.paid(btc)? {
+            Some(true) => {
                 self.state = State::Paid;
                 return Ok(true);
             }
+            Some(false) => {}
+            None => return Ok(true),
         }
-        for r in &self.refunds {
-            if matches!(seq.status(&r.txid())?, TxStatus::Pooled) {
-                self.state = State::Sent;
+        let mut from = 0;
+        for (i, r) in self.refunds.iter().enumerate() {
+            if !matches!(seq.status(&r.txid())?, TxStatus::Pooled) {
+                continue;
+            }
+            self.state = State::Sent;
+            let since = match self.pooled {
+                Some((n, since)) if n == i => since,
+                _ => now_secs(),
+            };
+            self.pooled = Some((i, since));
+            if now_secs().saturating_sub(since) < RAISE_SECS {
                 return Ok(true);
             }
+            // It waits too long at this fee: the next one replaces it, if the node agrees.
+            self.pooled = Some((i, now_secs()));
+            from = i + 1;
         }
         let mut refused = None;
-        for r in &self.refunds {
+        for r in &self.refunds[from..] {
             match seq.send(r) {
                 Ok(_) => {
                     self.state = State::Sent;
@@ -253,8 +367,8 @@ impl Sale {
             }
         }
         match refused {
-            Some(e) => Err(e),
-            None => Ok(true),
+            Some(e) if from == 0 => Err(e),
+            _ => Ok(true),
         }
     }
 }
@@ -378,7 +492,9 @@ pub fn tick(
             false
         } else {
             // A failed look is made again at the next turn.
-            s.tick(seq, btc, btc_tip).unwrap_or(true)
+            let r = s.tick(seq, btc, btc_tip);
+            s.problem = r.as_ref().err().map(|e| e.0.clone()).unwrap_or_default();
+            r.unwrap_or(true)
         };
         s.looked = now;
         worked += 1;
@@ -388,7 +504,9 @@ pub fn tick(
             continue;
         }
         if s.to_stored() != before {
-            let _ = st.save(&s);
+            if let Err(e) = st.save(&s) {
+                eprintln!("paylock: the sale {id} is not on disk as it stands: {e}");
+            }
         }
         st.sales.insert(id, s);
     }

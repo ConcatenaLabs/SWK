@@ -470,6 +470,13 @@ impl SeqChain {
         }
     }
 
+    /// Whether the node takes its chain for live and up to date (`getposfinality`).
+    pub fn live(&self) -> Result<bool, Error> {
+        let v = self.rpc.call("getposfinality", json!([]))?;
+        Ok(v["anchorstatus"].as_str() == Some("standing")
+            && v["chain_operational"].as_bool() == Some(true))
+    }
+
     /// A block's header as the node reports it, finality fields included.
     fn header(&self, hash: &str) -> Result<Value, Error> {
         Ok(self.rpc.call("getblockheader", json!([hash, true]))?)
@@ -479,7 +486,12 @@ impl SeqChain {
     /// in words a wallet can show; empty when they do. It reads the lock's block, its child
     /// and the tip from this node, the lock's anchor from the buyer's own Bitcoin daemon,
     /// and the lock's unburied ancestry. What cannot be read counts against the lock.
-    pub fn lock_reasons(&self, btc: &BtcChain, lock: &Txid) -> Result<Vec<String>, Error> {
+    pub fn lock_reasons(
+        &self,
+        btc: &BtcChain,
+        lock: &Txid,
+        asset: &AssetId,
+    ) -> Result<Vec<String>, Error> {
         let v = self
             .rpc
             .call("getrawtransaction", json!([lock.to_string(), true]))?;
@@ -505,75 +517,186 @@ impl SeqChain {
             None
         };
         let mut why = lock_block_reasons(&block, child.as_ref(), &tip, btc_hash.as_deref());
-        why.extend(self.ancestry_reason(lock, btc_tip)?);
+        why.extend(self.ancestry_reason(
+            &mut Ancestry::default(),
+            lock,
+            btc_tip,
+            Some(asset),
+            LOCK_ANCESTRY_BUDGET,
+        )?);
         Ok(why)
     }
 
-    /// Why a buyer would refuse a lock funded from this mined transaction's outputs, if it
-    /// would: the ancestry check of [`SeqChain::lock_reasons`]. A seller runs it on the
-    /// transactions its coins come from before it locks.
-    pub fn funding_reason(&self, btc: &BtcChain, txid: &Txid) -> Result<Option<String>, Error> {
-        self.ancestry_reason(txid, btc.tip()?)
+    /// Which of these mined transactions a buyer would refuse a lock funded from, and why: the
+    /// ancestry check of [`SeqChain::lock_reasons`]. A seller of `asset` runs it on the
+    /// transactions its coins come from before it locks. The ones that pass, pass together:
+    /// a buyer examines the ancestry of all the lock's coins as one.
+    pub fn funding_reasons(
+        &self,
+        btc: &BtcChain,
+        txids: &[Txid],
+        asset: Option<&AssetId>,
+    ) -> Result<std::collections::BTreeMap<String, String>, Error> {
+        let btc_tip = btc.tip()?;
+        let mut seen = Ancestry::default();
+        let mut refused = std::collections::BTreeMap::new();
+        for t in txids {
+            let room = LOCK_ANCESTRY_BUDGET - LOCK_ANCESTRY_SPARE;
+            if let Some(why) = self.ancestry_reason(&mut seen, t, btc_tip, asset, room)? {
+                refused.insert(t.to_string(), why);
+            }
+        }
+        Ok(refused)
     }
 
-    /// Why the lock's unburied ancestry (the lock and every ancestor in a block anchored
-    /// fewer than [`LOCK_ANCESTRY_DEPTH`] Bitcoin blocks below Bitcoin's tip) makes it not
-    /// payable: it holds a transaction a Bitcoin reorganization can make fail for good, or
-    /// it could not be examined whole.
-    fn ancestry_reason(&self, lock: &Txid, btc_tip: u32) -> Result<Option<String>, Error> {
-        let mut todo = vec![*lock];
-        let mut seen = std::collections::HashSet::new();
-        let mut anchors: std::collections::HashMap<String, u32> = Default::default();
-        while let Some(txid) = todo.pop() {
-            if !seen.insert(txid) {
-                continue;
-            }
-            if seen.len() > LOCK_ANCESTRY_BUDGET {
-                return Ok(Some(format!(
-                    "the lock's recent ancestry is larger than this check examines \
-                     ({LOCK_ANCESTRY_BUDGET} transactions): a lock funded from older coins passes"
-                )));
-            }
-            let v = self
-                .rpc
-                .call("getrawtransaction", json!([txid.to_string(), true]))?;
-            let Some(hash) = v.get("blockhash").and_then(Value::as_str) else {
-                return Ok(Some(format!(
-                    "the lock's ancestor {txid} is not in a block of the active chain"
-                )));
-            };
-            let anchor = match anchors.get(hash) {
-                Some(a) => *a,
-                None => {
-                    let h = self.header(hash)?;
-                    if h.get("confirmations").and_then(Value::as_i64).unwrap_or(-1) < 1 {
-                        return Ok(Some(format!(
-                            "the lock's ancestor {txid} is not in a block of the active chain"
-                        )));
-                    }
-                    let a = u32_of(&h, "anchorheight")?;
-                    anchors.insert(hash.to_string(), a);
-                    a
+    /// The assets whose issuer can freeze them (`getsupervisedassets`).
+    pub fn supervised_assets(&self) -> Result<std::collections::HashSet<AssetId>, Error> {
+        let v = self.rpc.call("getsupervisedassets", json!([]))?;
+        v.as_array()
+            .ok_or_else(|| err("getsupervisedassets"))?
+            .iter()
+            .map(|e| {
+                e["asset"]
+                    .as_str()
+                    .and_then(|a| a.parse().ok())
+                    .ok_or_else(|| err("getsupervisedassets"))
+            })
+            .collect()
+    }
+
+    /// Reads a mined transaction, and whether its block is buried; the reason when it is not
+    /// in a block of the active chain.
+    fn ancestor(
+        &self,
+        a: &mut Ancestry,
+        txid: &Txid,
+        btc_tip: u32,
+    ) -> Result<Option<String>, Error> {
+        let v = self
+            .rpc
+            .call("getrawtransaction", json!([txid.to_string(), true]))?;
+        let gone = || format!("the lock's ancestor {txid} is not in a block of the active chain");
+        let Some(hash) = v.get("blockhash").and_then(Value::as_str) else {
+            return Ok(Some(gone()));
+        };
+        let anchor = match a.anchors.get(hash) {
+            Some(h) => *h,
+            None => {
+                let h = self.header(hash)?;
+                if h.get("confirmations").and_then(Value::as_i64).unwrap_or(-1) < 1 {
+                    return Ok(Some(gone()));
                 }
-            };
-            if btc_tip.saturating_sub(anchor) >= LOCK_ANCESTRY_DEPTH {
-                continue;
+                let at = u32_of(&h, "anchorheight")?;
+                a.anchors.insert(hash.to_string(), at);
+                at
             }
-            let hex = v
-                .get("hex")
-                .and_then(Value::as_str)
-                .ok_or_else(|| err("hex"))?;
-            let tx: Transaction = deserialize(&hex_decode(hex)?).map_err(err)?;
-            if let Some(class) = reorg_fragile(&tx) {
-                return Ok(Some(format!(
-                    "the lock is funded from a transaction that a Bitcoin reorganization can make \
-                     fail for good ({class} {txid}), and with it the lock"
-                )));
-            }
-            todo.extend(tx.input.iter().map(|i| i.previous_output.txid));
-        }
+        };
+        let hex = v
+            .get("hex")
+            .and_then(Value::as_str)
+            .ok_or_else(|| err("hex"))?;
+        let tx: Transaction = deserialize(&hex_decode(hex)?).map_err(err)?;
+        let buried = btc_tip.saturating_sub(anchor) >= LOCK_ANCESTRY_DEPTH;
+        a.txs.insert(*txid, (tx, buried));
         Ok(None)
     }
+
+    /// Why the unburied ancestry of `root` (it and every ancestor in a block anchored
+    /// fewer than [`LOCK_ANCESTRY_DEPTH`] Bitcoin blocks below Bitcoin's tip) makes a lock of
+    /// `asset` not payable: it holds a transaction a Bitcoin reorganization can make fail for
+    /// good, or that the issuer of another asset can stop after one; or it could not be
+    /// examined whole, with what `a` passed already, in `budget` transactions.
+    fn ancestry_reason(
+        &self,
+        a: &mut Ancestry,
+        root: &Txid,
+        btc_tip: u32,
+        asset: Option<&AssetId>,
+        budget: usize,
+    ) -> Result<Option<String>, Error> {
+        let mut todo = vec![*root];
+        let mut seen = std::collections::HashSet::new();
+        let mut spends = vec![];
+        let fails = |class: &str, txid: &Txid| {
+            Ok(Some(format!(
+                "the lock is funded from a transaction that a Bitcoin reorganization can make \
+                 fail for good ({class} {txid}), and with it the lock"
+            )))
+        };
+        while let Some(txid) = todo.pop() {
+            if a.passed.contains(&txid) || !seen.insert(txid) {
+                continue;
+            }
+            if a.passed.len() + seen.len() > budget || a.txs.len() > 2 * LOCK_ANCESTRY_BUDGET {
+                return Ok(Some(format!(
+                    "the lock's recent ancestry is larger than this check examines \
+                     ({budget} transactions): a lock funded from older coins passes"
+                )));
+            }
+            if !a.txs.contains_key(&txid) {
+                if let Some(why) = self.ancestor(a, &txid, btc_tip)? {
+                    return Ok(Some(why));
+                }
+            }
+            let (tx, buried) = &a.txs[&txid];
+            if *buried {
+                continue;
+            }
+            if let Some(class) = reorg_fragile(tx) {
+                return fails(class, &txid);
+            }
+            if a.supervised.is_none() {
+                a.supervised = Some(self.supervised_assets()?);
+            }
+            if let Some(other) = freezable(tx, a.supervised.as_ref().expect("read"), asset) {
+                return Ok(Some(format!(
+                    "the lock is funded from a recent transaction ({txid}) that moves the asset \
+                     {other}, whose issuer can freeze it, and with it the lock"
+                )));
+            }
+            spends.extend(tx.input.iter().map(|i| i.previous_output));
+            todo.extend(tx.input.iter().map(|i| i.previous_output.txid));
+        }
+        // A spend of a record answers to rules the record sets: heights, rounds, keys that
+        // rotate. One that was valid may not be again.
+        for o in spends {
+            let spent = a.txs.get(&o.txid);
+            if spent
+                .and_then(|(t, _)| t.output.get(o.vout as usize))
+                .is_some_and(|out| is_record(out.script_pubkey.as_bytes()))
+            {
+                return fails("stake or issuer record spent, of", &o.txid);
+            }
+        }
+        a.passed.extend(seen);
+        Ok(None)
+    }
+}
+
+/// What ancestry checks have read, so that coins with common ancestors are read once.
+#[derive(Default)]
+struct Ancestry {
+    /// The transactions read, and whether each is buried.
+    txs: std::collections::HashMap<Txid, (Transaction, bool)>,
+    /// The anchor height of each block read.
+    anchors: std::collections::HashMap<String, u32>,
+    /// The transactions examined for coins that passed.
+    passed: std::collections::HashSet<Txid>,
+    supervised: Option<std::collections::HashSet<AssetId>>,
+}
+
+/// An asset other than `sold` that this transaction moves and whose issuer can freeze it.
+/// What it spends, it pays out or burns, so its outputs name them all; a freezable asset is
+/// never blinded. The asset sold is the buyer's own choice of issuer.
+pub fn freezable(
+    tx: &Transaction,
+    supervised: &std::collections::HashSet<AssetId>,
+    sold: Option<&AssetId>,
+) -> Option<AssetId> {
+    tx.output
+        .iter()
+        .filter_map(|o| o.asset.explicit())
+        .find(|a| Some(a) != sold && supervised.contains(a))
 }
 
 /// How many Bitcoin blocks below Bitcoin's tip an ancestor's anchor must be for a buyer to
@@ -581,15 +704,28 @@ impl SeqChain {
 pub const LOCK_ANCESTRY_DEPTH: u32 = 7;
 /// The most transactions of a lock's ancestry a buyer examines; a larger one is not payable.
 pub const LOCK_ANCESTRY_BUDGET: usize = 1_000;
+/// What a seller leaves of it for the lock itself and coins its wallet adds.
+const LOCK_ANCESTRY_SPARE: usize = 50;
 
-/// How a delegation's and a payout's record script opens: a push of its marker, `OP_DROP`.
-const RECORD_PREFIXES: [&[u8]; 2] = [b"\x06SEQDEL\x75", b"\x06SEQPAY\x75"];
+/// Whether a script is a record of the chain's own: a push of a marker that begins with
+/// `SEQ` (`SEQDEL`, `SEQPAY`, `SEQPOT`, `SEQRND`, `SEQUNBOND`, `SEQSUP`, `SEQFRZ`) and
+/// `OP_DROP`. The opening alone decides, so one this crate does not know counts too.
+fn is_record(s: &[u8]) -> bool {
+    let n = s.first().map_or(0, |n| usize::from(*n));
+    (4..=16).contains(&n) && s.get(1..4) == Some(b"SEQ") && s.get(1 + n) == Some(&0x75)
+}
+
+/// A staking key's statement beside the output it authorizes (`OP_RETURN "SEQBLS"` or
+/// `"SEQREC"`), good up to a height of its own.
+fn is_expiring_statement(s: &[u8]) -> bool {
+    s.starts_with(b"\x6a\x06SEQBLS") || s.starts_with(b"\x6a\x06SEQREC")
+}
 
 /// What makes a transaction one that a Bitcoin reorganization can make fail for good, so
 /// that nothing funded from it comes back either: a block's own reward, which exists only in
 /// that block; a peg-in or a payment-proof claim, which stand on a Bitcoin transaction; and
-/// a stake record, whose authorization expires. A spend of a record is caught at the
-/// record's own transaction while that is unburied, and is otherwise authorized like any.
+/// a stake or issuer record, whose authorization expires or falls with a key. The spend of
+/// a record is caught where the walk reads what it spends.
 fn reorg_fragile(tx: &Transaction) -> Option<&'static str> {
     if tx.is_coinbase() {
         return Some("block reward");
@@ -602,12 +738,10 @@ fn reorg_fragile(tx: &Transaction) -> Option<&'static str> {
             return Some("payment-proof claim");
         }
     }
-    // The records' scripts open with a push of their marker and OP_DROP. The prefix alone
-    // decides, so a record of a form this crate does not know counts too.
-    let record = |s: &[u8]| RECORD_PREFIXES.iter().any(|p| s.starts_with(p));
     tx.output
         .iter()
-        .any(|o| record(o.script_pubkey.as_bytes()))
+        .map(|o| o.script_pubkey.as_bytes())
+        .any(|s| is_record(s) || is_expiring_statement(s))
         .then_some("stake record")
 }
 
@@ -1786,43 +1920,51 @@ impl BtcChain {
         lo: u32,
         hi: u32,
     ) -> Result<Option<(String, u32)>, Error> {
-        let want = hex_encode(script_pubkey);
         for h in lo.max(1)..=hi {
-            let b = self.rpc.call("getblock", json!([self.block_hash(h)?, 2]))?;
-            for tx in b
-                .get("tx")
+            if let Some(id) = self.paid_in(&self.block_hash(h)?, script_pubkey, min_sat)? {
+                return Ok(Some((id, h)));
+            }
+        }
+        Ok(None)
+    }
+
+    /// [`BtcChain::paid_to`] in one block.
+    pub fn paid_in(
+        &self,
+        block: &str,
+        script_pubkey: &[u8],
+        min_sat: u64,
+    ) -> Result<Option<String>, Error> {
+        let want = hex_encode(script_pubkey);
+        let b = self.rpc.call("getblock", json!([block, 2]))?;
+        for tx in b
+            .get("tx")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .skip(1)
+        {
+            // Without its witness: weight = 3 × that size + the whole size.
+            let n = |k: &str| tx.get(k).and_then(Value::as_u64).unwrap_or(0);
+            let base = n("weight").saturating_sub(n("size")) / 3;
+            if base == 64 || base as usize > paylock::MAX_PAYMENT_BYTES {
+                continue;
+            }
+            let pays = tx
+                .get("vout")
                 .and_then(Value::as_array)
                 .into_iter()
                 .flatten()
-                .skip(1)
-            {
-                // Without its witness: weight = 3 × that size + the whole size.
-                let n = |k: &str| tx.get(k).and_then(Value::as_u64).unwrap_or(0);
-                let base = n("weight").saturating_sub(n("size")) / 3;
-                if base == 64 || base as usize > paylock::MAX_PAYMENT_BYTES {
-                    continue;
-                }
-                let pays = tx
-                    .get("vout")
-                    .and_then(Value::as_array)
-                    .into_iter()
-                    .flatten()
-                    .any(|o| {
-                        o.pointer("/scriptPubKey/hex").and_then(Value::as_str)
-                            == Some(want.as_str())
-                            && o.get("value")
-                                .and_then(Value::as_f64)
-                                .map(|v| (v * 1e8).round() as u64 >= min_sat)
-                                .unwrap_or(false)
-                    });
-                if pays {
-                    let id = tx
-                        .get("txid")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .to_string();
-                    return Ok(Some((id, h)));
-                }
+                .any(|o| {
+                    o.pointer("/scriptPubKey/hex").and_then(Value::as_str) == Some(want.as_str())
+                        && o.get("value")
+                            .and_then(Value::as_f64)
+                            .map(|v| (v * 1e8).round() as u64 >= min_sat)
+                            .unwrap_or(false)
+                });
+            if pays {
+                let id = tx.get("txid").and_then(Value::as_str).unwrap_or_default();
+                return Ok(Some(id.to_string()));
             }
         }
         Ok(None)
@@ -2007,7 +2149,7 @@ impl BtcChain {
                 .zip(v.pointer("/scriptPubKey/hex").and_then(Value::as_str));
             outs.push(match coin {
                 Some((value, spk)) => bitcoin::TxOut {
-                    value: bitcoin::Amount::from_sat((value * 1e8).round() as u64),
+                    value: bitcoin::Amount::from_btc(value).map_err(err)?,
                     script_pubkey: bitcoin::ScriptBuf::from(hex_decode(spk)?),
                 },
                 None => {
@@ -2385,7 +2527,7 @@ pub fn lock_report(
             btc_tip,
         },
     ));
-    reasons.extend(seq.lock_reasons(btc, &lock.txid)?);
+    reasons.extend(seq.lock_reasons(btc, &lock.txid, &terms.asset)?);
     // The claim must be able to pay its fee in an asset producers accept, or it is never
     // mined and the seller refunds (section 8.1).
     let routes = fee_routes(seq, terms, &tx, lock.vout, coins);
@@ -2747,12 +2889,31 @@ mod tests {
             Some("block reward")
         );
         let delegation = lwk_wollet::sequentia_delegation_script(&[2; 33], &[3; 33]).into_bytes();
-        let payout = b"\x06SEQPAY\x75\x51".to_vec();
-        for record in [delegation, payout] {
+        let rec = |b: &[u8]| b.to_vec();
+        for record in [
+            delegation,
+            rec(b"\x06SEQPAY\x75\x51"),
+            rec(b"\x06SEQPOT\x75\x51"),
+            rec(b"\x06SEQRND\x75\x51"),
+            rec(b"\x09SEQUNBOND\x75\x51"),
+            rec(b"\x06SEQSUP\x75\x51"),
+            rec(b"\x06SEQFRZ\x75\x51"),
+            rec(b"\x6a\x06SEQBLS\x01\x00"),
+            rec(b"\x6a\x06SEQREC\x01\x00"),
+        ] {
             assert_eq!(
                 reorg_fragile(&tx(spend.clone(), record)),
                 Some("stake record")
             );
+        }
+        // Anybody's note, and a script cut short.
+        for plain in [
+            rec(b"\x6a\x06SEQDEX"),
+            rec(b"\x06SEQPAY"),
+            rec(b"\x06SE"),
+            vec![],
+        ] {
+            assert_eq!(reorg_fragile(&tx(spend.clone(), plain)), None);
         }
     }
 

@@ -26,6 +26,14 @@ struct World {
     paid_at: Option<u32>,
     refuse: usize,
     sent: Vec<String>,
+    /// Transactions only the mempool has.
+    pooled: Vec<String>,
+    /// Whether the node vouches for its own view.
+    live: bool,
+    /// Bitcoin's blocks from here up are others.
+    forked: Option<u32>,
+    /// The Bitcoin blocks read whole.
+    read: usize,
 }
 
 const DEADLINE: u32 = 110;
@@ -44,7 +52,14 @@ fn node(w: Arc<Mutex<World>>, lock_id: String, receive: String, path: &str) -> R
             let r: Result<Value, (i32, &str)> = match m {
                 "getblockcount" if req.url() == "/btc" => Ok(json!(w.btc_tip)),
                 "getblockcount" => Ok(json!(w.seq_tip)),
-                "getblockhash" => Ok(json!(format!("{:064x}", p[0].as_u64().unwrap()))),
+                "getblockhash" => {
+                    let h = p[0].as_u64().unwrap();
+                    let forked = req.url() == "/btc" && w.forked.is_some_and(|f| h >= f as u64);
+                    Ok(json!(format!("{}{h:063x}", if forked { "f" } else { "0" })))
+                }
+                "getposfinality" => {
+                    Ok(json!({"anchorstatus": "standing", "chain_operational": w.live}))
+                }
                 "getblockheader" => {
                     let h = u32::from_str_radix(&p[0].as_str().unwrap()[56..], 16).unwrap();
                     let a = if h >= w.anchored {
@@ -57,6 +72,7 @@ fn node(w: Arc<Mutex<World>>, lock_id: String, receive: String, path: &str) -> R
                     )
                 }
                 "getblock" => {
+                    w.read += 1;
                     let h = u32::from_str_radix(&p[0].as_str().unwrap()[56..], 16).unwrap();
                     let pay = json!({"txid": "aa".repeat(32), "size": 200, "weight": 600,
                         "vout": [{"value": 0.0005, "scriptPubKey": {"hex": receive}}]});
@@ -84,7 +100,9 @@ fn node(w: Arc<Mutex<World>>, lock_id: String, receive: String, path: &str) -> R
                         input: vec![],
                         output: vec![],
                     };
-                    if known {
+                    if w.pooled.iter().any(|t| t == id) {
+                        Ok(json!({"hex": hex_encode(&serialize(&any))}))
+                    } else if known {
                         Ok(
                             json!({"hex": hex_encode(&serialize(&any)), "blockhash": format!("{:064x}", 1)}),
                         )
@@ -187,9 +205,9 @@ fn request(t: &PayLockTerms, seller: u8, note: &str) -> (Value, OutPoint) {
 fn only_the_sellers_own_refund_of_this_very_lock_is_kept() {
     let t = terms();
     let (ok, _) = request(&t, 2, "abcd");
-    assert!(Sale::from_request(&ok, genesis()).is_ok());
+    assert!(Sale::from_request(&ok, genesis(), 100).is_ok());
     let refused = |v: &Value, why: &str| {
-        let e = Sale::from_request(v, genesis()).unwrap_err().0;
+        let e = Sale::from_request(v, genesis(), 100).unwrap_err().0;
         assert!(e.contains(why), "{e}");
     };
     refused(&request(&t, 4, "").0, "refund leaf");
@@ -204,7 +222,7 @@ fn only_the_sellers_own_refund_of_this_very_lock_is_kept() {
     let mut v = ok.clone();
     v["note"] = json!("zz");
     refused(&v, "in hex");
-    let e = Sale::from_request(&ok, BlockHash::from_byte_array([8; 32]))
+    let e = Sale::from_request(&ok, BlockHash::from_byte_array([8; 32]), 100)
         .unwrap_err()
         .0;
     assert!(e.contains("not signed by the terms' seller"), "{e}");
@@ -227,7 +245,7 @@ impl Case {
         let _ = std::fs::remove_dir_all(&dir);
         let t = terms();
         let (v, lock) = request(&t, 2, "abcd");
-        let sale = Sale::from_request(&v, genesis()).unwrap();
+        let sale = Sale::from_request(&v, genesis(), 100).unwrap();
         let id = sale.id.clone();
         let mut r = Refunds::open(&dir).unwrap();
         assert!(r.add(sale.clone(), "c", 10, 10).unwrap());
@@ -259,6 +277,14 @@ impl Case {
     /// The state after one look, made from the files as after a restart.
     fn look(&mut self) -> Option<State> {
         self.store = Mutex::new(Refunds::open(&self.dir).unwrap());
+        self.look_again(|_| {})
+    }
+    /// The state after one more look by the same process.
+    fn look_again(&mut self, f: impl Fn(&mut Sale)) -> Option<State> {
+        if let Some(s) = self.store.lock().unwrap().sales.get_mut(&self.id) {
+            s.looked = 0;
+            f(s);
+        }
         tick(&self.store, &self.seq, &self.btc, 30);
         self.store
             .lock()
@@ -316,4 +342,126 @@ fn a_paid_sale_is_never_refunded() {
     c.set(|w| (w.lock_unspent, w.paid_at) = (true, None));
     assert_eq!(c.look(), Some(State::Sent));
     assert_eq!(c.sent(), 1);
+}
+
+#[test]
+fn a_lock_spanning_more_than_the_service_reads_is_refused() {
+    let t = terms();
+    let (v, _) = request(&t, 2, "");
+    let e = Sale::from_request(&v, genesis(), 9).unwrap_err().0;
+    assert!(e.contains("at most 9"), "{e}");
+    assert!(Sale::from_request(&v, genesis(), 10).is_ok());
+}
+
+#[test]
+fn refunds_are_tried_from_the_cheapest() {
+    let (mut v, _) = request(&terms(), 2, "");
+    v["refunds"].as_array_mut().unwrap().reverse();
+    let s = Sale::from_request(&v, genesis(), 100).unwrap();
+    let fees: Vec<u64> = s
+        .refunds
+        .iter()
+        .map(|r| paylock::fee_of(r).unwrap().1)
+        .collect();
+    assert_eq!(fees, [500, 5000]);
+}
+
+#[test]
+fn a_waiting_lock_is_not_forgotten_too_soon() {
+    let mut c = Case::new("unseen");
+    let old = |s: &mut Sale| s.received = 1;
+    // Older than its time, and still nothing says that it cannot be mined.
+    c.set(|w| (w.btc_tip, w.live) = (DEADLINE - 1, true));
+    assert_eq!(
+        c.look_again(old),
+        Some(State::Waiting),
+        "it can still be paid"
+    );
+    c.set(|w| (w.btc_tip, w.live) = (DEADLINE, false));
+    assert_eq!(c.look_again(old), Some(State::Waiting), "the node lags");
+    let lock = c.store.lock().unwrap().sales[&c.id].lock.txid.to_string();
+    c.set(|w| (w.live, w.pooled) = (true, vec![lock.clone()]));
+    assert_eq!(c.look_again(old), Some(State::Waiting), "in the mempool");
+    // Seen on the chain, then dropped by a reorganization: kept a week longer.
+    c.set(|w| (w.lock_mined, w.lock_unspent, w.pooled) = (true, true, vec![]));
+    assert_eq!(c.look_again(old), Some(State::Waiting));
+    c.set(|w| (w.lock_mined, w.lock_unspent) = (false, false));
+    assert_eq!(c.look_again(old), Some(State::Waiting));
+    c.set(|w| w.btc_tip = DEADLINE + paylock::MAX_DEADLINE_AHEAD);
+    assert_eq!(c.look_again(old), None);
+    // One never seen goes at the deadline.
+    let mut c = Case::new("unseen2");
+    c.set(|w| (w.btc_tip, w.live) = (DEADLINE, true));
+    assert_eq!(c.look_again(|_| {}), Some(State::Waiting), "just received");
+    assert_eq!(c.look_again(old), None);
+}
+
+fn due(c: &Case) {
+    c.set(|w| {
+        (w.lock_mined, w.lock_unspent) = (true, true);
+        (w.btc_tip, w.seq_tip, w.anchored) = (DEADLINE + 20, 1200, 1000);
+    });
+}
+
+#[test]
+fn a_refused_refund_does_not_read_bitcoin_again() {
+    let mut c = Case::new("refused");
+    due(&c);
+    c.set(|w| w.refuse = 100);
+    for _ in 0..5 {
+        assert_eq!(c.look_again(|_| {}), Some(State::Waiting));
+    }
+    assert_eq!(c.world.lock().unwrap().read, 10, "each block once");
+    let v = c.store.lock().unwrap().sales[&c.id].public_json();
+    assert!(v["problem"].as_str().unwrap().contains("anchorlock"), "{v}");
+    // Other blocks took their place: they are read, and a payment in one is found.
+    c.set(|w| (w.forked, w.paid_at) = (Some(105), Some(107)));
+    assert_eq!(
+        c.look_again(|_| {}),
+        Some(State::Waiting),
+        "Sequentia is on the old ones"
+    );
+    c.set(|w| w.forked = Some(106));
+    c.set(|w| w.anchored = 1_201);
+    assert_eq!(c.look_again(|_| {}), Some(State::Waiting));
+}
+
+#[test]
+fn a_payment_that_appears_after_the_refund_was_sent_stops_it() {
+    let mut c = Case::new("late");
+    due(&c);
+    assert_eq!(c.look_again(|_| {}), Some(State::Sent));
+    assert_eq!(c.sent(), 1);
+    // The refund is dropped with its block, and Bitcoin's new blocks hold a payment.
+    c.look();
+    let before = c.sent();
+    c.set(|w| w.paid_at = Some(DEADLINE));
+    assert_eq!(c.look(), Some(State::Paid));
+    assert_eq!(c.look_again(|_| {}), Some(State::Paid));
+    assert_eq!(c.sent(), before);
+}
+
+#[test]
+fn a_refund_that_waits_too_long_is_sent_at_the_next_fee() {
+    let mut c = Case::new("raise");
+    due(&c);
+    let ids: Vec<String> = c.store.lock().unwrap().sales[&c.id]
+        .refunds
+        .iter()
+        .map(|r| r.txid().to_string())
+        .collect();
+    assert_eq!(c.look_again(|_| {}), Some(State::Sent));
+    c.set(|w| w.pooled = vec![ids[0].clone()]);
+    assert_eq!(c.look_again(|_| {}), Some(State::Sent));
+    assert_eq!(c.sent(), 1, "it was only just sent");
+    assert_eq!(c.look_again(|s| s.waited(600)), Some(State::Sent));
+    assert_eq!(c.sent(), 2);
+    let w = c.world.lock().unwrap();
+    assert_ne!(w.sent[0], w.sent[1]);
+    drop(w);
+    // The dearest has nothing above it.
+    c.set(|w| w.pooled = vec![ids[1].clone()]);
+    c.look_again(|_| {});
+    assert_eq!(c.look_again(|s| s.waited(600)), Some(State::Sent));
+    assert_eq!(c.sent(), 2);
 }

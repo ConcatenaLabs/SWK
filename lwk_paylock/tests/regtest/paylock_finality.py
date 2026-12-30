@@ -256,7 +256,7 @@ class PayLockFinality(HappyPath):
                         "--fee", 50_000, "--deadline", deadline)
             return self.buyer.signrawtransactionwithwallet(c["hex"])["hex"]
         s["cancel_hex"] = back(s["terms"]["deadline"])
-        s["double_hex"] = back(2)    # the buyer's own double-spend, good at any height
+        s["double_hex"] = back(3)    # the buyer's own double-spend, good at any height
         r = self.http("POST", "/jobs", {"terms": s["terms"], "lock": s["lock"], "claims": s["claims"],
                                         "payment_hex": s["pay_hex"], "cancel": s["cancel_hex"]})
         assert "id" in r, r
