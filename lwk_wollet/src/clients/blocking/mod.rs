@@ -51,8 +51,8 @@ pub trait BlockchainBackend {
     /// Get the transactions involved in a list of scripts
     fn get_scripts_history(&self, scripts: &[&Script]) -> Result<Vec<Vec<History>>, Error>;
 
-    /// Every transaction involving `script`, however many pages the backend
-    /// answers in. The wallet's staking key is read this way
+    /// Read all available pages for `script`. Esplora returns at most 50
+    /// unconfirmed transactions per address. The wallet's staking key is read this way
     /// ([`crate::staking_key`]): a transaction missing from a scan is deleted
     /// from the wallet. A backend whose [`Self::get_scripts_history`] already
     /// answers whole histories (Electrum) keeps this default.

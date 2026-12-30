@@ -232,9 +232,12 @@ Changes by file:
   key's `P2WPKH` beside its descriptor's scripts. The key comes from the
   wallet's own signer and nowhere else (`staking_key::staking_public_key`,
   wasm `Signer.stakerPublicKey()`), and `Wollet::check_staking_key(signer)`
-  (wasm `checkStakingKey`) checks it. Every scan reads the key's whole
-  history, following the server's pages on the esplora and the waterfalls
-  protocols (`get_script_history_complete`; Electrum answers whole histories).
+  (wasm `checkStakingKey`) checks it. Every scan reads all available
+  pages of the key's history on Esplora and Waterfalls
+  (`get_script_history_complete`; Electrum answers whole histories).
+  Esplora's `/address/:address/txs` returns at most 50 unconfirmed transactions
+  per address. No endpoint pages through the rest, so the wallet can miss
+  them until they confirm.
   Every pager ends. A history longer than one page, on either protocol, is
   read twice, completely, and accepted only when the two readings agree on
   their confirmed entries page by page; the unconfirmed entries, which both

@@ -26,6 +26,11 @@ impl EsploraClientBuilder {
 /// A blockchain backend implementation based on the
 /// [esplora HTTP API](https://github.com/blockstream/esplora/blob/master/API.md)
 /// But can also use the [waterfalls](https://github.com/RCasatta/waterfalls) endpoint to speed up the scan if supported by the server.
+///
+/// Esplora's `/address/:address/txs` returns at most 50 unconfirmed transactions per
+/// address. No endpoint pages through the rest, so additional pending transactions
+/// can be missing from the wallet until they confirm. Applications that use high-volume
+/// addresses for shops or faucets should count only confirmed transactions as complete.
 pub struct EsploraClient {
     rt: Runtime,
     client: asyncr::EsploraClient,

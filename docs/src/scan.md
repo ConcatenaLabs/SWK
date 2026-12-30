@@ -27,6 +27,9 @@ In case you have large sequences of consecutive unused addresses you can use
 `EsploraClient::full_scan_to_index()`.
 
 ### Long histories
+
+Esplora paginates only confirmed transactions. `/address/:address/txs` returns at most 50 unconfirmed transactions per address, and no endpoint pages beyond that limit. Additional pending transactions can be absent from the wallet until they confirm. For [high-volume addresses](clients.md#esplora), count only confirmed transactions as complete.
+
 An Esplora or Waterfalls server answers an address's history in pages, and the history can change between two page requests: a transaction arrives, a block is mined or reorganised away. So the client reads a history longer than one page twice. It keeps the second reading when it contains the first, entry for entry and page for page, with only unconfirmed transactions added; otherwise it reads again, after a pause of 250 ms that doubles each time. After five readings that disagree (the first and four restarts) the scan fails with `HistoryKeptChanging` and applies nothing; scan again.
 
 What this guarantees, as measured on small histories with changes between requests: no single change and no pair of changes loses a transaction the address held throughout. Three block events between the requests of one scan can lose a transaction that moves between a block and the mempool: a block reorganised away, its transaction mined again, and that block reorganised away in turn leave the transaction, confirmed at the start and unconfirmed at the end, out of the scan until the next scan reads it. Transactions only arriving in the mempool cost no restart; an address whose unconfirmed transactions are replaced at every request ends in `HistoryKeptChanging`.
