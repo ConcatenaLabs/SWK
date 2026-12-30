@@ -4,7 +4,9 @@ use elements::bitcoin::PublicKey;
 use elements::confidential::{AssetBlindingFactor, ValueBlindingFactor};
 use elements::hashes::Hash;
 use elements::pset::{Input, Output, PartiallySignedTransaction, PsbtSighashType};
-use elements::{LockTime, OutPoint, Script, Transaction, TxIn, TxOut, TxOutSecrets, Txid};
+use elements::{
+    LockTime, OutPoint, Script, Sequence, Transaction, TxIn, TxOut, TxOutSecrets, Txid,
+};
 use serde_json::{json, Value};
 
 use lwk_common::Signer as _;
@@ -110,6 +112,82 @@ fn refused(result: Result<Arc<Pset>, LwkError>) -> Value {
 }
 
 #[test]
+fn scope_and_refusal_json_match_javascript() {
+    let (w, _, _, p) = fixture();
+    let mut p = p.inner();
+    p.inputs_mut()[0].sequence = Some(Sequence::from_height(5));
+    p.inputs_mut()[1].issuance_value_amount = Some(42);
+    p.outputs_mut()[0].amount = Some(29_900);
+
+    // Match lwk_wasm/src/wollet.rs exactly, including null fields and string amounts.
+    // The fixture blinds its funding output randomly, so its IDs and digest vary.
+    let scope = super::scope(&w.inner_wollet().unwrap(), &mut p, &[]).unwrap();
+    let asset = scope.signed[0].asset.to_string();
+    let issuance = &scope.issuances[0];
+    assert_eq!(
+        super::scope_json(&scope),
+        json!({
+            "refusal": null,
+            "signedTxid": scope.signed_txid.to_string(),
+            "lockTime": 0,
+            "lockTimeBinds": false,
+            "digest": scope.digest,
+            "signed": [{
+                "index": 0,
+                "outpoint": scope.signed[0].outpoint.to_string(),
+                "asset": asset,
+                "value": "30000",
+                "sighash": 1,
+                "sighashName": "all",
+                "output": null,
+                "thisInputOnly": false,
+                "sequence": 5,
+                "relativeLock": { "blocks": 5 },
+            }],
+            "outputs": [{
+                "index": 0, "script": scope.outputs[0].script, "mine": true,
+                "hiddenToWallet": false, "fee": false, "asset": asset, "value": "29900",
+            }, {
+                "index": 1, "script": "", "mine": false,
+                "hiddenToWallet": false, "fee": true, "asset": asset, "value": "100",
+            }],
+            "covered": [0, 1],
+            "balance": { (asset.clone()): "-100" },
+            "coversAllOutputs": true,
+            "fees": [{ "asset": asset, "value": "100" }],
+            "coversAllInputs": true,
+            "issuances": [{
+                "index": 1,
+                "asset": issuance.asset.to_string(),
+                "amount": "42",
+                "token": issuance.token.to_string(),
+                "tokenAmount": "0",
+                "reissuance": false,
+            }],
+        })
+    );
+
+    p.inputs_mut()[0].sequence = Some(Sequence::from_512_second_intervals(2));
+    assert_eq!(
+        read(&w, &p.clone().into(), vec![])["signed"][0]["relativeLock"],
+        json!({ "seconds": 1024 })
+    );
+
+    p.inputs_mut()[0].sighash_type = Some(PsbtSighashType::from_u32(0x81));
+    assert_eq!(
+        read(&w, &p.into(), vec![]),
+        json!({ "refusal": {
+            "code": "sighash-not-allowed",
+            "input": 0,
+            "sighash": 0x81,
+            "sighashName": "all|anyonecanpay",
+            "name": null,
+            "message": "input 0: hash type all|anyonecanpay is not one the caller allowed",
+        } })
+    );
+}
+
+#[test]
 fn both_signers_sign_only_the_wallet_coin() {
     let (w, signer, key, p) = fixture();
     assert_eq!(w.own_inputs(&p).unwrap(), [0]);
@@ -124,6 +202,7 @@ fn both_signers_sign_only_the_wallet_coin() {
     assert_eq!(reading["signed"].as_array().unwrap().len(), 1);
     assert_eq!(reading["signed"][0]["index"], 0);
     assert_eq!(reading["signed"][0]["value"], "30000");
+    assert_eq!(reading["signed"][0].get("relativeLock"), Some(&Value::Null));
     assert_eq!(reading["covered"], json!([0, 1]));
     assert_eq!(reading["fees"][0]["value"], "100");
     let digest = reading["digest"].as_str().unwrap();
@@ -160,13 +239,12 @@ fn scoped_signing_requires_the_displayed_digest_and_all_signatures() {
     let signed = signer.sign_own(&w, &p, vec![]).unwrap();
     let err = refused(key.sign_scoped(&w, &signed, vec![], digest));
     assert_eq!(err["refusal"]["code"], "not-all-signed");
-    assert_eq!(
-        signer
-            .sign_own(&w, &signed, vec![])
-            .unwrap_err()
-            .to_string(),
-        "No signature added"
-    );
+    for result in [
+        signer.sign_own(&w, &signed, vec![]),
+        key.sign_own(&w, &signed, vec![]),
+    ] {
+        assert_eq!(result.unwrap_err().to_string(), "No signature added");
+    }
 }
 
 #[test]
@@ -179,6 +257,11 @@ fn scope_and_signers_agree_on_refusals() {
             refused(signer.sign_scoped(&w, pset, names.clone(), "")),
             reading
         );
+        assert_eq!(
+            refused(key.sign_scoped(&w, pset, names.clone(), "")),
+            reading
+        );
+        assert_eq!(refused(signer.sign_own(&w, pset, names.clone())), reading);
         assert_eq!(refused(key.sign_own(&w, pset, names)), reading);
         reading
     };
@@ -217,7 +300,10 @@ fn scope_and_signers_agree_on_refusals() {
         (2, "sighash-covers-no-output"),
         (0x41, "sighash-rangeproof-flag"),
         (4, "sighash-unsupported"),
+        (0x81, "sighash-not-allowed"),
+        (0x82, "sighash-covers-no-output"),
         (0x83, "sighash-not-allowed"),
+        (0xc1, "sighash-rangeproof-flag"),
     ] {
         let mut bad = p.inner();
         bad.inputs_mut()[0].sighash_type = Some(PsbtSighashType::from_u32(hash));

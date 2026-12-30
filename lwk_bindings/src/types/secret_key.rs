@@ -51,11 +51,11 @@ impl SecretKey {
         Ok(Arc::new(SecretKey { inner }))
     }
 
-    /// Sign the given `pset`: every input whose key origins list this key, that has a
-    /// `witness_utxo`, and whose script commits to the key (its P2WPKH or P2SH-P2WPKH, or a
-    /// P2WSH, P2SH-P2WSH or legacy P2SH whose script holds it). This knows no wallet: it signs
-    /// such an input whatever a wallet's reading made of it. An app that shows a reading signs
-    /// with `sign_own` or `sign_scoped`, which also take the hash types to allow.
+    /// Sign with the hash type `all` only. This signs every input whose key origins
+    /// list this key, that has a `witness_utxo`, and whose script commits to the key
+    /// (its P2WPKH or P2SH-P2WPKH, or a P2WSH, P2SH-P2WSH or legacy P2SH whose script
+    /// holds it). This method ignores wallet ownership. Use `sign_own` or `sign_scoped`
+    /// to restrict signing to wallet inputs and specify additional hash types.
     pub fn sign(&self, pset: &Pset) -> Result<Arc<Pset>, LwkError> {
         let mut pset = pset.inner();
         lwk_signer::sign_with_seckey(self.inner, &mut pset)?;
@@ -63,7 +63,15 @@ impl SecretKey {
     }
 
     /// Sign a PSET this wallet built, limited to `Wollet::own_inputs`. Pass an empty
-    /// `allow_sighash` list for the default policy. Refuses if no signature is added.
+    /// `allow_sighash` list for the default policy.
+    ///
+    /// **Warning:** Never call `sign_own` on a PSET you did not build yourself. It trusts
+    /// supplied key origins and can sign an issuance on a wallet coin. Use `sign_scoped`
+    /// for third-party PSETs.
+    ///
+    /// Scope and sighash refusals carry JSON (`{"refusal":{"code":...}}`). Wallet lock
+    /// errors and other signing errors are plain messages, including `No signature added`
+    /// when no new signature was added, as in JavaScript's `signOwn`.
     pub fn sign_own(
         &self,
         wollet: &Wollet,
@@ -76,8 +84,12 @@ impl SecretKey {
     }
 
     /// Sign a third-party PSET only if `Wollet::signing_scope` still gives `shown_digest`.
+    /// This succeeds only when every wallet coin spent by the PSET is locked to this key.
     /// Returns a copy without key origins and with a signature added for each named coin.
-    /// A refusal carries the reading's JSON error or the code `digest-mismatch` or `not-all-signed`.
+    ///
+    /// Scope, sighash, digest (`digest-mismatch`) and completeness (`not-all-signed`)
+    /// refusals carry JSON (`{"refusal":{"code":...}}`). Wallet lock errors and other
+    /// signing errors are plain messages.
     pub fn sign_scoped(
         &self,
         wollet: &Wollet,

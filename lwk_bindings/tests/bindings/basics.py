@@ -1,3 +1,5 @@
+import json
+
 from lwk import *
 
 node = LwkTestEnv() # launch electrs and elementsd
@@ -76,6 +78,15 @@ pset = b.finish(wollet)
 # ANCHOR: pset-details
 details = wollet.pset_details(pset)
 # ANCHOR_END: pset-details
+
+reading = json.loads(wollet.signing_scope(pset, []))
+assert reading["refusal"] is None
+try:
+    signer.sign_scoped(wollet, pset, [], reading["digest"] + "0")
+except LwkError.Generic as e:
+    assert json.loads(e.msg)["refusal"]["code"] == "digest-mismatch"
+else:
+    raise AssertionError("sign_scoped accepted a different digest")
 
 # ANCHOR: sign
 pset = signer.sign_own(wollet, pset, [])

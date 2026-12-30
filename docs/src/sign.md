@@ -65,6 +65,9 @@ support the scoped calls below. Their plain `sign` methods sign every input they
 | Go | `OwnInputs` | `SignOwn` | `SigningScope` | `SignScoped` |
 | Rust | `Wollet::own_inputs` | `SwSigner::sign_filtered` | `Wollet::signing_scope` | `SwSigner::sign_filtered` |
 
+**Never call `sign_own` on a PSET you did not build yourself.** It trusts supplied key
+origins and can sign an issuance on a wallet coin. Use `sign_scoped` for third-party PSETs.
+
 For a wallet-built PSET, `signer.sign_own(wollet, pset, allowed)` selects the wallet's
 inputs itself. To inspect the indices separately, use `wollet.own_inputs(pset)`.
 
@@ -83,18 +86,41 @@ of the additional hash types described below.
    or an incomplete set of new signatures (`not-all-signed`). The returned PSET has its
    key origins removed.
 
+`SecretKey.sign_scoped` succeeds only when every wallet coin spent by the PSET is locked
+to that one key.
+
 In Rust, pass the selected indices and allowed hash types to `SwSigner::sign_filtered` or
 `sign_with_seckey_filtered`. For a third-party PSET, call `lwk_wollet::strip_key_origins`
 before reading, check the scope digest again before signing, and use `Wollet::add_details`
 to restore the wallet's own origins. Check the signature count against the number of signed
 coins in the scope and strip key origins again before returning the PSET.
 
+### Handling refusals in Python, Kotlin and Swift
+
+`signing_scope` returns JSON for both a reading and a refusal. When `sign_own` or
+`sign_scoped` refuses the scope or sighash, it raises a generic error whose `msg` contains
+`{"refusal":{"code":...}}`. The same envelope applies to digest and completeness refusals
+from `sign_scoped` (`digest-mismatch` and `not-all-signed`).
+
+| Language | How to get the raw JSON string |
+| --- | --- |
+| Python | Use `except LwkError.Generic as e:` and read `e.msg`. `str(e)` includes the `msg=` prefix and quotes. |
+| Kotlin | Use `catch (e: LwkException.Generic)` and read `e.msg`. `e.message` includes the `msg=` prefix. |
+| Swift | Use `catch LwkError.Generic(msg: let msg)` and read `msg`. |
+
+Only treat a message as a refusal if it parses as JSON with a `refusal.code` field.
+Wallet lock errors and other signing errors carry plain messages. In particular, if
+`sign_own` adds no new signature, it returns the plain error `No signature added`,
+just like JavaScript's `signOwn`.
+
 ### Hash types
 
-The PSET names the hash type of each signature. `Signer.sign` and `SecretKey.sign` sign `default`
-and `all` only, which cover every input and output; when an input they would sign asks for any
-other type they refuse, and sign nothing. `single` and `anyonecanpay` leave the rest of the
-transaction to whoever holds the PSET, so a caller that needs one names it in the calls above
+The PSET names the hash type of each signature. `SecretKey.sign` signs `all` only.
+`Signer.sign` also supports `default` for taproot. Both types cover every input and output.
+If an input they would sign asks for another type, these calls refuse to sign anything.
+
+`single` and `anyonecanpay` leave the rest of the transaction to whoever holds the PSET,
+so a caller that needs one names it in the calls above
 (`allow_sighash`, `allowed`), in Rust also in `AnySigner::sign_allowing`, and on the command line
 with `signer sign --allow-sighash`. A [LiquiDEX](liquidex.md) maker does. `none` in any
 combination, `single` with no output at its index, and a type with the rangeproof flag are never

@@ -110,7 +110,15 @@ impl Signer {
     }
 
     /// Sign a PSET this wallet built, limited to `Wollet::own_inputs`. Pass an empty
-    /// `allow_sighash` list for the default policy. Refuses if no signature is added.
+    /// `allow_sighash` list for the default policy.
+    ///
+    /// **Warning:** Never call `sign_own` on a PSET you did not build yourself. It trusts
+    /// supplied key origins and can sign an issuance on a wallet coin. Use `sign_scoped`
+    /// for third-party PSETs.
+    ///
+    /// Scope and sighash refusals carry JSON (`{"refusal":{"code":...}}`). Wallet lock
+    /// errors and other signing errors are plain messages, including `No signature added`
+    /// when no new signature was added, as in JavaScript's `signOwn`.
     pub fn sign_own(
         &self,
         wollet: &Wollet,
@@ -124,7 +132,10 @@ impl Signer {
 
     /// Sign a third-party PSET only if `Wollet::signing_scope` still gives `shown_digest`.
     /// Returns a copy without key origins and with a signature added for each named coin.
-    /// A refusal carries the reading's JSON error or the code `digest-mismatch` or `not-all-signed`.
+    ///
+    /// Scope, sighash, digest (`digest-mismatch`) and completeness (`not-all-signed`)
+    /// refusals carry JSON (`{"refusal":{"code":...}}`). Wallet lock errors and other
+    /// signing errors are plain messages.
     pub fn sign_scoped(
         &self,
         wollet: &Wollet,

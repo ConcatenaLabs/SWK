@@ -88,6 +88,9 @@ pub(crate) fn sign(
     } else {
         wollet.own_inputs(&p).map_err(scope_refusal)?
     };
+    if shown_digest.is_some() && only.is_empty() {
+        return Err(scope_refusal(ScopeRefusal::NoOwnInput).into());
+    }
     wollet.add_details(&mut p)?;
     drop(wollet);
 
