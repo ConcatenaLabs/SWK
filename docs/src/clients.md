@@ -73,6 +73,8 @@ This client is recommended for desktop, mobile, and server applications where in
 
 The Esplora client is based on the [Esplora API](https://github.com/Blockstream/esplora/blob/master/API.md), a popular HTTP-based blockchain explorer API.
 
+**Pending transactions per address.** Esplora's `/address/:address/txs` returns at most 50 unconfirmed transactions followed by the newest 25 confirmed transactions. No endpoint pages through the rest of the address's mempool. If a shop or faucet receives 60 pending payments at one address, 10 can be missing from the wallet until they confirm. Applications using high-volume addresses should count only confirmed transactions as complete.
+
 **Key characteristics:**
 - **Protocol:** HTTP/HTTPS REST API
 - **Performance:** Multiple roundtrips required for wallet sync

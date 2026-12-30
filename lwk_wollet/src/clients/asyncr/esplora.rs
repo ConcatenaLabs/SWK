@@ -46,6 +46,11 @@ const WATERFALLS_MAX_ADDRESSES: usize = 1_000;
 /// A blockchain backend implementation based on the
 /// [esplora HTTP API](https://github.com/blockstream/esplora/blob/master/API.md)
 /// But can also use the [waterfalls](https://github.com/RCasatta/waterfalls) endpoint to speed up the scan if supported by the server.
+///
+/// Esplora's `/address/:address/txs` returns at most 50 unconfirmed transactions per
+/// address. No endpoint pages through the rest, so additional pending transactions
+/// can be missing from the wallet until they confirm. Applications that use high-volume
+/// addresses for shops or faucets should count only confirmed transactions as complete.
 pub struct EsploraClient {
     client: reqwest::Client,
     base_url: String,
@@ -212,8 +217,8 @@ impl EsploraClient {
         }
     }
 
-    /// Every transaction involving `script`, following the server's pages on
-    /// either protocol (esplora's `/txs/chain/:last_seen`, waterfalls' `page`).
+    /// Read all available pages for `script` from Esplora or Waterfalls.
+    /// Esplora limits the result to 50 unconfirmed transactions per address.
     /// The wallet's staking key is read this way ([`crate::staking_key`]): a
     /// transaction missing from a scan is deleted from the wallet.
     pub async fn get_script_history_complete(
@@ -251,13 +256,12 @@ impl EsploraClient {
             .await
     }
 
-    /// Sequentia: one address's whole history, following esplora's paging.
+    /// Read one address's history, following Esplora's confirmed transaction pages.
     ///
-    /// `/address/:address/txs` answers up to 50 mempool transactions (the server's cap) and the
-    /// newest `ESPLORA_CHAIN_PAGE` confirmed ones; older confirmed ones come from
-    /// `/address/:address/txs/chain/:last_seen_txid`, a page at a time. Reading only the first
-    /// page left an address with a longer history short of its older transactions, and the wallet
-    /// short of the coins they paid.
+    /// `/address/:address/txs` returns up to 50 mempool transactions followed by the
+    /// newest 25 confirmed transactions. Only confirmed transactions have further pages
+    /// at `/address/:address/txs/chain/:last_seen_txid`. No endpoint pages through the
+    /// remaining mempool transactions, so the wallet can miss them until they confirm.
     ///
     /// Those pages are keyed by a transaction rather than by an offset, so an entry coming or
     /// going between two requests shifts no later page; the unconfirmed transactions come only
