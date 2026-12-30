@@ -200,10 +200,16 @@ lwk_wasm/build-web.sh    # wasm-pack build --target web --release
 ```
 
 The build needs `clang` with a `wasm32` backend (for the `secp256k1` and
-Simplicity C libraries). The script remaps the build machine's paths out of the
-`.wasm` and fails if one remains, so a published package names no machine and
-two builds of one commit agree. There is no `just` recipe or npm script for the
-browser WASM build, and no extra feature flags are needed.
+Simplicity C libraries). The script remaps source paths and fails if the
+`.wasm` still contains the home, checkout or Cargo home path. There is no
+`just` recipe or npm script for the browser WASM build, and no extra feature
+flags are needed.
+
+With `wasm-bindgen 0.2.104`, builds of the same commit can produce different
+hashes because import order, generated function order and closure adapter
+numbers can vary. This repository has no verified deterministic version of
+`wasm-bindgen`. To check compatibility, compare the public JavaScript exports
+and run the same tests on both packages.
 
 `--target web` is required: the output lands in `lwk_wasm/pkg/` (gitignored,
 never committed) and is consumed by

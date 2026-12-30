@@ -1,8 +1,13 @@
 #!/usr/bin/env bash
-# Builds the browser package of the kit (`wasm-pack build --target web
-# --release`) with every build-machine path remapped, so the .wasm carries
-# no home directory, checkout path or cargo cache path in its panic
-# locations, and two builds of one commit on two machines agree.
+# Builds the browser package with wasm-pack build --target web --release.
+# Remaps source paths in panic locations and fails if the .wasm still
+# contains the home, checkout or Cargo home path.
+#
+# Builds of the same commit can have different hashes. wasm-bindgen 0.2.104
+# can reorder __wbindgen_cast_* imports and generated functions and change
+# __wbg_adapter_N closure adapter numbers without changing behavior.
+# Compare the public JavaScript exports and run the same tests on both
+# packages. The printed hash identifies an individual .wasm artifact.
 #
 #   lwk_wasm/build-web.sh [out-dir] [extra wasm-pack args...]
 #
