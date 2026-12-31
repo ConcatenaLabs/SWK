@@ -220,7 +220,7 @@ checksum = "69f7f8c3906b62b754cd5326047894316021dcfe5a194c8ea52bdd94934a3457"
 [[package]]
 name = "arca-covenant"
 version = "0.1.0"
-source = "git+https://github.com/ConcatenaLabs/arca?rev=b21815b3e1b14b58116a5b71b8cb60405f346642#b21815b3e1b14b58116a5b71b8cb60405f346642"
+source = "git+https://github.com/ConcatenaLabs/arca?rev=e3904dd2d0051842773cbf69f666f21743a9e38d#e3904dd2d0051842773cbf69f666f21743a9e38d"
 dependencies = [
  "elements 0.25.3",
  "serde",

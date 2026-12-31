@@ -444,6 +444,11 @@ fn leaves_on_regtest_verify_in_wasm() {
                 operator_nonce: random32(),
                 exit_delay: delay,
                 unlock_hash: sha256::Hash::hash(&preimages[j]).to_byte_array(),
+                htlc: None,
+                order: None,
+                landing: None,
+                channel: None,
+                claim: None,
             })
             .collect();
         let tree = Tree::build(
@@ -452,6 +457,7 @@ fn leaves_on_regtest_verify_in_wasm() {
                 chain: Chain::new(genesis),
                 schedule: published.clone(),
                 burn: false,
+                delegated_reclaim: false,
                 radix: 4,
                 reserve: ReserveRule::FeeRate {
                     floor_per_kvb,
@@ -614,6 +620,11 @@ fn leaves_on_regtest_verify_in_wasm() {
                 operator_nonce: random32(),
                 exit_delay: delay,
                 unlock_hash: sha256::Hash::hash(&new_preimage).to_byte_array(),
+                htlc: None,
+                order: None,
+                landing: None,
+                channel: None,
+                claim: None,
             }
         })
         .collect();
@@ -623,6 +634,7 @@ fn leaves_on_regtest_verify_in_wasm() {
             chain: Chain::new(genesis),
             schedule: schedule.clone(),
             burn: false,
+            delegated_reclaim: false,
             radix: 4,
             reserve: ReserveRule::FeeRate {
                 floor_per_kvb,

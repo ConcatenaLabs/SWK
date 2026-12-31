@@ -43,7 +43,7 @@ pub use arca_covenant::{
 };
 
 use super::keys::OwnerNonce;
-use super::verify::{VerifyError, EXIT_DEADLINE_MARGIN};
+use super::verify::{require_vtxo1, VerifyError, EXIT_DEADLINE_MARGIN};
 use super::{
     ExplicitOutput, LeafId, LeafPolicy, LeafRecord, RecordError, RelativeTime, ValidCoin,
     ValidLeaf, WalletPolicy,
@@ -65,6 +65,7 @@ pub struct GivenUp {
 impl GivenUp {
     /// A leaf of a batch, from its record.
     pub fn leaf(record: &LeafRecord) -> Result<GivenUp, RecordError> {
+        require_vtxo1(record.template)?;
         Ok(GivenUp {
             leaf: record.leaf(),
             asset: record.asset,
@@ -136,19 +137,30 @@ pub fn refresh(
     refund_delay: RelativeTime,
     margin: u64,
 ) -> Result<Forfeit, ForfeitError> {
+    require_vtxo1(new.template).map_err(VerifyError)?;
+    require_vtxo1(old.leaf.template()).map_err(VerifyError)?;
     let valid = new
         .validate(round, policy, owner, owner_nonce)
         .map_err(VerifyError)?;
-    let deadline = new.schedule.expiries()[0]
-        .to_consensus_u32()
-        .saturating_sub(EXIT_DEADLINE_MARGIN) as u64;
-    let ends = policy.now.to_consensus_u32() as u64 + refund_delay.seconds();
-    if ends >= deadline {
-        return Err(ForfeitError::RefundAfterDeadline {
-            delay: refund_delay.seconds(),
-            ends,
-            deadline,
-        });
+    if new.schedule.expires() {
+        let expiry = new
+            .schedule
+            .expiries()
+            .first()
+            .ok_or(VerifyError(RecordError::Schedule(
+                arca_covenant::Error::EmptySchedule,
+            )))?;
+        let deadline = expiry
+            .to_consensus_u32()
+            .saturating_sub(EXIT_DEADLINE_MARGIN) as u64;
+        let ends = policy.now.to_consensus_u32() as u64 + refund_delay.seconds();
+        if ends >= deadline {
+            return Err(ForfeitError::RefundAfterDeadline {
+                delay: refund_delay.seconds(),
+                ends,
+                deadline,
+            });
+        }
     }
     Ok(Forfeit::for_refresh(
         old.leaf,
@@ -179,6 +191,7 @@ pub fn offboard(
     refund_delay: RelativeTime,
     margin: u64,
 ) -> Result<Forfeit, ForfeitError> {
+    require_vtxo1(old.leaf.template()).map_err(VerifyError)?;
     Ok(Forfeit::for_offboard(
         old.leaf,
         (old.asset, old.value),
@@ -210,6 +223,7 @@ fn old_leaf(
     old_round: &Transaction,
     policy: &WalletPolicy,
 ) -> Result<ValidLeaf, ForfeitError> {
+    require_vtxo1(old.template).map_err(VerifyError)?;
     let any_time = WalletPolicy {
         horizon: 0,
         ..*policy
@@ -248,6 +262,7 @@ pub fn release(
     owner_nonce: &OwnerNonce,
 ) -> Result<NodeRelease, ForfeitError> {
     let old = old_leaf(old, old_round, policy)?;
+    require_vtxo1(new.template).map_err(VerifyError)?;
     let new = new
         .validate(round, &policy.receipt(), owner, owner_nonce)
         .map_err(VerifyError)?;
@@ -285,7 +300,7 @@ mod tests {
     use crate::ark::covenant::ExplicitOutput;
     use crate::ark::fixture::{self, asset, operator, test_key, xonly, Batch, DAY};
     use crate::ark::keys::{fresh_leaf_key, LeafKey};
-    use crate::ark::MedianTime;
+    use crate::ark::{ClockSchedule, MedianTime, Template};
 
     // A public test mnemonic; it holds nothing.
     const MNEMONIC: &str =
@@ -445,6 +460,86 @@ mod tests {
         let other = f.build(C, &replaced).unwrap();
         assert_ne!(other.policy.connector, forfeit.policy.connector);
         assert_eq!(other.policy.connector, connector_asset(replaced.txid(), C));
+    }
+
+    #[test]
+    fn a_refresh_without_a_sweep_has_no_refund_deadline() {
+        let f = refresh_fixture(Some(xonly(&operator())), vec![]);
+        let mut new = f.new.tree.records()[0].clone();
+        new.schedule = ClockSchedule::never(f.policy.operator);
+        let mut round = f.new.round;
+        round.input[0].asset_issuance = Default::default();
+        round.output[0] = new.branch().unwrap().batch_output().txout();
+        round.output.remove(1); // No clock, so the connector moves to output 1.
+        let long = RelativeTime::from_units(u16::MAX).unwrap();
+        refresh(
+            &GivenUp::leaf(&f.old).unwrap(),
+            &new,
+            &round,
+            1,
+            &f.policy,
+            &new.owner,
+            &new.owner_nonce,
+            long,
+            MARGIN,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn refresh_and_release_refuse_other_templates() {
+        let f = refresh_fixture(Some(xonly(&operator())), vec![]);
+        let given = GivenUp::leaf(&f.old).unwrap();
+        let new = &f.new.tree.records()[0];
+        let release_pair = |old: &LeafRecord, new: &LeafRecord| {
+            release(
+                old,
+                &f.old_round,
+                new,
+                &f.new.round,
+                C,
+                &f.policy,
+                &f.new_key.key,
+                &f.new_key.owner_nonce,
+            )
+        };
+        for template in [
+            Template::Channel1,
+            Template::Htlc1,
+            Template::Claim1,
+            Template::Vtxo2,
+        ] {
+            let mut other = new.clone();
+            other.template = template;
+            assert!(matches!(
+                GivenUp::leaf(&other),
+                Err(RecordError::Template(_))
+            ));
+            for err in [
+                refresh(
+                    &given,
+                    &other,
+                    &f.new.round,
+                    C,
+                    &f.policy,
+                    &new.owner,
+                    &new.owner_nonce,
+                    fixture::delay(),
+                    MARGIN,
+                )
+                .unwrap_err(),
+                release_pair(&f.old, &other).unwrap_err(),
+                release_pair(&other, new).unwrap_err(),
+            ] {
+                let ForfeitError::NewLeaf(VerifyError(reason)) = err else {
+                    panic!("{err}");
+                };
+                assert_eq!(
+                    reason,
+                    RecordError::Template(format!("{template} (wallet accepts vtxo-1 only)"))
+                );
+            }
+        }
     }
 
     #[test]

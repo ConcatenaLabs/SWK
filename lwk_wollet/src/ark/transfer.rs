@@ -123,6 +123,10 @@ impl Reassignment {
                 owner_nonce: p.to.owner_nonce,
                 creator_nonce: new_creator_nonce(),
                 exit_delay: p.to.exit_delay,
+                htlc: None,
+                landing: None,
+                enclave: None,
+                v2: false,
             })
             .collect();
         let outputs = payments
