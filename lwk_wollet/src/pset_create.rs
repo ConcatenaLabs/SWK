@@ -98,16 +98,22 @@ impl Wollet {
             .inputs_mut()
             .get_mut(idx)
             .ok_or_else(|| Error::MissingVin)?;
+        let contract_hash = match contract.as_ref() {
+            Some(contract) => {
+                if contract.precision > 8 {
+                    return Err(Error::InvalidPrecision);
+                }
+                input.set_issuance_denomination(contract.precision);
+                contract.contract_hash()?
+            }
+            None => ContractHash::from_slice(&[0u8; 32]).expect("static"),
+        };
         if satoshi_asset > 0 {
             input.issuance_value_amount = Some(satoshi_asset);
         }
         if satoshi_token > 0 {
             input.issuance_inflation_keys = Some(satoshi_token);
         }
-        let contract_hash = match contract.as_ref() {
-            Some(contract) => contract.contract_hash()?,
-            None => ContractHash::from_slice(&[0u8; 32]).expect("static"),
-        };
         input.issuance_asset_entropy = Some(contract_hash.to_byte_array());
         input.blinded_issuance = Some(0x00);
 
@@ -137,6 +143,8 @@ impl Wollet {
             .inputs_mut()
             .get_mut(idx)
             .ok_or_else(|| Error::MissingVin)?;
+        // Leave the denomination at its default. Sequentia reads an asset's
+        // precision only from the initial issuance and skips reissuances.
         input.issuance_value_amount = Some(satoshi_asset);
         input.issuance_blinding_nonce = Some(reissuance_nonce(token_asset_bf));
         input.issuance_asset_entropy = Some(*entropy);
@@ -260,6 +268,44 @@ mod test {
 
         let network = Network::Liquid;
         assert!(validate_address(testnet_address, network).is_err())
+    }
+
+    fn issuance_pset(precision: Option<u8>) -> Result<PartiallySignedTransaction, Error> {
+        let descriptor = lwk_test_util::wollet_descriptor_string().parse().unwrap();
+        let wollet = WolletBuilder::new(Network::default_regtest(), descriptor).build()?;
+        let contract = precision.map(|precision| {
+            Contract::from_parts(
+                crate::Entity::Domain("example.com".into()),
+                vec![2; 33],
+                "Test Asset".into(),
+                precision,
+                "TST".into(),
+                0,
+            )
+        });
+        let mut pset = PartiallySignedTransaction::new_v2();
+        pset.add_input(elements::pset::Input::default());
+        wollet.set_issuance(&mut pset, 0, 100, 1, contract)?;
+        Ok(pset)
+    }
+
+    #[test]
+    fn issuance_denomination_matches_contract_precision() {
+        for precision in [Some(0), Some(2), Some(8), None] {
+            let pset = issuance_pset(precision).unwrap();
+            let expected = precision.unwrap_or(8);
+            assert_eq!(pset.inputs()[0].issuance_denomination(), expected);
+            let tx = pset.extract_tx().unwrap();
+            assert_eq!(tx.input[0].asset_issuance.denomination, expected);
+        }
+    }
+
+    #[test]
+    fn issuance_rejects_invalid_precision() {
+        assert!(matches!(
+            issuance_pset(Some(9)),
+            Err(Error::InvalidPrecision)
+        ));
     }
 
     #[test]
