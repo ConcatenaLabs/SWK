@@ -518,6 +518,7 @@ fn verify_fee_witness(tx: &Transaction, coin: &TxOut, witness: &[Vec<u8>]) -> Re
     };
     let pkh = hash160::Hash::hash(key);
     if key.len() != 33
+        || !matches!(key[0], 0x02 | 0x03)
         || Script::new_v0_wpkh(&WPubkeyHash::from_raw_hash(pkh)) != coin.script_pubkey
     {
         return Err(Error::Generic("wrong fee coin public key".into()));
@@ -529,7 +530,15 @@ fn verify_fee_witness(tx: &Transaction, coin: &TxOut, witness: &[Vec<u8>]) -> Re
         .strip_suffix(&[ty.as_u32() as u8])
         .ok_or_else(|| Error::Generic("the fee coin requires SIGHASH_ALL".into()))?;
     let signature = ecdsa::Signature::from_der(der)
-        .map_err(|_| Error::Generic("invalid fee coin signature".into()))?;
+        .ok()
+        .filter(|sig| sig.serialize_der().as_ref() == der)
+        .ok_or_else(|| Error::Generic("invalid fee coin signature".into()))?;
+    // The original witness must be valid before we reveal the secret.
+    let mut normalized = signature;
+    normalized.normalize_s();
+    if normalized != signature {
+        return Err(Error::Generic("high-S fee coin signature".into()));
+    }
     let code = Script::new_p2pkh(&PubkeyHash::from_raw_hash(pkh));
     let digest = SighashCache::new(tx).segwitv0_sighash(2, &code, coin.value, ty);
     Secp256k1::verification_only()
@@ -1237,6 +1246,68 @@ mod tests {
             mutate(&mut tx);
             let err = c.finish_with_fee(&plan, &tx).unwrap_err().to_string();
             assert!(err.contains("does not match the buyer's fee plan"), "{err}");
+        }
+    }
+
+    #[test]
+    fn buyer_fee_accepts_strict_der_low_s_before_revealing_the_secret() {
+        let (c, plan) = buyer_claim(7_000, false);
+        let sig = &c.tx.input[2].witness.script_witness[0];
+        let der = sig.strip_suffix(&[1]).unwrap();
+        let mut normalized = ecdsa::Signature::from_der(der).unwrap();
+        normalized.normalize_s();
+        assert_eq!(normalized.serialize_der().as_ref(), der);
+
+        assert_eq!(extract_secret(&c.tx, &c.t.hash), None);
+        let done = c.finish_with_fee(&plan, &c.tx).unwrap();
+        assert_eq!(done.input[2].witness, c.tx.input[2].witness);
+        assert_eq!(extract_secret(&done, &c.t.hash), Some([9; 32]));
+    }
+
+    #[test]
+    fn buyer_fee_rejects_high_s_before_revealing_the_secret() {
+        use crate::elements::secp256k1_zkp::SecretKey;
+
+        let (mut c, plan) = buyer_claim(7_000, false);
+        let sig = &mut c.tx.input[2].witness.script_witness[0];
+        let original = ecdsa::Signature::from_der(sig.strip_suffix(&[1]).unwrap()).unwrap();
+        // Negate just the S scalar of the valid signature, keeping R unchanged.
+        let mut compact = original.serialize_compact();
+        let s = SecretKey::from_slice(&compact[32..]).unwrap();
+        compact[32..].copy_from_slice(&s.negate().secret_bytes());
+        let twin = ecdsa::Signature::from_compact(&compact).unwrap();
+        *sig = twin.serialize_der().to_vec();
+        sig.push(1);
+
+        let err = c.finish_with_fee(&plan, &c.tx).unwrap_err().to_string();
+        assert!(err.contains("high-S fee coin signature"), "{err}");
+    }
+
+    #[test]
+    fn buyer_fee_rejects_padded_der_before_revealing_the_secret() {
+        let (mut c, plan) = buyer_claim(7_000, false);
+        let sig = &mut c.tx.input[2].witness.script_witness[0];
+        // Add a redundant leading zero to R and update both DER lengths.
+        sig.insert(4, 0);
+        sig[3] += 1;
+        sig[1] += 1;
+
+        let err = c.finish_with_fee(&plan, &c.tx).unwrap_err().to_string();
+        assert!(err.contains("invalid fee coin signature"), "{err}");
+    }
+
+    #[test]
+    fn buyer_fee_requires_a_compressed_public_key() {
+        let (mut c, plan) = buyer_claim(7_000, false);
+        let pk = keypair(7).public_key();
+        let mut bad_prefix = pk.serialize();
+        bad_prefix[0] = 0x04;
+        for key in [bad_prefix.to_vec(), pk.serialize_uncompressed().to_vec()] {
+            // Match the prevout hash so the encoding itself must be rejected.
+            c.spent[2].script_pubkey = Script::new_v0_wpkh(&WPubkeyHash::hash(&key));
+            c.tx.input[2].witness.script_witness[1] = key;
+            let err = c.finish_with_fee(&plan, &c.tx).unwrap_err().to_string();
+            assert!(err.contains("wrong fee coin public key"), "{err}");
         }
     }
 

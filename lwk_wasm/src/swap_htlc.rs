@@ -184,6 +184,7 @@ struct ClaimRecipe {
     pot: PotTermsJson,
     buyer_change_spk: String,
     fee: u64,
+    #[serde(default)]
     buyer_fee: Option<BuyerFeeJson>,
 }
 
@@ -291,8 +292,11 @@ struct FinishRecipe {
     policy_sig: String,
     buyer_sig_htlc: String,
     buyer_sig_pot: String,
+    #[serde(default)]
     buyer_fee: Option<BuyerFeeJson>,
+    #[serde(default)]
     buyer_change_spk: Option<String>,
+    #[serde(default)]
     fee: Option<u64>,
 }
 
@@ -418,4 +422,43 @@ fn gated_terms(t: &GatedTermsJson) -> Result<lwk_wollet::gated_order::GatedOrder
         maker_program: hex32(&t.maker_program, "makerProgram")?,
         asset: asset(&t.asset, "the order's")?,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::{ClaimRecipe, FinishRecipe};
+
+    #[test]
+    fn two_input_recipes_deserialize_without_buyer_fee_fields() {
+        let htlc = json!({
+            "hash": "", "buyerX": "", "policyX": "", "tSeq": 1,
+            "sellerProgram": "", "asset": "", "value": 300
+        });
+        let pot = json!({
+            "hash": "", "buyerX": "", "tSeq": 1, "sellerVersion": 1,
+            "sellerProgram": "", "feeAsset": "", "value": 20000
+        });
+        let claim: ClaimRecipe = serde_json::from_value(json!({
+            "htlcTxid": "", "htlcVout": 0, "htlc": htlc, "buyerEnclaveSpk": "",
+            "potTxid": "", "potVout": 1, "pot": pot, "buyerChangeSpk": "", "fee": 5000
+        }))
+        .unwrap();
+        assert!(claim.buyer_fee.is_none());
+
+        let finish: FinishRecipe = serde_json::from_value(json!({
+            "tx": "", "htlc": htlc, "pot": pot,
+            "spent": [
+                {"scriptPubkey": "", "asset": "", "value": 300},
+                {"scriptPubkey": "", "asset": "", "value": 20000}
+            ],
+            "buyerEnclaveSpk": "", "genesisHash": "", "now": 0, "secret": "",
+            "policySig": "", "buyerSigHtlc": "", "buyerSigPot": ""
+        }))
+        .unwrap();
+        assert!(finish.buyer_fee.is_none());
+        assert!(finish.buyer_change_spk.is_none());
+        assert!(finish.fee.is_none());
+    }
 }
