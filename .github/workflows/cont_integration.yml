@@ -112,7 +112,7 @@ jobs:
             exit 0
           fi
           if [[ "$EVENT_NAME" == "pull_request" ]]; then
-            changed=$(git diff --name-only "${PR_BASE_SHA}...${HEAD_SHA}") || {
+            changed=$(git -c core.quotepath=off diff --no-renames --name-only "${PR_BASE_SHA}...${HEAD_SHA}") || {
               echo "swift=true" >> "$GITHUB_OUTPUT"
               exit 0
             }
@@ -121,7 +121,7 @@ jobs:
               echo "swift=true" >> "$GITHUB_OUTPUT"
               exit 0
             fi
-            changed=$(git diff --name-only "${BEFORE_SHA}..${HEAD_SHA}") || {
+            changed=$(git -c core.quotepath=off diff --no-renames --name-only "${BEFORE_SHA}..${HEAD_SHA}") || {
               echo "swift=true" >> "$GITHUB_OUTPUT"
               exit 0
             }
