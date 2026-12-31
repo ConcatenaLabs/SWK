@@ -4,7 +4,8 @@
 //! The BTC payer (the buyer) holds a secret `s` with `H = SHA256(s)` and locks
 //! its bitcoin first. The seller then locks the asset in an HTLC for that
 //! buyer, and a small fee pot of an accepted fee asset beside it. The buyer
-//! claims both together with `s`; the pot's witness carries `s` in plain
+//! claims both together with `s`. If the pot's asset is delisted, the buyer
+//! adds a fee coin of its own. The pot's witness carries `s` in plain
 //! tapscript, and the seller reads it there to take the bitcoin. After `T_seq`
 //! anyone can send each coin home with no key at all, so no refusal and no
 //! absence can keep a coin from its owner.
@@ -50,15 +51,18 @@
 //! Each refund is a transaction of its own.
 
 use crate::elements::encode::serialize;
-use crate::elements::hashes::{sha256, Hash};
+use crate::elements::hashes::{hash160, sha256, Hash};
 use crate::elements::hex::FromHex;
 use crate::elements::opcodes::all::*;
 use crate::elements::script::Builder;
-use crate::elements::secp256k1_zkp::{schnorr, Message, Secp256k1, XOnlyPublicKey};
+use crate::elements::secp256k1_zkp::{
+    ecdsa, schnorr, Message, PublicKey, Secp256k1, XOnlyPublicKey,
+};
+use crate::elements::sighash::SighashCache;
 use crate::elements::taproot::{LeafVersion, TaprootBuilder, TaprootSpendInfo};
 use crate::elements::{
-    confidential, AssetId, BlockHash, LockTime, OutPoint, Script, Sequence, Transaction, TxIn,
-    TxOut, TxOutWitness,
+    confidential, AssetId, BlockHash, EcdsaSighashType, LockTime, OutPoint, PubkeyHash, Script,
+    Sequence, Transaction, TxIn, TxOut, TxOutWitness, WPubkeyHash,
 };
 use crate::error::Error;
 use crate::openamp::ENCLAVE_NUMS_HEX;
@@ -350,10 +354,27 @@ fn explicit_out(asset: AssetId, value: u64, script_pubkey: Script) -> TxOut {
     }
 }
 
+fn unsigned_claim(inputs: &[OutPoint], output: Vec<TxOut>) -> Transaction {
+    Transaction {
+        version: 2,
+        lock_time: LockTime::ZERO,
+        input: inputs
+            .iter()
+            .map(|&previous_output| TxIn {
+                previous_output,
+                sequence: Sequence::MAX,
+                ..Default::default()
+            })
+            .collect(),
+        output,
+    }
+}
+
 /// The buyer's claim, unsigned: the HTLC at input 0 and its pot at input 1;
 /// output 0 pays the HTLC's whole amount to the buyer's enclave, output 1 the
 /// pot less the fee to the buyer's own address, output 2 the fee in the pot's
 /// asset. Every input is final, so the claim is valid at once.
+/// Use [`claim_tx_with_buyer_fee`] if the pot's asset is no longer accepted.
 #[allow(clippy::too_many_arguments)]
 pub fn claim_tx(
     htlc: OutPoint,
@@ -370,21 +391,102 @@ pub fn claim_tx(
             pot_terms.value.saturating_sub(1)
         )));
     }
-    let input = |previous_output| TxIn {
-        previous_output,
-        sequence: Sequence::MAX,
-        ..Default::default()
-    };
-    Ok(Transaction {
-        version: 2,
-        lock_time: LockTime::ZERO,
-        input: vec![input(htlc), input(pot)],
-        output: vec![
+    Ok(unsigned_claim(
+        &[htlc, pot],
+        vec![
             explicit_out(htlc_terms.asset, htlc_terms.value, buyer_enclave),
             explicit_out(pot_terms.fee_asset, pot_terms.value - fee, buyer_change),
             explicit_out(pot_terms.fee_asset, fee, Script::new()),
         ],
-    })
+    ))
+}
+
+/// The buyer's choice of a fee coin and payment. Obtain the accepted asset
+/// and its current rate from the node independently of the proposed claim.
+#[derive(Debug, Clone)]
+pub struct BuyerFee {
+    /// The buyer's P2WPKH coin at input 2.
+    pub outpoint: OutPoint,
+    /// The accepted fee asset the coin must hold.
+    pub asset: AssetId,
+    /// The node's exchange rate scaled by 1e8. Zero means delisted.
+    pub rate: u64,
+    /// The exact fee in atoms of this asset.
+    pub fee: u64,
+    /// The buyer's address for the whole pot and any fee coin change.
+    pub buyer_change: Script,
+}
+
+/// Build an unsigned claim with the buyer's explicit `coin` at input 2.
+/// Output 0 pays the enclave, output 1 returns the entire pot, and the last
+/// output pays the fee from the coin alone. Any excess goes immediately
+/// before the fee. For dust, choose another coin or explicitly pay its full
+/// value as the fee. Sign input 2 with SIGHASH_ALL before [`finish_claim_with_fee`].
+pub fn claim_tx_with_buyer_fee(
+    htlc: OutPoint,
+    t: &SwapHtlcTerms,
+    buyer_enclave: Script,
+    pot: OutPoint,
+    p: &FeePotTerms,
+    plan: &BuyerFee,
+    coin: &TxOut,
+) -> Result<Transaction, Error> {
+    let inputs = [htlc, pot, plan.outpoint];
+    // The top two vout bits encode peg-ins and issuances on the wire.
+    if inputs.iter().any(|op| op.vout >= 1 << 30)
+        || htlc == pot
+        || plan.outpoint == htlc
+        || plan.outpoint == pot
+    {
+        return Err(Error::Generic("invalid or duplicate claim outpoint".into()));
+    }
+    if plan.rate == 0 || plan.asset == t.asset || p.fee_asset == t.asset {
+        return Err(Error::Generic("unaccepted or restricted fee asset".into()));
+    }
+    if !coin.script_pubkey.is_v0_p2wpkh()
+        || !coin.nonce.is_null()
+        || !coin.witness.is_empty()
+        || coin.asset.explicit() != Some(plan.asset)
+    {
+        return Err(Error::Generic(
+            "expected a plain P2WPKH coin of the accepted fee asset".into(),
+        ));
+    }
+    let value = coin
+        .value
+        .explicit()
+        .ok_or_else(|| Error::Generic("the buyer's fee coin must have an explicit value".into()))?;
+    if !(1..=TxOut::MAX_MONEY).contains(&t.value)
+        || !(1..=TxOut::MAX_MONEY).contains(&p.value)
+        || value > TxOut::MAX_MONEY
+        || (p.fee_asset == plan.asset && value > TxOut::MAX_MONEY - p.value)
+    {
+        return Err(Error::Generic("claim amount out of range".into()));
+    }
+    if plan.fee == 0 || plan.fee > value {
+        return Err(Error::Generic(
+            "the buyer's coin must cover a positive fee".into(),
+        ));
+    }
+    if buyer_enclave.is_provably_unspendable() || plan.buyer_change.is_provably_unspendable() {
+        return Err(Error::Generic(
+            "missing or unspendable claim destination".into(),
+        ));
+    }
+    let change = value - plan.fee;
+    let dust = crate::tx_builder::dust_threshold(&plan.buyer_change, Some(plan.rate));
+    if (change > 0 && change < dust) || (p.fee_asset == plan.asset && p.value < dust) {
+        return Err(Error::Generic("claim change would be dust".into()));
+    }
+    let mut output = vec![
+        explicit_out(t.asset, t.value, buyer_enclave),
+        explicit_out(p.fee_asset, p.value, plan.buyer_change.clone()),
+    ];
+    if change > 0 {
+        output.push(explicit_out(plan.asset, change, plan.buyer_change.clone()));
+    }
+    output.push(TxOut::new_fee(plan.fee, plan.asset));
+    Ok(unsigned_claim(&inputs, output))
 }
 
 /// Everything [`finish_claim`] checks a claim against before it places the
@@ -396,16 +498,58 @@ pub struct ClaimCheck<'a> {
     pub htlc: &'a SwapHtlcTerms,
     /// Its fee pot's terms.
     pub pot: &'a FeePotTerms,
-    /// The HTLC's output and the pot's output, as read from the chain, in the
-    /// claim's input order: `[HTLC, pot]`.
+    /// Outputs read from the chain in input order. Supply `[HTLC, pot]` or
+    /// `[HTLC, pot, buyer coin]` when the buyer pays from a separate coin.
     pub spent: &'a [TxOut],
     /// The buyer's enclave, where output 0 must pay the HTLC's whole amount.
     pub buyer_enclave: &'a Script,
-    /// The chain's genesis hash, which every sighash commits to.
+    /// The chain's genesis hash, committed to by both Taproot sighashes.
     pub genesis_hash: BlockHash,
     /// Now, as the later of the wallet's clock and the chain's median time
     /// past (Unix seconds). No claim is finished at or after the cut-off.
     pub now: u32,
+}
+
+fn verify_fee_witness(tx: &Transaction, coin: &TxOut, witness: &[Vec<u8>]) -> Result<(), Error> {
+    let [sig, key] = witness else {
+        return Err(Error::Generic(
+            "missing or malformed fee coin witness".into(),
+        ));
+    };
+    let pkh = hash160::Hash::hash(key);
+    if key.len() != 33
+        || !matches!(key[0], 0x02 | 0x03)
+        || Script::new_v0_wpkh(&WPubkeyHash::from_raw_hash(pkh)) != coin.script_pubkey
+    {
+        return Err(Error::Generic("wrong fee coin public key".into()));
+    }
+    let pk = PublicKey::from_slice(key)
+        .map_err(|_| Error::Generic("invalid fee coin public key".into()))?;
+    let ty = EcdsaSighashType::All;
+    let der = sig
+        .strip_suffix(&[ty.as_u32() as u8])
+        .ok_or_else(|| Error::Generic("the fee coin requires SIGHASH_ALL".into()))?;
+    let signature = ecdsa::Signature::from_der(der)
+        .ok()
+        .filter(|sig| sig.serialize_der().as_ref() == der)
+        .ok_or_else(|| Error::Generic("invalid fee coin signature".into()))?;
+    // The original witness must be valid before we reveal the secret.
+    let mut normalized = signature;
+    normalized.normalize_s();
+    if normalized != signature {
+        return Err(Error::Generic("high-S fee coin signature".into()));
+    }
+    let code = Script::new_p2pkh(&PubkeyHash::from_raw_hash(pkh));
+    let digest = SighashCache::new(tx).segwitv0_sighash(2, &code, coin.value, ty);
+    Secp256k1::verification_only()
+        .verify_ecdsa(
+            &Message::from_digest(digest.to_byte_array()),
+            &signature,
+            &pk,
+        )
+        .map_err(|_| {
+            Error::Generic("the fee coin signature does not verify over this claim".into())
+        })
 }
 
 /// Completes a claim built by [`claim_tx`]: the HTLC input's witness is
@@ -427,8 +571,33 @@ pub struct ClaimCheck<'a> {
 /// - any of the three signatures that does not verify over the claim's own
 ///   sighash: the policy key's and the buyer's on the HTLC, the buyer's on the pot.
 pub fn finish_claim(
+    tx: Transaction,
+    check: &ClaimCheck<'_>,
+    secret: &[u8; 32],
+    policy_sig: &[u8],
+    buyer_sig_htlc: &[u8],
+    buyer_sig_pot: &[u8],
+) -> Result<Transaction, Error> {
+    finish_claim_with_fee(
+        tx,
+        check,
+        None,
+        secret,
+        policy_sig,
+        buyer_sig_htlc,
+        buyer_sig_pot,
+    )
+}
+
+/// As [`finish_claim`], optionally paying from the buyer's own coin.
+/// With `Some(plan)`, supply all three spent outputs to [`ClaimCheck`] and
+/// to both enclave sighashes. Only input 2 may already be signed. Its
+/// P2WPKH witness and the exact payment plan are checked before revealing
+/// the secret. Pass the wallet's original plan independently of `tx`.
+pub fn finish_claim_with_fee(
     mut tx: Transaction,
     check: &ClaimCheck<'_>,
+    buyer_fee: Option<&BuyerFee>,
     secret: &[u8; 32],
     policy_sig: &[u8],
     buyer_sig_htlc: &[u8],
@@ -464,8 +633,13 @@ pub fn finish_claim(
     if p.hash != t.hash || p.buyer != t.buyer || p.t_seq != t.t_seq {
         return refuse("the pot's terms are not the HTLC's (hash, buyer, T_seq)".into());
     }
-    if tx.input.len() != 2 || check.spent.len() != 2 {
-        return refuse("a claim has the HTLC and its pot as inputs, and nothing else".into());
+    let count = if buyer_fee.is_some() { 3 } else { 2 };
+    if tx.input.len() != count || check.spent.len() != count {
+        return refuse(if buyer_fee.is_some() {
+            "expected 3 inputs and their spent outputs (HTLC, pot, buyer coin)".into()
+        } else {
+            "a claim has the HTLC and its pot as inputs, and nothing else".into()
+        });
     }
     // Every output plain: a proof or a nonce on an explicit output makes the
     // node refuse the claim (bad-txns-in-ne-out), with the secret already out
@@ -538,6 +712,26 @@ pub fn finish_claim(
         return refuse(
             "the claim moves the asset somewhere other than output 0, or hides an asset".into(),
         );
+    }
+    if let Some(plan) = buyer_fee {
+        // Rebuild from trusted terms, coin and fee plan. Only the fee coin's
+        // script witness may differ from the unsigned transaction.
+        let coin = &check.spent[2];
+        let expected = claim_tx_with_buyer_fee(
+            tx.input[0].previous_output,
+            t,
+            check.buyer_enclave.clone(),
+            tx.input[1].previous_output,
+            p,
+            plan,
+            coin,
+        )?;
+        let witness = std::mem::take(&mut tx.input[2].witness.script_witness);
+        if tx != expected {
+            return refuse("claim does not match the buyer's fee plan".into());
+        }
+        verify_fee_witness(&tx, coin, &witness)?;
+        tx.input[2].witness.script_witness = witness;
     }
     let (claim, cb) = htlc.leaf("claim")?;
     let (pclaim, pcb) = pot.leaf("claim")?;
@@ -844,6 +1038,328 @@ mod tests {
         fn early(&self) -> u32 {
             self.t.t_seq - CLAIM_CUTOFF_SECS - 1
         }
+
+        fn build_with_fee(&self, plan: &BuyerFee, coin: &TxOut) -> Result<Transaction, Error> {
+            claim_tx_with_buyer_fee(
+                self.tx.input[0].previous_output,
+                &self.t,
+                self.enclave.clone(),
+                self.tx.input[1].previous_output,
+                &self.p,
+                plan,
+                coin,
+            )
+        }
+
+        fn finish_with_fee(&self, plan: &BuyerFee, tx: &Transaction) -> Result<Transaction, Error> {
+            let [ps, bs, bps] = self.sigs(tx);
+            finish_claim_with_fee(
+                tx.clone(),
+                &self.check(self.early()),
+                Some(plan),
+                &[9; 32],
+                &ps,
+                &bs,
+                &bps,
+            )
+        }
+    }
+
+    fn buyer_claim(value: u64, same_asset: bool) -> (Claim, BuyerFee) {
+        let mut c = claim();
+        let asset = if same_asset {
+            c.p.fee_asset
+        } else {
+            AssetId::from_slice(&[0x33; 32]).unwrap()
+        };
+        let key = keypair(7);
+        let pk = key.public_key().serialize();
+        let coin = explicit_out(asset, value, Script::new_v0_wpkh(&WPubkeyHash::hash(&pk)));
+        let plan = BuyerFee {
+            outpoint: OutPoint::new(crate::elements::Txid::from_byte_array([0x44; 32]), 1),
+            asset,
+            rate: 100_000_000,
+            fee: 5_000,
+            buyer_change: Script::new_v0_wpkh(&WPubkeyHash::hash(
+                &keypair(8).public_key().serialize(),
+            )),
+        };
+        c.tx = c.build_with_fee(&plan, &coin).unwrap();
+        assert!(c.tx.input.iter().all(|i| i.witness.is_empty()));
+        let digest = SighashCache::new(&c.tx).segwitv0_sighash(
+            2,
+            &Script::new_p2pkh(&PubkeyHash::hash(&pk)),
+            coin.value,
+            EcdsaSighashType::All,
+        );
+        let sig = Secp256k1::new().sign_ecdsa(
+            &Message::from_digest(digest.to_byte_array()),
+            &key.secret_key(),
+        );
+        let mut der = sig.serialize_der().to_vec();
+        der.push(1);
+        c.tx.input[2].witness.script_witness = vec![der, pk.to_vec()];
+        c.spent.push(coin);
+        (c, plan)
+    }
+
+    #[test]
+    fn buyer_coin_pays_the_fee_and_returns_the_whole_pot() {
+        for (value, same_asset) in [(7_000, false), (5_000, false), (5_014, true)] {
+            let (c, plan) = buyer_claim(value, same_asset);
+            let done = c.finish_with_fee(&plan, &c.tx).unwrap();
+            assert_eq!(done.lock_time, LockTime::ZERO);
+            assert!(done.input.iter().all(|i| i.sequence == Sequence::MAX));
+            assert_eq!(done.input.len(), 3);
+            assert_eq!(done.input[2].previous_output, plan.outpoint);
+            assert_eq!(done.input[2].witness, c.tx.input[2].witness);
+            assert_eq!(done.input[0].witness.script_witness[2], [9; 32]);
+            assert_eq!(done.input[1].witness.script_witness[1], [9; 32]);
+            assert_eq!(extract_secret(&done, &c.t.hash), Some([9; 32]));
+            let mut expected = vec![
+                explicit_out(c.t.asset, c.t.value, c.enclave.clone()),
+                explicit_out(c.p.fee_asset, c.p.value, plan.buyer_change.clone()),
+            ];
+            if value > plan.fee {
+                expected.push(explicit_out(
+                    plan.asset,
+                    value - plan.fee,
+                    plan.buyer_change,
+                ));
+            }
+            expected.push(TxOut::new_fee(plan.fee, plan.asset));
+            assert_eq!(done.output, expected);
+            assert_eq!(done.fee_in(plan.asset), plan.fee);
+            if !same_asset {
+                assert_eq!(done.fee_in(c.p.fee_asset), 0);
+            }
+            done.verify_tx_amt_proofs(&Secp256k1::new(), &c.spent)
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn buyer_fee_requires_an_accepted_explicit_coin_and_spendable_change() {
+        let (c, plan) = buyer_claim(7_000, false);
+        let coin = &c.spent[2];
+        let reject = |bad: &BuyerFee| {
+            assert!(c.build_with_fee(bad, coin).is_err(), "{bad:?}");
+            assert!(c.finish_with_fee(bad, &c.tx).is_err(), "{bad:?}");
+        };
+        // At this rate 13 atoms of change is dust, 14 is spendable.
+        for fee in [0, 7_001, u64::MAX, 6_987] {
+            reject(&BuyerFee {
+                fee,
+                ..plan.clone()
+            });
+        }
+        for outpoint in [
+            c.tx.input[0].previous_output,
+            c.tx.input[1].previous_output,
+            OutPoint::null(),
+        ] {
+            reject(&BuyerFee {
+                outpoint,
+                ..plan.clone()
+            });
+        }
+        reject(&BuyerFee {
+            rate: 0,
+            ..plan.clone()
+        });
+        reject(&BuyerFee {
+            asset: c.p.fee_asset,
+            ..plan.clone()
+        });
+        reject(&BuyerFee {
+            buyer_change: Script::new(),
+            ..plan.clone()
+        });
+        let mut bad = coin.clone();
+        bad.asset = confidential::Asset::Explicit(c.t.asset);
+        let restricted = BuyerFee {
+            asset: c.t.asset,
+            ..plan.clone()
+        };
+        assert!(c.build_with_fee(&restricted, &bad).is_err());
+        let abf = confidential::AssetBlindingFactor::zero();
+        bad.asset = confidential::Asset::new_confidential(&crate::util::EC, plan.asset, abf);
+        assert!(c.build_with_fee(&plan, &bad).is_err());
+        let mut bad = coin.clone();
+        for value in [
+            confidential::Value::Null,
+            confidential::Value::Explicit(0),
+            confidential::Value::Explicit(u64::MAX),
+            confidential::Value::new_confidential_from_assetid(
+                &crate::util::EC,
+                7_000,
+                plan.asset,
+                confidential::ValueBlindingFactor::zero(),
+                abf,
+            ),
+        ] {
+            bad.value = value;
+            assert!(c.build_with_fee(&plan, &bad).is_err());
+        }
+        let mut bad = coin.clone();
+        bad.nonce = confidential::Nonce::Explicit([1; 32]);
+        assert!(c.build_with_fee(&plan, &bad).is_err());
+        let mut bad = coin.clone();
+        bad.script_pubkey = c.enclave.clone();
+        assert!(c.build_with_fee(&plan, &bad).is_err());
+        let (c, plan) = buyer_claim(7_000, true);
+        let mut too_large = c.spent[2].clone();
+        too_large.value = confidential::Value::Explicit(TxOut::MAX_MONEY);
+        assert!(c.build_with_fee(&plan, &too_large).is_err());
+    }
+
+    #[test]
+    fn buyer_fee_refuses_unbalanced_or_redirected_claims_before_signatures() {
+        let (c, plan) = buyer_claim(7_000, false);
+        // Sign the swap inputs over each mutation. The plan itself must reject it.
+        let mutations: &[fn(&mut Transaction)] = &[
+            |tx| tx.input[2].previous_output.vout += 1,
+            |tx| tx.input[2].script_sig = Script::from(vec![0x51]),
+            |tx| tx.input[2].witness.pegin_witness.push(vec![1]),
+            |tx| tx.output[1].value = confidential::Value::Explicit(19_999),
+            |tx| tx.output[1].script_pubkey = Script::new(),
+            |tx| tx.output[2].value = confidential::Value::Explicit(2_001),
+            |tx| tx.output[2].value = confidential::Value::Explicit(u64::MAX),
+            |tx| tx.output[2].value = confidential::Value::Null,
+            |tx| tx.output[2].script_pubkey = tx.output[0].script_pubkey.clone(),
+            |tx| tx.output[2].asset = tx.output[1].asset,
+            |tx| tx.output[3].asset = tx.output[1].asset,
+            |tx| tx.output[3].script_pubkey = tx.output[1].script_pubkey.clone(),
+            |tx| {
+                tx.output[2].value = confidential::Value::Explicit(1_000);
+                tx.output[3].value = confidential::Value::Explicit(6_000);
+            },
+            |tx| {
+                tx.output.remove(2);
+            },
+            |tx| {
+                tx.output.push(tx.output[3].clone());
+            },
+        ];
+        for mutate in mutations {
+            let mut tx = c.tx.clone();
+            mutate(&mut tx);
+            let err = c.finish_with_fee(&plan, &tx).unwrap_err().to_string();
+            assert!(err.contains("does not match the buyer's fee plan"), "{err}");
+        }
+    }
+
+    #[test]
+    fn buyer_fee_accepts_strict_der_low_s_before_revealing_the_secret() {
+        let (c, plan) = buyer_claim(7_000, false);
+        let sig = &c.tx.input[2].witness.script_witness[0];
+        let der = sig.strip_suffix(&[1]).unwrap();
+        let mut normalized = ecdsa::Signature::from_der(der).unwrap();
+        normalized.normalize_s();
+        assert_eq!(normalized.serialize_der().as_ref(), der);
+
+        assert_eq!(extract_secret(&c.tx, &c.t.hash), None);
+        let done = c.finish_with_fee(&plan, &c.tx).unwrap();
+        assert_eq!(done.input[2].witness, c.tx.input[2].witness);
+        assert_eq!(extract_secret(&done, &c.t.hash), Some([9; 32]));
+    }
+
+    #[test]
+    fn buyer_fee_rejects_high_s_before_revealing_the_secret() {
+        use crate::elements::secp256k1_zkp::SecretKey;
+
+        let (mut c, plan) = buyer_claim(7_000, false);
+        let sig = &mut c.tx.input[2].witness.script_witness[0];
+        let original = ecdsa::Signature::from_der(sig.strip_suffix(&[1]).unwrap()).unwrap();
+        // Negate just the S scalar of the valid signature, keeping R unchanged.
+        let mut compact = original.serialize_compact();
+        let s = SecretKey::from_slice(&compact[32..]).unwrap();
+        compact[32..].copy_from_slice(&s.negate().secret_bytes());
+        let twin = ecdsa::Signature::from_compact(&compact).unwrap();
+        *sig = twin.serialize_der().to_vec();
+        sig.push(1);
+
+        let err = c.finish_with_fee(&plan, &c.tx).unwrap_err().to_string();
+        assert!(err.contains("high-S fee coin signature"), "{err}");
+    }
+
+    #[test]
+    fn buyer_fee_rejects_padded_der_before_revealing_the_secret() {
+        let (mut c, plan) = buyer_claim(7_000, false);
+        let sig = &mut c.tx.input[2].witness.script_witness[0];
+        // Add a redundant leading zero to R and update both DER lengths.
+        sig.insert(4, 0);
+        sig[3] += 1;
+        sig[1] += 1;
+
+        let err = c.finish_with_fee(&plan, &c.tx).unwrap_err().to_string();
+        assert!(err.contains("invalid fee coin signature"), "{err}");
+    }
+
+    #[test]
+    fn buyer_fee_requires_a_compressed_public_key() {
+        let (mut c, plan) = buyer_claim(7_000, false);
+        let pk = keypair(7).public_key();
+        let mut bad_prefix = pk.serialize();
+        bad_prefix[0] = 0x04;
+        for key in [bad_prefix.to_vec(), pk.serialize_uncompressed().to_vec()] {
+            // Match the prevout hash so the encoding itself must be rejected.
+            c.spent[2].script_pubkey = Script::new_v0_wpkh(&WPubkeyHash::hash(&key));
+            c.tx.input[2].witness.script_witness[1] = key;
+            let err = c.finish_with_fee(&plan, &c.tx).unwrap_err().to_string();
+            assert!(err.contains("wrong fee coin public key"), "{err}");
+        }
+    }
+
+    #[test]
+    fn buyer_fee_checks_the_coin_witness_and_all_three_prevouts() {
+        let (c, plan) = buyer_claim(7_000, false);
+        let refused = |tx: &Transaction, want: &str| {
+            let err = c.finish_with_fee(&plan, tx).unwrap_err().to_string();
+            assert!(err.contains(want), "wanted {want}, got {err}");
+        };
+        let mut tx = c.tx.clone();
+        tx.input[2].witness.script_witness.clear();
+        refused(&tx, "fee coin witness");
+        let mut tx = c.tx.clone();
+        tx.input[2].witness.script_witness[1] = keypair(8).public_key().serialize().to_vec();
+        refused(&tx, "wrong fee coin public key");
+        let mut tx = c.tx.clone();
+        *tx.input[2].witness.script_witness[0].last_mut().unwrap() = 0x81;
+        refused(&tx, "SIGHASH_ALL");
+        let (other, _) = buyer_claim(8_000, false);
+        let mut tx = c.tx.clone();
+        tx.input[2].witness = other.tx.input[2].witness.clone();
+        refused(&tx, "fee coin signature does not verify");
+
+        let mut tx = c.tx.clone();
+        tx.input[2].sequence = Sequence::ENABLE_LOCKTIME_NO_RBF;
+        refused(&tx, "must be final");
+        let mut tx = c.tx.clone();
+        tx.input[2].is_pegin = true;
+        refused(&tx, "no peg-in");
+        let mut tx = c.tx.clone();
+        tx.input[2].asset_issuance.amount = confidential::Value::Explicit(1);
+        refused(&tx, "no issuance");
+
+        let [ps, bs, bps] = c.sigs(&c.tx);
+        let check = c.check(c.early());
+        let finish = |check: &ClaimCheck<'_>, plan, sig: &[u8]| {
+            finish_claim_with_fee(c.tx.clone(), check, plan, &[9; 32], sig, &bs, &bps)
+                .unwrap_err()
+                .to_string()
+        };
+        assert!(finish(&check, None, &ps).contains("and nothing else"));
+        let short = ClaimCheck {
+            spent: &c.spent[..2],
+            ..check.clone()
+        };
+        assert!(finish(&short, Some(&plan), &ps).contains("3 inputs"));
+        let late = c.check(c.early() + 1);
+        assert!(finish(&late, Some(&plan), &ps).contains("cut-off"));
+        // An otherwise valid policy signature that committed to another fee coin.
+        let wrong = other.sigs(&c.tx);
+        assert!(finish(&check, Some(&plan), &wrong[0]).contains("policy signature does not verify"));
     }
 
     #[test]

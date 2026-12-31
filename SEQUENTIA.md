@@ -502,7 +502,15 @@ Changes by file:
   the clock and the chain's median time past), spent coins that are not the
   HTLC and pot the terms build, a claim that does not pay the HTLC's whole
   amount to the buyer's enclave, and any signature that does not verify over
-  the claim.
+  the claim. If the pot asset is delisted, use `claim_tx_with_buyer_fee`
+  with a `BuyerFee` based on a currently accepted asset and its node rate.
+  The buyer receives the full pot at output 1. Its explicit P2WPKH coin
+  at input 2 pays the entire fee. Change goes to the same buyer address
+  before the fee output. Exact payment omits change and dust is rejected.
+  Sign input 2 with SIGHASH_ALL and supply all three prevouts in input
+  order to both enclave sighashes and `ClaimCheck`. Before releasing the
+  secret, `finish_claim_with_fee` checks the transaction against the
+  original payment plan and verifies the fee coin witness as well.
 - `src/gated_order.rs` (feature `openamp`): the gated order, a holder's resting
   offer to sell a restricted asset on the chain: SeqDEX's fill covenant behind
   the asset's policy key, and a keyless refund home after the expiry (input 0,
@@ -989,9 +997,15 @@ The fork is not published to npm; consumers build `pkg/` with `wasm-pack`.
   `enclaveSighash`, `decodeEnclaveSpend`.
 - `src/swap_htlc.rs`: `swapHtlcTree`, `swapFeePotTree`, `swapSecretHash`,
   `swapClaimCutoffSeconds`, `swapBuildClaim`, `swapFinishClaim`,
-  `swapExtractSecret`. The buyer signs each claim input with
+  `swapExtractSecret`. The buyer signs the HTLC and pot inputs with
   `openampSignSighash` over the digest `enclaveSighash` recomputes, and takes its
-  secret from `Signer.swapSecret`. `gatedOrderTree` builds a gated order's tree for a
+  secret from `Signer.swapSecret`. To pay with a wallet coin, include
+  `buyerFee: {txid, vout, asset, rate, prevout: {scriptPubkey, asset, value}}`
+  in both claim recipes. Use the same `fee` and `buyerChangeSpk` in both.
+  Include the coin in each `enclaveSighash` call and sign input 2 with
+  P2WPKH SIGHASH_ALL. Keep `swapFinishClaim.spent` in its original order
+  `[HTLC, pot]` since the binding appends `buyerFee.prevout`.
+  `gatedOrderTree` builds a gated order's tree for a
   maker placing one or a taker filling one; the fill transaction itself is
   `buildCovenantFillTx` with the gated `fill` leaf. A maker asks the policy
   server for a co-sign with `openampSignTagged("openamp-cosign-v1", txid)`,

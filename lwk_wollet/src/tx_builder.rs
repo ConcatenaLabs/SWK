@@ -221,7 +221,7 @@ fn is_witness_program(script: &Script) -> bool {
 /// as the node's `ConvertValueToAmount` does when the fee is paid in another asset. The node
 /// checks only explicit outputs of the fee's asset; a confidential value and an output of any
 /// other asset are never dust to it.
-fn dust_threshold(script: &Script, rate: Option<u64>) -> u64 {
+pub(crate) fn dust_threshold(script: &Script, rate: Option<u64>) -> u64 {
     let out = TxOut {
         asset: elements::confidential::Asset::Explicit(AssetId::default()),
         value: Value::Explicit(0),
