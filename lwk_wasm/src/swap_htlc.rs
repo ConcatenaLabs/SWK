@@ -3,7 +3,7 @@
 //!
 //! The wallet derives every HTLC and pot script itself from the terms, never
 //! from a server's word, and compares them with the outputs it is about to
-//! claim. Signing stays on [`crate::Signer`]: the buyer recomputes each claim
+//! claim. Signing stays on [`crate::Signer`]: the buyer recomputes each swap
 //! input's sighash with `enclaveSighash` and signs it with `openampSignSighash`;
 //! the secret comes from `swapSecret`, derived from the seed so a restored
 //! wallet can still claim.
@@ -184,6 +184,29 @@ struct ClaimRecipe {
     pot: PotTermsJson,
     buyer_change_spk: String,
     fee: u64,
+    buyer_fee: Option<BuyerFeeJson>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BuyerFeeJson {
+    txid: String,
+    vout: u32,
+    asset: String,
+    rate: u64,
+    prevout: SpentJson,
+}
+
+impl BuyerFeeJson {
+    fn plan(&self, fee: u64, change: elements::Script) -> Result<se::BuyerFee, Error> {
+        Ok(se::BuyerFee {
+            outpoint: outpoint(&self.txid, self.vout)?,
+            asset: asset(&self.asset, "accepted fee")?,
+            rate: self.rate,
+            fee,
+            buyer_change: change,
+        })
+    }
 }
 
 fn outpoint(txid: &str, vout: u32) -> Result<elements::OutPoint, Error> {
@@ -203,18 +226,31 @@ fn spk(s: &str, what: &str) -> Result<elements::Script, Error> {
 /// The buyer's claim, unsigned, as transaction hex: the HTLC and its pot in,
 /// the HTLC's whole amount to the buyer's enclave, the pot less the fee to
 /// the buyer's own address, and the fee out.
+///
+/// To return the entire pot and pay with a wallet coin instead, include
+/// `buyerFee: {txid, vout, asset, rate, prevout: {scriptPubkey, asset, value}}`.
+/// Use the node's accepted asset and its nonzero rate scaled by 1e8.
+/// Both the pot and any fee coin change go to `buyerChangeSpk`.
 #[wasm_bindgen(js_name = swapBuildClaim)]
 pub fn swap_build_claim(recipe: JsValue) -> Result<String, Error> {
     let r: ClaimRecipe = serde_wasm_bindgen::from_value(recipe)?;
-    let tx = se::claim_tx(
-        outpoint(&r.htlc_txid, r.htlc_vout)?,
-        &r.htlc.terms()?,
-        spk(&r.buyer_enclave_spk, "buyerEnclaveSpk")?,
-        outpoint(&r.pot_txid, r.pot_vout)?,
-        &r.pot.terms()?,
-        spk(&r.buyer_change_spk, "buyerChangeSpk")?,
-        r.fee,
-    )?;
+    let htlc = outpoint(&r.htlc_txid, r.htlc_vout)?;
+    let pot = outpoint(&r.pot_txid, r.pot_vout)?;
+    let (ht, pt) = (r.htlc.terms()?, r.pot.terms()?);
+    let enclave = spk(&r.buyer_enclave_spk, "buyerEnclaveSpk")?;
+    let change = spk(&r.buyer_change_spk, "buyerChangeSpk")?;
+    let tx = match r.buyer_fee {
+        None => se::claim_tx(htlc, &ht, enclave, pot, &pt, change, r.fee)?,
+        Some(b) => se::claim_tx_with_buyer_fee(
+            htlc,
+            &ht,
+            enclave,
+            pot,
+            &pt,
+            &b.plan(r.fee, change)?,
+            &b.prevout.txout()?,
+        )?,
+    };
     Ok(elements::encode::serialize_hex(&tx))
 }
 
@@ -224,6 +260,18 @@ struct SpentJson {
     script_pubkey: String,
     asset: String,
     value: u64,
+}
+
+impl SpentJson {
+    fn txout(&self) -> Result<elements::TxOut, Error> {
+        Ok(elements::TxOut {
+            asset: elements::confidential::Asset::Explicit(asset(&self.asset, "spent asset")?),
+            value: elements::confidential::Value::Explicit(self.value),
+            nonce: elements::confidential::Nonce::Null,
+            script_pubkey: spk(&self.script_pubkey, "spent scriptPubkey")?,
+            witness: elements::TxOutWitness::default(),
+        })
+    }
 }
 
 #[derive(Deserialize)]
@@ -243,6 +291,9 @@ struct FinishRecipe {
     policy_sig: String,
     buyer_sig_htlc: String,
     buyer_sig_pot: String,
+    buyer_fee: Option<BuyerFeeJson>,
+    buyer_change_spk: Option<String>,
+    fee: Option<u64>,
 }
 
 /// Completes a claim from [`swap_build_claim`] with the policy signature, the
@@ -251,6 +302,11 @@ struct FinishRecipe {
 /// coins that are not the HTLC and pot the terms build, a claim that does not
 /// pay the HTLC's whole amount to the buyer's enclave, and any signature that
 /// does not verify over the claim.
+///
+/// For a buyer-funded fee, supply the original `buyerFee`, `buyerChangeSpk`
+/// and `fee` again. Keep `spent` as `[HTLC, pot]`. The third prevout comes from
+/// `buyerFee.prevout`. Include all three prevouts in both `enclaveSighash`
+/// calls and sign input 2 in `tx` with P2WPKH SIGHASH_ALL before finishing.
 #[wasm_bindgen(js_name = swapFinishClaim)]
 pub fn swap_finish_claim(recipe: JsValue) -> Result<String, Error> {
     use std::str::FromStr;
@@ -262,19 +318,21 @@ pub fn swap_finish_claim(recipe: JsValue) -> Result<String, Error> {
     let sig = |s: &str, what: &str| {
         Vec::<u8>::from_hex(s).map_err(|e| Error::Generic(format!("{what}: {e}")))
     };
-    let spent = r
+    let mut spent = r
         .spent
         .iter()
-        .map(|o| {
-            Ok(elements::TxOut {
-                asset: elements::confidential::Asset::Explicit(asset(&o.asset, "spent asset")?),
-                value: elements::confidential::Value::Explicit(o.value),
-                nonce: elements::confidential::Nonce::Null,
-                script_pubkey: spk(&o.script_pubkey, "spent scriptPubkey")?,
-                witness: elements::TxOutWitness::default(),
-            })
-        })
+        .map(SpentJson::txout)
         .collect::<Result<Vec<_>, Error>>()?;
+    let buyer_fee = if let Some(b) = r.buyer_fee {
+        let fee = r.fee.ok_or_else(|| Error::Generic("missing fee".into()))?;
+        let change = r
+            .buyer_change_spk
+            .ok_or_else(|| Error::Generic("missing buyerChangeSpk".into()))?;
+        spent.push(b.prevout.txout()?);
+        Some(b.plan(fee, spk(&change, "buyerChangeSpk")?)?)
+    } else {
+        None
+    };
     let (ht, pt) = (r.htlc.terms()?, r.pot.terms()?);
     let enclave = spk(&r.buyer_enclave_spk, "buyerEnclaveSpk")?;
     let check = se::ClaimCheck {
@@ -286,9 +344,10 @@ pub fn swap_finish_claim(recipe: JsValue) -> Result<String, Error> {
             .map_err(|e| Error::Generic(format!("genesisHash: {e}")))?,
         now: r.now,
     };
-    let done = se::finish_claim(
+    let done = se::finish_claim_with_fee(
         tx,
         &check,
+        buyer_fee.as_ref(),
         &hex32(&r.secret, "secret")?,
         &sig(&r.policy_sig, "policySig")?,
         &sig(&r.buyer_sig_htlc, "buyerSigHtlc")?,
