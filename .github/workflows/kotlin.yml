@@ -1,11 +1,13 @@
 on:
   push:
-    branches:
-      - master
-      - sequentia
     tags:
+      - 'v*'
       - 'bindings_*'
-  pull_request: {}
+  pull_request:
+    paths:
+      - 'lwk_bindings/**'
+      - 'justfile'
+  workflow_dispatch:
 
 name: Build & Publish framework for Kotlin library
 

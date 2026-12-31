@@ -1,9 +1,13 @@
 on:
   push:
-    branches:
-      - master
-      - sequentia
-  pull_request: {}
+    tags:
+      - 'v*'
+      - 'bindings_*'
+  pull_request:
+    paths:
+      - 'lwk_bindings/**'
+      - 'scripts/patch_csharp_finalize.py'
+  workflow_dispatch:
 
 name: Build bindings
 

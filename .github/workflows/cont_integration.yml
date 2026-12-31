@@ -3,7 +3,11 @@ on:
     branches:
       - master
       - sequentia
+    tags:
+      - 'v*'
+      - 'bindings_*'
   pull_request: {}
+  workflow_dispatch:
 
 name: Continuous Integration
 
@@ -84,7 +88,53 @@ jobs:
             substituters = https://nix.casatta.it https://cache.nixos.org/
       - run: nix build .
 
+  changes:
+    runs-on: ubuntu-22.04
+    outputs:
+      swift: ${{ steps.filter.outputs.swift }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+      - name: Detect Swift and bindings changes
+        id: filter
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.sha }}
+          BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          if [[ "$EVENT_NAME" == "workflow_dispatch" || "$REF_NAME" == refs/tags/* ]]; then
+            echo "swift=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [[ "$EVENT_NAME" == "pull_request" ]]; then
+            changed=$(git diff --name-only "${PR_BASE_SHA}...${HEAD_SHA}") || {
+              echo "swift=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            }
+          else
+            if [[ "$BEFORE_SHA" == "0000000000000000000000000000000000000000" ]] || ! git cat-file -e "${BEFORE_SHA}^{commit}" 2>/dev/null; then
+              echo "swift=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            changed=$(git diff --name-only "${BEFORE_SHA}..${HEAD_SHA}") || {
+              echo "swift=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            }
+          fi
+          if grep -qE '^(lwk_bindings/|justfile$)' <<< "$changed"; then
+            echo "swift=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "swift=false" >> "$GITHUB_OUTPUT"
+          fi
+
   just-swift: # swift framework is built in the lwk-swift repo, here we care `just swift` doesn't brake
+      needs: changes
+      if: needs.changes.outputs.swift == 'true'
       runs-on: macos-15
       steps:
         - uses: actions/checkout@v6

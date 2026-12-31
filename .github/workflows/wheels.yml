@@ -1,9 +1,12 @@
 on:
   push:
-    branches:
-      - master
-      - sequentia
-  pull_request: {}
+    tags:
+      - 'v*'
+      - 'bindings_*'
+  pull_request:
+    paths:
+      - 'lwk_bindings/**'
+  workflow_dispatch:
 
 name: Build python wheels on mac and windows
 
