@@ -343,12 +343,18 @@ impl RebindSource {
         }
     }
 
-    /// A leaf's collaborative path, from the leaf's record. The id, the salt
+    /// A `vtxo-1` leaf's collaborative path, from its record. The id, the salt
     /// and the chain come from the record, and [`SwSigner::sign_csfs`] also
     /// checks that the signing key is the record's owner key and that the coin
     /// is the record's asset and value.
     #[cfg(feature = "ark")]
     pub fn leaf(record: &arca_covenant::LeafRecord) -> Result<Self, CsfsError> {
+        if record.template != arca_covenant::Template::Vtxo1 {
+            return Err(CsfsError::Record(format!(
+                "unsupported leaf template {} (expected vtxo-1)",
+                record.template
+            )));
+        }
         let id = record
             .leaf_id()
             .map_err(|e| CsfsError::Record(e.to_string()))?;
@@ -1865,6 +1871,20 @@ mod tests {
         .unwrap();
         let records = tree.records();
         let rec = &records[2];
+        for template in [
+            Template::Channel1,
+            Template::Htlc1,
+            Template::Claim1,
+            Template::Vtxo2,
+        ] {
+            let mut other = rec.clone();
+            other.template = template;
+            assert!(matches!(
+                RebindSource::leaf(&other),
+                Err(CsfsError::Record(reason))
+                    if reason == format!("unsupported leaf template {template} (expected vtxo-1)")
+            ));
+        }
         let source = RebindSource::leaf(rec).unwrap();
         assert!(source.from_record());
         assert_eq!(source.leaf_id(), rec.leaf_id().unwrap().0);

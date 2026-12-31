@@ -1,10 +1,11 @@
 // Arca leaves through the wasm bindings, against the Arca record vectors
-// (lwk_wollet/tests/data/arca_records.json, copied from the arca repository)
+// (lwk_wollet/tests/data/arca_records.json, a subset of Arca regtest/vectors/records.json)
 // and the byte-order vector (ark_byte_order.json, written by
 // ark_byte_order.py with hashlib alone). Test keys only.
 //
-// Every record decodes from both forms, re-encodes byte for byte, has the
-// vector's leaf id and verifies against its round; every refusal vector is
+// Every vtxo-1 record decodes from both forms, re-encodes byte for byte, has
+// the vector's leaf id and verifies against its round. Other templates are
+// refused even in a batch without a sweep. Every refusal vector is
 // refused with its kind; ids are display hex at this edge and internal bytes
 // in the record and in the rebindable message; leaf keys follow the owner
 // nonce; the wallet's policy and its key are enforced, a leaf taken from a
@@ -12,8 +13,8 @@
 // exit deadline, at the time each call names; the store keeps what verifies
 // for a nonce the wallet waits on, refuses a second leaf under one nonce, and
 // never keeps a removed leaf or its nonce again. Every coin received out of
-// round in the transfer vectors (arca_transactions.json) verifies, one of
-// them resting on a board; its lineage names what to look up on-chain; a coin
+// round in the transfer vectors (arca_transactions.json) verifies, two of
+// them resting on a board. Each lineage names what to look up on-chain. A coin
 // whose lineage is paid on-chain, or whose board is spent, and a record
 // promising one leaf twice are refused with their kind.
 
@@ -28,15 +29,17 @@ const genesis = v.inputs.genesis_hash;
 const network = lwk.Network.regtestWithGenesis(new lwk.AssetId(v.inputs.asset), genesis);
 
 // A wallet on the vectors' chain, told the vectors' operator key. It checks
-// a batch's leaves at its creation: 28 days before its first expiry.
+// swept leaves 28 days before the first expiry. The no-sweep batch uses
+// a fixed median time before either claim lapses.
 const DAY = 86400;
 function verifier(extra = {}) {
     return new lwk.ArkVerifier(network, { operator: v.inputs.operator, ...extra });
 }
-const created = (batch) => batch.inputs.expiries[0] - 28 * DAY;
+const created = (batch) => batch.inputs.no_sweep ? 1790000000 : batch.inputs.expiries[0] - 28 * DAY;
 
 // 1. Every record.
 let n = 0;
+let claims = 0;
 let longer = 0;
 let unreserved = 0;
 for (const b of v.batches) {
@@ -45,6 +48,15 @@ for (const b of v.batches) {
     for (const r of b.records) {
         const name = `${b.name} / leaf ${r.leaf}`;
         const leaf = b.inputs.leaves[r.leaf];
+        if (JSON.parse(r.json).template === 'claim-1') {
+            assert.throws(() => lwk.arkParseRecord(r.binary), /wallet accepts vtxo-1 only/);
+            const refused = ver.verifyLeaf(r.json, b.round.tx, leaf.owner, leaf.owner_nonce, now);
+            assert.strictEqual(refused.accepted, false, name);
+            assert.strictEqual(refused.kind, 'template', name);
+            assert.strictEqual(refused.template, undefined);
+            claims++;
+            continue;
+        }
         const fromHex = lwk.arkParseRecord(r.binary);
         const fromJson = lwk.arkParseRecord(r.json);
         assert.strictEqual(fromHex.leafId, r.leaf_id, name);
@@ -74,11 +86,21 @@ for (const b of v.batches) {
         assert.strictEqual(res.value, String(leaf.value), name);
         assert.strictEqual(res.asset, v.inputs.asset, name);
         assert.strictEqual(res.owned, true);
-        assert.strictEqual(res.exitDeadline, b.inputs.expiries[0] - 3 * 86400);
+        assert.strictEqual(res.template, 'vtxo-1');
+        if (b.inputs.no_sweep) {
+            assert.deepStrictEqual(res.expiries, []);
+            assert.strictEqual(res.exitDeadline, undefined);
+            assert.strictEqual(res.noticeSeconds, undefined);
+            assert.strictEqual(fromHex.token, undefined);
+            assert.strictEqual(fromHex.noticeSeconds, undefined);
+        } else {
+            assert.strictEqual(res.exitDeadline, b.inputs.expiries[0] - 3 * DAY);
+        }
         n++;
     }
 }
-assert.strictEqual(n, 61);
+assert.strictEqual(n, 64);
+assert.strictEqual(claims, 2);
 assert.strictEqual(longer, 1);
 assert.strictEqual(unreserved, 7);
 // The tree bounds: a path deeper than the wallet allows, and both reserve
@@ -109,7 +131,7 @@ for (const bad of [...v.invalid_binary.map((b) => [b.name, b.binary, b.kind]),
     assert.strictEqual(res.kind, kind, name);
     refusals++;
 }
-assert.strictEqual(refusals, 30);
+assert.strictEqual(refusals, 38);
 
 // 3. Byte order: display hex at this edge, internal bytes in the record and
 // in the rebindable message.
@@ -182,6 +204,22 @@ const round1 = lwk.Transaction.fromString(b1.round.tx).txid().toString();
 const again = verifier().recheck(round1, r1.json, b1.round.tx, l1.owner, l1.owner_nonce, created(b1));
 assert.strictEqual(again.accepted, true);
 assert.strictEqual(again.replaced, false);
+const noSweepBatch = v.batches.find((b) => b.inputs.no_sweep);
+const r3 = noSweepBatch.records[0];
+const l3 = noSweepBatch.inputs.leaves[r3.leaf];
+const strict = verifier({ noSweep: true });
+assert.ok(strict.verifyLeaf(r3.binary, noSweepBatch.round.tx, l3.owner, l3.owner_nonce, created(noSweepBatch)).accepted);
+for (const noSweep of [null, undefined, false]) {
+    const ver = verifier({ noSweep });
+    assert.ok(ver.verifyLeaf(r1.binary, b1.round.tx, l1.owner, l1.owner_nonce, created(b1)).accepted);
+}
+const held = strict.recheck(round1, r1.json, b1.round.tx, l1.owner, l1.owner_nonce, created(b1));
+assert.strictEqual(held.accepted, false);
+assert.match(held.reason, /sweep/);
+assert.throws(() => strict.forfeitRefresh({ record: r1.json }, r3.json, noSweepBatch.round.tx,
+    0, l3.owner, l3.owner_nonce, 3600, '2000', created(b1)), /has a sweep/);
+assert.throws(() => strict.releaseRefresh(r1.json, b1.round.tx, r3.json, noSweepBatch.round.tx,
+    0, l3.owner, l3.owner_nonce, created(b1)), /has a sweep/);
 // `now` belongs to each call, never to the verifier.
 assert.throws(() => new lwk.ArkVerifier(network, { operator: v.inputs.operator, now: created(b1) }), /the policy takes no `now`/);
 // A call without it is refused, not run at time zero: by the bindings' own
@@ -287,9 +325,20 @@ for (const [name, c] of Object.entries(t.transfer.records)) {
     const ok = tver.verifyCoin(c.binary, trounds, c.owner, c.owner_nonce, tnow);
     assert.ok(ok.accepted, `${name}: ${ok.reason}`);
     assert.strictEqual(ok.coinId, c.id, name);
+    assert.strictEqual(ok.template, 'vtxo-1', name);
+    if (name === 'E') {
+        // This coin rests only on a board and has no expiry.
+        assert.strictEqual(ok.expiry, undefined);
+        assert.strictEqual(ok.exitDeadline, undefined);
+    } else {
+        assert.ok(ok.expiry < 0xffffffff, name);
+        assert.strictEqual(ok.exitDeadline, ok.expiry - 3 * DAY, name);
+    }
     assert.strictEqual(ok.lineageCheck, 'operator-rule');
     // What to look up: the lineage's scripts and the boards it rests on.
     const lin = tver.coinLineage(c.binary, trounds, tnow);
+    assert.strictEqual(lin.template, ok.template);
+    assert.strictEqual(lin.expiry, ok.expiry);
     assert.deepStrictEqual(lin.lineage, ok.lineage);
     assert.ok(lin.lineage.length > 0 && lin.lineage.every((l) => ['leaf', 'checkpoint'].includes(l.kind)), name);
     const none = tver.verifyCoin(c.binary, trounds, c.owner, c.owner_nonce, tnow, { paid: [], spent: [] });

@@ -48,7 +48,7 @@ use lwk_common::DynStore;
 use serde::{Deserialize, Serialize};
 
 use super::keys::OwnerNonce;
-use super::verify::VerifiedLeaf;
+use super::verify::{require_vtxo1, VerifiedLeaf};
 use super::{LeafId, LeafRecord, MedianTime, RecordError};
 
 const INDEX: &str = "ark/leaves";
@@ -252,6 +252,7 @@ impl ArkStore {
         };
         let bytes = Vec::<u8>::from_hex(&e.record).map_err(|e| corrupt(e.to_string()))?;
         let record = LeafRecord::from_bytes(&bytes)?;
+        require_vtxo1(record.template)?;
         let preimage = match e.preimage {
             None => None,
             Some(h) => Some(
@@ -381,6 +382,8 @@ impl ArkStore {
         verified: &VerifiedLeaf,
         restore: bool,
     ) -> Result<(), ArkStoreError> {
+        require_vtxo1(record.template)?;
+        require_vtxo1(verified.template)?;
         let id = record.leaf_id()?;
         if id != verified.leaf_id {
             return Err(ArkStoreError::NotThisLeaf {
@@ -418,6 +421,7 @@ impl ArkStore {
     /// Take the round a leaf was verified against anew, after
     /// [`super::verify::recheck`] found another transaction in its place.
     pub fn set_round(&self, verified: &VerifiedLeaf) -> Result<(), ArkStoreError> {
+        require_vtxo1(verified.template)?;
         let mut e = self.entry(&verified.leaf_id)?;
         e.round_txid = verified.round_txid.to_string();
         e.batch_vout = verified.batch_vout;
@@ -659,6 +663,30 @@ mod tests {
     }
 
     #[test]
+    fn other_templates_are_refused_on_restore_and_read() {
+        let s = store();
+        let (mut record, mut verified) = vector_leaf(&vectors(), 1, 0);
+        record.template = covenant::Template::Vtxo2;
+        verified.leaf_id = record.leaf_id().unwrap();
+        assert!(matches!(
+            s.put_restored_leaf(&record, &verified),
+            Err(ArkStoreError::Record(RecordError::Template(_)))
+        ));
+        let entry = Entry {
+            record: record.to_bytes().unwrap().to_hex(),
+            round_txid: verified.round_txid.to_string(),
+            batch_vout: verified.batch_vout,
+            preimage: None,
+            unroll: vec![],
+        };
+        s.put_json(&leaf_key(&verified.leaf_id), &entry).unwrap();
+        assert!(matches!(
+            s.leaf(&verified.leaf_id),
+            Err(ArkStoreError::Record(RecordError::Template(_)))
+        ));
+    }
+
+    #[test]
     fn a_second_leaf_under_one_nonce_is_refused() {
         let v = vectors();
         let s = store();
@@ -869,6 +897,7 @@ mod tests {
         // The store keeps what verification gave; here the tree's own word.
         let verified = VerifiedLeaf {
             leaf_id: id,
+            template: record.template,
             round_txid: Txid::from_byte_array([1; 32]),
             batch_vout: 0,
             asset,

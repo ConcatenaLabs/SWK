@@ -6,6 +6,12 @@
 //! leaf as its record ([`LeafRecord`]): everything needed to check the leaf
 //! against the chain and to take it on-chain alone, and nothing secret.
 //!
+//! The wallet verifier, store, forfeit and release builders, and WASM bindings
+//! accept only `vtxo-1` leaf records in formats `leaf-2` and `leaf-3`. They
+//! refuse other leaf templates and record formats. Rust callers can use
+//! [`AccumulatorRecord`] and [`RECORD_FORMATS`] directly through the
+//! `arca-covenant` re-exports.
+//!
 //! This module is what a wallet needs to hold a leaf safely:
 //!
 //! - [`keys`]: one key for every leaf instance, derived from the leaf's random

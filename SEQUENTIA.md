@@ -176,10 +176,9 @@ script-path signing for covenant protocols whose leaves name the wallet's key.
   byte order; `BlockHash` and `AssetId` parse display hex into it.
 - Feature `ark` adds the dependency on `arca-covenant` for
   `RebindSource::leaf` and `ReleaseMessage::release`.
-- `test_data/arca_vectors.json`: the Arca golden vectors, copied unchanged from
+- `test_data/arca_vectors.json` contains script and signature vectors from
   `regtest/vectors/arca.json` in the
-  [`arca`](https://github.com/ConcatenaLabs/arca) repository at the revision
-  the workspace pins (test keys only); moving the pin copies it again.
+  [`arca`](https://github.com/ConcatenaLabs/arca) repository (test keys only).
   The unit tests recompute every ordinary script-path signature hash, every
   record and every collaborative, unroll and release message in it (a
   board's collaborative path is its leaf's own), and re-sign each with its
@@ -523,8 +522,12 @@ Changes by file:
   covenant tree. The scripts, the leaf record, its validation and the client's
   checks on a round are the Arca library's (`arca-covenant`), re-exported as
   `ark::covenant` and never written a second time; signing is `lwk_signer`'s.
-  Asset ids, the token and the genesis hash are in internal byte order in
-  scripts and hashes and in display hex in every text form.
+  The verifier, store, forfeit and release builders, and WASM bindings
+  accept only `vtxo-1` leaf records in formats `leaf-2` and `leaf-3`. They
+  refuse other leaf templates and formats. Rust callers can use
+  `ark::AccumulatorRecord` and `ark::RECORD_FORMATS` directly through the
+  `arca-covenant` re-exports. Asset ids, the token and the genesis hash are
+  in internal byte order in scripts and hashes and in display hex in text.
   - `keys.rs`: one key for every leaf instance. The wallet draws a random
     32-byte owner nonce for every leaf it asks for or publishes in a receive
     request (`new_owner_nonce`); the leaf key is at
@@ -538,7 +541,7 @@ Changes by file:
   - `verify.rs`: `verify_leaf(record, round, policy, owner, owner_nonce)`
     rebuilds every script on the leaf's path from its record, requires the
     round transaction to pay the batch output exactly once, runs the five
-    client checks on the sweep token and its clock, applies the wallet's
+    client checks on the sweep token and its clock when present, applies the wallet's
     `WalletPolicy` (its chain, the operator key it was told, the shortest
     notice, how far after `now` the first expiry lies, the bounds of the exit
     delay, the deepest path, no node of one child outside a batch of one
@@ -566,15 +569,17 @@ Changes by file:
     `verify_coin`) and a leaf held (`recheck`) need only leave the exit
     deadline, `E_0 ≥ now + 3 days` (the library's `WalletPolicy::receipt`),
     whatever horizon the caller's policy names. `now` is the chain source's median time at the
-    call. Use `WalletPolicy::no_sweep` to accept only batches without a sweep
-    (`leaf-3` trees and `accumulator-4` slots). They have no exit deadline.
-    `tests/data/arca_records.json` is a subset of the Arca
-    repository's `regtest/vectors/records.json`. Every
-    record in it verifies against its round, and every refusal vector is
-    refused by its kind. `tests/data/arca_transactions.json` is its
-    `regtest/vectors/transactions.json`, copied unchanged: every received
-    coin in it verifies, one of them resting on a board, and its refused
-    record is refused by its kind. `tests/data/ark_byte_order.json` pins the byte
+    call. The default policy accepts both formats. `WalletPolicy::no_sweep`
+    refuses swept batches, including on recheck. A `leaf-3` `vtxo-1` has no
+    exit deadline. A `claim-1` or `vest-1` can lapse even without a sweep.
+    `verify_coin` requires the resolved leaf to be `vtxo-1`.
+    `tests/data/arca_records.json` is a subset of Arca's
+    `regtest/vectors/records.json`. The tests verify 64 `vtxo-1` records,
+    refuse two valid `claim-1` records and check 38 malformed records by
+    refusal kind. `tests/data/arca_transactions.json` is a subset of Arca's
+    `regtest/vectors/transactions.json`. All seven received coins verify,
+    two of them resting on a board. The refused record fails with its
+    expected kind. `tests/data/ark_byte_order.json` pins the byte
     order: ids in display hex in the JSON form, internal bytes in the binary
     form and in the rebindable message; a release's `M` in display hex at the
     edge and internal in its message; a received coin's asset in display hex
@@ -907,12 +912,16 @@ The fork is not published to npm; consumers build `pkg/` with `wasm-pack`.
   and `recheck`, each taking the
   chain's median time `now` as its last argument (the policy names none, and
   refuses one), whose verdict is
-  `{ accepted: true, leafId, roundTxid, asset, value, expiries, ... }` or
+  `{ accepted: true, leafId, template, roundTxid, asset, value, expiries, ... }` or
   `{ accepted: false, failed, check, kind, reason }`; a policy with a field
   it does not name is refused, as a misspelt bound would otherwise take its
-  default; and `ArkStore(storage)`
-  over a `JsStorage` object, with `putPending`, `putLeaf`, `putRestoredLeaf`
-  and `removeLeaf` keeping the same rules as the native store. A record is its JSON text or its binary form as
+  default. Setting `noSweep: true` on the verifier also refuses previously
+  held swept leaves in `recheck`, `releaseRefresh` and `forfeitRefresh`.
+  Omitting it or passing `null` or `undefined` allows both formats. A
+  `leaf-3` `vtxo-1` verdict has empty `expiries` and omits `exitDeadline`
+  and `noticeSeconds`. `ArkStore(storage)` wraps a `JsStorage` object, with
+  `putPending`, `putLeaf`, `putRestoredLeaf` and `removeLeaf` keeping the
+  same rules as the native store. A record is its JSON text or its binary form as
   hex. Asset ids, the token and the genesis hash are display hex at this
   edge; leaf ids, nonces, keys and transactions are hex of their bytes. The
   verifier takes the wallet's chain from its `Network` and makes no claim of
@@ -924,8 +933,9 @@ The fork is not published to npm; consumers build `pkg/` with `wasm-pack`.
   source found, `{ paid: [scriptPubkey], spent: [{ txid, vout }] }`, and a coin
   with a lineage script paid or a board spent is refused (kind `on_chain`);
   without it the verdict's `lineageCheck` is `operator-rule`. The verdict is
-  `{ accepted: true, coinId, asset, value, hops, expiry, exitDeadline,
+  `{ accepted: true, coinId, template, asset, value, hops, expiry, exitDeadline,
   lineageCheck, lineage, boards }` or `{ accepted: false, kind, reason }`.
+  Coins with no expiry omit `expiry` and `exitDeadline`.
   `coinLineage(coin, rounds, now)` gives the lineage scripts and boards to look
   up first. `forfeitRefresh(old, newRecord, round, c, ownerKey, ownerNonce,
   refundDelaySeconds, margin, now)` and `forfeitOffboard(old, offboard, round,
@@ -940,10 +950,10 @@ The fork is not published to npm; consumers build `pkg/` with `wasm-pack`.
   regtest node with signatures from these bindings (see `lwk_wasm/README.md`).
 - `tests/node/ark_records.js`: the Arca record vectors and the byte-order
   vector (`lwk_wollet/tests/data/ark_byte_order.json`, written by
-  `ark_byte_order.py` with hashlib alone) through the bindings: every record
-  verifies, every refusal vector is refused by its kind, and the keys, the
-  policy and the store hold. Every received coin in the transfer vectors
-  verifies through `verifyCoin`, one of them resting on a board; a coin
+  `ark_byte_order.py` with hashlib alone) through the bindings. The `vtxo-1`
+  records verify, the claims and malformed records are refused, and the
+  tests cover keys, policy and storage. All seven transfer vectors verify
+  through `verifyCoin`, including two that rest on a board. A coin
   whose lineage script is paid, or whose board is spent, is refused, and so
   is the record promising one leaf twice (kind `salt`).
 - `lwk_wollet/tests/ark_regtest.rs` with `tests/node/ark_regtest.js`: leaves
@@ -1040,7 +1050,7 @@ shares a path with one that signs anything else.
 ## Design invariants the fork keeps
 
 - Sequentia is transparent by default; confidentiality is opt-in. Docs and code
-  never assume blinded-by-default (that is the Liquid model).
+  never assume Liquid's default of blinded outputs.
 - Naming: the network is **Sequentia** (never abbreviated as "SEQ"); the native
   policy asset is the **Sequence** token (ticker `SEQ`; `tSEQ` on testnet).
 - The Sequence token is the policy asset but has no

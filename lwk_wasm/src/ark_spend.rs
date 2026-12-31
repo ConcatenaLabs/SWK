@@ -23,7 +23,9 @@
 use lwk_wollet::ark::covenant::transfer::{LineageKind, ValidCoin};
 use lwk_wollet::ark::forfeit::{self, ForfeitError, GivenUp, NodeRelease, OffboardPolicy};
 use lwk_wollet::ark::verify::{self, ChainIndex, LineageCheck, EXIT_DEADLINE_MARGIN};
-use lwk_wollet::ark::{CoinRecord, ExplicitOutput, RelativeTime, TransferError};
+use lwk_wollet::ark::{
+    CoinRecord, ExplicitOutput, RecordError, RelativeTime, Template, TransferError, WalletPolicy,
+};
 use lwk_wollet::elements::hex::{FromHex, ToHex};
 use lwk_wollet::elements::{OutPoint, Script, Transaction, Txid};
 use serde::{Deserialize, Serialize};
@@ -34,10 +36,24 @@ use crate::csfs::{asset, Atoms};
 use crate::Error;
 
 fn coin_record(hex: &str) -> Result<CoinRecord, TransferError> {
-    let bytes = Vec::<u8>::from_hex(hex.trim()).map_err(|_| {
-        TransferError::Record(lwk_wollet::ark::RecordError::Hex("coin record".into()))
-    })?;
+    let bytes = Vec::<u8>::from_hex(hex.trim())
+        .map_err(|_| TransferError::Record(RecordError::Hex("coin record".into())))?;
     CoinRecord::from_bytes(&bytes)
+}
+
+fn resolve_coin(
+    hex: &str,
+    rounds: &[Transaction],
+    policy: &WalletPolicy,
+) -> Result<ValidCoin, TransferError> {
+    let coin = coin_record(hex)?.resolve(rounds, policy)?;
+    if coin.leaf.template() != Template::Vtxo1 {
+        return Err(TransferError::Template(format!(
+            "{} (wallet accepts vtxo-1 only)",
+            coin.leaf.template()
+        )));
+    }
+    Ok(coin)
 }
 
 fn rounds(list: &[String]) -> Result<Vec<Transaction>, Error> {
@@ -93,6 +109,8 @@ struct CoinVerdictDto {
     #[serde(skip_serializing_if = "Option::is_none")]
     coin_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    template: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     asset: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     value: Option<String>,
@@ -116,25 +134,18 @@ impl CoinVerdictDto {
             accepted: false,
             kind: Some(e.kind().to_string()),
             reason: Some(e.to_string()),
-            coin_id: None,
-            asset: None,
-            value: None,
-            hops: None,
-            expiry: None,
-            exit_deadline: None,
-            lineage_check: None,
-            lineage: None,
-            boards: None,
+            ..CoinVerdictDto::empty()
         }
     }
 
     fn accepted(coin: &ValidCoin) -> Self {
         // A transfer can have a mix of expiring and non-expiring inputs.
         let expiry = coin.expiry.to_consensus_u32();
-        let expires = coin.sweep.is_some() || expiry != u32::MAX;
+        let expires = expiry != u32::MAX;
         CoinVerdictDto {
             accepted: true,
             coin_id: Some(coin.id.to_string()),
+            template: Some(coin.leaf.template().to_string()),
             asset: Some(coin.asset.to_string()),
             value: Some(coin.value.to_string()),
             hops: Some(coin.hops),
@@ -170,6 +181,7 @@ impl CoinVerdictDto {
             kind: None,
             reason: None,
             coin_id: None,
+            template: None,
             asset: None,
             value: None,
             hops: None,
@@ -360,17 +372,20 @@ impl ArkVerifier {
     /// The leaf a forfeit gives up, and the source a rebind of it names.
     fn old_leaf(&self, old: JsValue, now: u32) -> Result<(GivenUp, SourceOut), Error> {
         let d: OldLeafDto = from_js(old)?;
+        let policy = self.at(now)?.receipt();
         match (d.record, d.coin, d.rounds) {
             (Some(record), None, None) => {
                 let r = parse_record(&record).map_err(|e| crate::ark::refused(&e))?;
+                if policy.refuse_sweep && r.schedule.expires() {
+                    return Err(crate::ark::refused(&RecordError::SweepRefused));
+                }
                 let given = GivenUp::leaf(&r).map_err(|e| crate::ark::refused(&e))?;
                 let hex = r.to_bytes().map_err(|e| crate::ark::refused(&e))?.to_hex();
                 Ok((given, SourceOut::Record(RecordSourceOut { record: hex })))
             }
             (None, Some(coin), Some(list)) => {
-                let policy = self.at(now)?.receipt();
                 let rounds = rounds(&list)?;
-                let valid = coin_record(&coin).and_then(|c| c.resolve(&rounds, &policy))?;
+                let valid = resolve_coin(&coin, &rounds, &policy)?;
                 let source = SourceOut::Named(NamedSourceOut {
                     path: "leaf",
                     leaf_id: valid.id.to_string(),
@@ -429,11 +444,11 @@ impl ArkVerifier {
     /// `chain` the verdict's `lineageCheck` is `operator-rule`: the coin rests
     /// on the operator's rule that no Arca leaf on-chain is spent off-chain.
     ///
-    /// The verdict is `{ accepted: true, coinId, asset, value, hops, expiry,
+    /// The verdict is `{ accepted: true, coinId, template, asset, value, hops, expiry,
     /// exitDeadline, lineageCheck, lineage, boards }` or `{ accepted: false,
     /// kind, reason }`, `kind` naming the refusal as the Arca library does
     /// (`salt` for a record promising one leaf twice, `owner`, `policy`,
-    /// `on_chain`, ...). Coins from batches without a sweep omit `expiry` and `exitDeadline`.
+    /// `on_chain`, ...). Coins with no expiry omit `expiry` and `exitDeadline`.
     #[wasm_bindgen(js_name = verifyCoin)]
     pub fn verify_coin(
         &self,
@@ -524,7 +539,7 @@ impl ArkVerifier {
     ) -> Result<JsValue, Error> {
         let policy = self.at(now)?.receipt();
         let rounds = rounds(&rounds_hex)?;
-        let dto = match coin_record(coin_hex).and_then(|c| c.resolve(&rounds, &policy)) {
+        let dto = match resolve_coin(coin_hex, &rounds, &policy) {
             Ok(coin) => CoinVerdictDto::accepted(&coin),
             Err(e) => CoinVerdictDto::refused(&e),
         };

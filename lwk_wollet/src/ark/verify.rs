@@ -26,11 +26,15 @@
 //!
 //! # Batches without a sweep
 //!
-//! Use [`WalletPolicy::no_sweep`] to require a batch that never expires.
-//! The default policy accepts both kinds. A tree record (`leaf-3`) has no
-//! clock or sweep token to check. For an accumulator slot (`accumulator-4`),
-//! use [`super::AccumulatorRecord::validate`] with the same policy. Both kinds
-//! can also be received as coins through [`verify_coin`].
+//! The default policy accepts `vtxo-1` leaf records with a sweep (`leaf-2`)
+//! or without one (`leaf-3`). A `leaf-3` `vtxo-1` has no exit deadline.
+//! Other templates are refused. In particular, `claim-1` and `vest-1` have
+//! their own deadlines even in a batch without a sweep.
+//!
+//! [`WalletPolicy::no_sweep`] refuses swept leaves, including held leaves
+//! checked again by [`recheck`]. Rust callers can validate accumulator slots
+//! directly with [`super::AccumulatorRecord::validate`]. [`verify_coin`] checks
+//! the resolved leaf is `vtxo-1` regardless of the coin's origin.
 //!
 //! # How far ahead the first expiry must lie for batches with a sweep
 //!
@@ -73,7 +77,7 @@ use elements::{AssetId, OutPoint, Script, Transaction, Txid};
 
 use super::keys::OwnerNonce;
 use super::{
-    CoinRecord, LeafId, LeafRecord, MedianTime, RecordError, RelativeTime, TransferError,
+    CoinRecord, LeafId, LeafRecord, MedianTime, RecordError, RelativeTime, Template, TransferError,
     ValidCoin, ValidLeaf, WalletPolicy,
 };
 
@@ -88,6 +92,8 @@ pub const EXIT_DEADLINE_MARGIN: u32 = WalletPolicy::EXIT_DEADLINE;
 pub struct VerifiedLeaf {
     /// The leaf's id, from its batch output, position and script.
     pub leaf_id: LeafId,
+    /// The verified leaf template, currently always `vtxo-1`.
+    pub template: Template,
     /// The round the leaf was checked against. Not a claim that the round is
     /// final.
     pub round_txid: Txid,
@@ -111,6 +117,7 @@ impl VerifiedLeaf {
     fn new(record: &LeafRecord, valid: ValidLeaf, owned: bool) -> Self {
         VerifiedLeaf {
             leaf_id: valid.leaf_id,
+            template: record.template,
             round_txid: valid.round_txid,
             batch_vout: valid.batch_vout,
             asset: record.asset,
@@ -185,6 +192,15 @@ impl VerifyError {
     }
 }
 
+pub(crate) fn require_vtxo1(template: Template) -> Result<(), RecordError> {
+    if template != Template::Vtxo1 {
+        return Err(RecordError::Template(format!(
+            "{template} (wallet accepts vtxo-1 only)"
+        )));
+    }
+    Ok(())
+}
+
 /// Verify the wallet's own leaf, taken from a round it joins: `record`
 /// against `round`, under `policy` with its acceptance horizon, for the
 /// wallet's key `owner` and the `owner_nonce` it picked for the leaf.
@@ -195,6 +211,7 @@ pub fn verify_leaf(
     owner: &XOnlyPublicKey,
     owner_nonce: &OwnerNonce,
 ) -> Result<VerifiedLeaf, VerifyError> {
+    require_vtxo1(record.template).map_err(VerifyError)?;
     let valid = record
         .validate(round, policy, owner, owner_nonce)
         .map_err(VerifyError)?;
@@ -224,6 +241,7 @@ pub fn verify_round(
     round: &Transaction,
     policy: &WalletPolicy,
 ) -> Result<VerifiedLeaf, VerifyError> {
+    require_vtxo1(record.template).map_err(VerifyError)?;
     let valid = record
         .validate_round(round, &policy.receipt())
         .map_err(VerifyError)?;
@@ -262,9 +280,8 @@ pub struct ReceivedCoin {
 /// `owner_nonce` it published: the Arca library's [`CoinRecord::validate`]
 /// against `rounds` (every round transaction the coin's lineage came from),
 /// under the receipt form of `policy` ([`WalletPolicy::receipt`]). Every leaf
-/// of the lineage meets the policy, and every batch leaf's first expiry lies
-/// past the exit deadline, so the coin's earliest expiry
-/// ([`ValidCoin::expiry`]) does too.
+/// of the lineage meets the policy. Any first expiry must leave the exit
+/// deadline margin. The received leaf must be `vtxo-1`.
 ///
 /// `index` is an index of the chain ([`ChainIndex`]). With it, the coin is
 /// refused ([`TransferError::OnChain`]) when any leaf or checkpoint of its
@@ -290,6 +307,12 @@ pub fn verify_coin(
     index: Option<ChainIndex<'_>>,
 ) -> Result<ReceivedCoin, TransferError> {
     let coin = coin.validate(rounds, &policy.receipt(), owner, owner_nonce)?;
+    if coin.leaf.template() != Template::Vtxo1 {
+        return Err(TransferError::Template(format!(
+            "{} (wallet accepts vtxo-1 only)",
+            coin.leaf.template()
+        )));
+    }
     let lineage = match index {
         Some(index) => {
             coin.check_boards(&mut *index.unspent)?;
@@ -378,14 +401,18 @@ mod tests {
     }
 
     /// The policy of a wallet on the vectors' chain, told the vectors'
-    /// operator key, at the batch's creation: 28 days before its first expiry.
+    /// operator key, 28 days before the first expiry when there is one.
     fn policy(v: &Json, batch: &Json) -> WalletPolicy {
         let genesis = BlockHash::from_str(v["inputs"]["genesis_hash"].as_str().unwrap()).unwrap();
-        let e0 = batch["inputs"]["expiries"][0].as_u64().unwrap() as u32;
+        let now = if batch["inputs"]["no_sweep"] == true {
+            1_790_000_000
+        } else {
+            batch["inputs"]["expiries"][0].as_u64().unwrap() as u32 - 28 * DAY
+        };
         WalletPolicy::new(
             Chain::new(genesis),
             key(&v["inputs"]["operator"]),
-            MedianTime::from_consensus(e0 - 28 * 86_400).unwrap(),
+            MedianTime::from_consensus(now).unwrap(),
         )
     }
 
@@ -423,9 +450,10 @@ mod tests {
     }
 
     #[test]
-    fn every_record_verifies_against_its_round() {
+    fn only_vtxo1_records_verify_against_their_rounds() {
         let v = vectors();
         let (mut n, mut longer, mut unreserved) = (0, 0, 0);
+        let mut claims = 0;
         for batch in v["batches"].as_array().unwrap() {
             let round: Transaction = deserialize(&hex(&batch["round"]["tx"])).unwrap();
             let p = policy(&v, batch);
@@ -443,6 +471,20 @@ mod tests {
                 );
                 let leaf = &batch["inputs"]["leaves"][rec["leaf"].as_u64().unwrap() as usize];
                 let (owner, owner_nonce) = (key(&leaf["owner"]), nonce(&leaf["owner_nonce"]));
+                if from_binary.template == Template::Claim1 {
+                    // A valid no-sweep claim still lapses at its own deadline.
+                    from_binary
+                        .validate(&round, &p, &owner, &owner_nonce)
+                        .unwrap();
+                    for err in [
+                        verify_leaf(&from_binary, &round, &p, &owner, &owner_nonce).unwrap_err(),
+                        verify_round(&from_binary, &round, &p).unwrap_err(),
+                    ] {
+                        assert_eq!(err.0.kind(), "template", "{name}: {err}");
+                    }
+                    claims += 1;
+                    continue;
+                }
                 // Some vectors give a leaf a longer exit delay than the
                 // default policy's 48 hours, which refuses it; a wallet that
                 // accepts that delay verifies the leaf.
@@ -485,19 +527,24 @@ mod tests {
                 );
                 assert_eq!(ok.value, leaf["value"].as_u64().unwrap());
                 assert!(ok.owned);
-                assert_eq!(
-                    ok.exit_deadline() as u64,
-                    batch["inputs"]["expiries"][0].as_u64().unwrap() - 3 * 86_400
-                );
+                assert_eq!(ok.template, Template::Vtxo1);
+                if batch["inputs"]["no_sweep"] == true {
+                    assert!(ok.expiries.is_empty());
+                    assert_eq!(ok.exit_deadline(), u32::MAX);
+                } else {
+                    assert_eq!(
+                        ok.exit_deadline() as u64,
+                        batch["inputs"]["expiries"][0].as_u64().unwrap() - 3 * 86_400
+                    );
+                }
                 // Without the owner's key and nonce, the same checks pass, but
                 // the leaf is not marked the wallet's own.
                 assert!(!verify_round(&from_binary, &round, &p).unwrap().owned);
                 n += 1;
             }
         }
-        // Seven batches: 1, 5, 16, 17, 10 and 7 leaves with every record, and 5
-        // records of a 64-leaf batch.
-        assert_eq!(n, 61);
+        // 61 swept records and a no-sweep batch with three holdings and two claims.
+        assert_eq!((n, claims), (64, 2));
         assert!(longer > 0);
         assert!(unreserved > 0);
         println!(
@@ -529,7 +576,7 @@ mod tests {
             );
             n += 1;
         }
-        assert_eq!(n, 30);
+        assert_eq!(n, 38);
     }
 
     /// The round's token issuance, on its first input.
@@ -891,17 +938,31 @@ mod tests {
             RecordError::SweepRefused
         );
 
-        // Build each kind of batch without issuing a token or paying a clock.
+        // Keep the leaves identical so only the sweep changes the batch output.
         params.schedule = ClockSchedule::never(policy.operator);
-        let leaves = [batch.tree.leaves()[0].spec.clone()];
+        let leaves: Vec<_> = batch.tree.leaves().iter().map(|l| l.spec.clone()).collect();
         let tree = Tree::build(params.clone(), &leaves).unwrap();
-        let mut round = batch.round;
+        let mut round = batch.round.clone();
         round.input[0].asset_issuance = Default::default();
         round.output = vec![tree.batch_output().txout()];
         let bytes = tree.records()[0].to_bytes().unwrap();
         assert_eq!(bytes[0], 3);
         let leaf = LeafRecord::from_bytes(&bytes).unwrap();
+        let default = batch.policy();
+        verify_leaf(swept, &batch.round, &default, &owner, &nonce).unwrap();
+        for (record, wrong_round) in [(&leaf, &batch.round), (swept, &round)] {
+            assert_eq!(
+                verify_leaf(record, wrong_round, &default, &owner, &nonce)
+                    .unwrap_err()
+                    .0,
+                RecordError::BatchOutputMissing
+            );
+        }
         let ok = verify_leaf(&leaf, &round, &policy, &owner, &nonce).unwrap();
+        assert_eq!(
+            verify_leaf(&leaf, &round, &default, &owner, &nonce).unwrap(),
+            ok
+        );
         assert!(ok.expiries.is_empty());
         assert_eq!(ok.expiry(), MedianTime::MAX);
         assert_eq!(ok.exit_deadline(), u32::MAX);
@@ -911,10 +972,40 @@ mod tests {
             ok
         );
 
+        let swept = Accumulator::build(batch.tree.params().into(), &leaves).unwrap();
+        let mut swept_bytes = swept.record(0).to_bytes().unwrap();
+        assert_eq!(swept_bytes[0], 1);
+        let swept_record = AccumulatorRecord::from_bytes(&swept_bytes).unwrap();
+        let mut swept_round = batch.round;
+        swept_round.output[0] = swept.batch_output().txout();
+        swept_record
+            .validate(&swept_round, &default, &owner, &nonce)
+            .unwrap();
+        assert!(swept_record
+            .validate(&swept_round, &policy, &owner, &nonce)
+            .is_err());
+
         let accumulator = Accumulator::build((&params).into(), &leaves).unwrap();
         let bytes = accumulator.record(0).to_bytes().unwrap();
         assert_eq!(bytes[0], 4);
         let record = AccumulatorRecord::from_bytes(&bytes).unwrap();
+        // The schedule follows the operator key. Version 4 has only a zero flag here.
+        let operator = policy.operator.serialize();
+        let offset = bytes.windows(32).position(|w| w == operator).unwrap() + 32;
+        let mut burn = bytes.clone();
+        burn[offset] = 1;
+        let mut wrong_version = bytes.clone();
+        wrong_version[0] = 1;
+        let mut extra = bytes.clone();
+        extra.splice(offset + 1..offset + 1, batch.e0.to_le_bytes());
+        let mut with_token = swept_bytes.clone();
+        with_token[0] = 4;
+        swept_bytes[offset..offset + 32]
+            .copy_from_slice(&params.schedule.token.into_inner().to_byte_array());
+        for malformed in [burn, wrong_version, extra, with_token, swept_bytes] {
+            assert!(AccumulatorRecord::from_bytes(&malformed).is_err());
+        }
+        assert!(LeafRecord::from_bytes(&bytes).is_err());
         assert!(record.validate(&round, &policy, &owner, &nonce).is_err());
         round.output[0] = accumulator.batch_output().txout();
         let valid = record.validate(&round, &policy, &owner, &nonce).unwrap();
@@ -947,8 +1038,14 @@ mod tests {
 
     impl Coins {
         fn new() -> Coins {
+            Self::with_template(Template::Vtxo1)
+        }
+
+        fn with_template(template: Template) -> Coins {
+            use crate::ark::covenant::{Channel, HtlcDirection, HtlcTerms, Lapse};
+
             let a = test_key(0xa1);
-            let batch = Batch::new(
+            let mut batch = Batch::new(
                 xonly(&a),
                 [0x40; 32],
                 1_800_000_000,
@@ -959,10 +1056,41 @@ mod tests {
             let now = batch.created;
             // Leaf 0's base record: its preimage and its owner's unroll
             // authorisations, usable from the round's creation.
-            let record = batch.tree.records()[0].clone();
-            let auths = record
-                .branch()
-                .unwrap()
+            let mut record = batch.tree.records()[0].clone();
+            record.template = template;
+            let deadline = MedianTime::from_consensus(batch.e0).unwrap();
+            match template {
+                Template::Vtxo1 | Template::Vtxo2 => {}
+                Template::Channel1 => {
+                    record.channel = Some(Channel {
+                        capacity: 1000,
+                        window: record.exit_delay,
+                    })
+                }
+                Template::Htlc1 => {
+                    record.htlc = Some(HtlcTerms {
+                        direction: HtlcDirection::Receive,
+                        payment_hash: [1; 32],
+                        timeout: deadline,
+                        operator_delay: RelativeTime::from_units(1).unwrap(),
+                    })
+                }
+                Template::Claim1 | Template::Vest1 => {
+                    record.schedule = ClockSchedule::never(record.schedule.operator);
+                    record.claim = Some(Lapse {
+                        deadline,
+                        allowance: 1000,
+                        return_script: Script::from(vec![0x51]),
+                        vest: (template == Template::Vest1).then_some(now),
+                    });
+                    batch.round.input[0].asset_issuance = Default::default();
+                    batch.round.output.remove(1);
+                }
+                _ => unreachable!(),
+            }
+            let branch = record.branch().unwrap();
+            batch.round.output[0] = branch.batch_output().txout();
+            let auths = branch
                 .nodes
                 .iter()
                 .map(|n| {
@@ -1043,6 +1171,41 @@ mod tests {
                 CoinRecord::Leaf { record, .. } => (record.owner, record.owner_nonce),
                 _ => unreachable!(),
             }
+        }
+    }
+
+    #[test]
+    fn other_valid_leaf_templates_are_refused_even_as_coins() {
+        for template in [
+            Template::Channel1,
+            Template::Htlc1,
+            Template::Claim1,
+            Template::Vest1,
+            Template::Vtxo2,
+        ] {
+            let f = Coins::with_template(template);
+            let CoinRecord::Leaf { record, .. } = &f.base else {
+                unreachable!()
+            };
+            let (owner, nonce) = f.base_owner();
+            let round = &f.rounds[0];
+            let valid = f
+                .base
+                .validate(&f.rounds, &f.policy, &owner, &nonce)
+                .unwrap();
+            assert_eq!(valid.leaf.template(), template);
+            let reason = format!("{template} (wallet accepts vtxo-1 only)");
+            for err in [
+                verify_leaf(record, round, &f.policy, &owner, &nonce).unwrap_err(),
+                verify_round(record, round, &f.policy).unwrap_err(),
+                recheck(&round.txid(), record, round, &f.policy, &owner, &nonce).unwrap_err(),
+            ] {
+                assert_eq!(err.0, RecordError::Template(reason.clone()));
+            }
+            assert!(matches!(
+                verify_coin(&f.base, &f.rounds, &f.policy, &owner, &nonce, None),
+                Err(TransferError::Template(msg)) if msg == reason
+            ));
         }
     }
 
@@ -1186,8 +1349,8 @@ mod tests {
         ));
     }
 
-    /// The Arca transfer vectors (tests/data/arca_transactions.json, the arca
-    /// repository's `regtest/vectors/transactions.json`, copied unchanged).
+    /// The transfer vectors in tests/data/arca_transactions.json, a subset
+    /// of Arca's `regtest/vectors/transactions.json`.
     fn transfer_vectors() -> (Json, Vec<Transaction>, WalletPolicy) {
         let v: Json =
             serde_json::from_str(include_str!("../../tests/data/arca_transactions.json")).unwrap();

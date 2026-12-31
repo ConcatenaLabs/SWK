@@ -3,6 +3,10 @@
 //! A page can be handed a leaf's record and the round transaction, and say
 //! with no server trusted whether the leaf is real and what it holds.
 //!
+//! The bindings accept only `vtxo-1` leaf records in formats `leaf-2` and
+//! `leaf-3`. Other templates and formats are refused. Rust callers can use
+//! the `arca-covenant` re-exports `AccumulatorRecord` and `RECORD_FORMATS`.
+//!
 //! Byte order at this edge: asset ids, the sweep token and the genesis hash
 //! are display hex, as the node's RPCs print them; they enter scripts and
 //! hashes in internal order, the reverse. Leaf ids, owner nonces, keys and
@@ -23,7 +27,7 @@ use lwk_wollet::ark::keys::{self, OwnerNonce};
 use lwk_wollet::ark::store::ArkStore as Store;
 use lwk_wollet::ark::verify::{self, Recheck, VerifiedLeaf, VerifyError};
 use lwk_wollet::ark::{
-    Chain, LeafRecord, MedianTime, RecordError, RelativeTime, ReserveFloor, WalletPolicy,
+    Chain, LeafRecord, MedianTime, RecordError, RelativeTime, ReserveFloor, Template, WalletPolicy,
 };
 use lwk_wollet::elements::hex::{FromHex, ToHex};
 use lwk_wollet::elements::secp256k1_zkp::XOnlyPublicKey;
@@ -57,12 +61,19 @@ pub(crate) fn refused(e: &RecordError) -> Error {
 /// A record from its JSON text or its binary form as hex.
 pub(crate) fn parse_record(text: &str) -> Result<LeafRecord, RecordError> {
     let t = text.trim();
-    if t.starts_with('{') {
+    let record = if t.starts_with('{') {
         LeafRecord::from_json_str(t)
     } else {
         let bytes = Vec::<u8>::from_hex(t).map_err(|_| RecordError::Hex("record".into()))?;
         LeafRecord::from_bytes(&bytes)
+    }?;
+    if record.template != Template::Vtxo1 {
+        return Err(RecordError::Template(format!(
+            "{} (wallet accepts vtxo-1 only)",
+            record.template
+        )));
     }
+    Ok(record)
 }
 
 pub(crate) fn nonce(hex: &str) -> Result<OwnerNonce, Error> {
@@ -218,7 +229,7 @@ struct PolicyDto {
     /// call.
     now: Option<serde::de::IgnoredAny>,
     #[serde(default)]
-    no_sweep: bool,
+    no_sweep: Option<bool>,
     min_notice_seconds: Option<u64>,
     horizon_seconds: Option<u32>,
     min_exit_delay_seconds: Option<u64>,
@@ -256,6 +267,8 @@ struct VerdictDto {
     #[serde(skip_serializing_if = "Option::is_none")]
     leaf_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    template: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     round_txid: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     replaced: Option<bool>,
@@ -287,6 +300,7 @@ impl VerdictDto {
             reason: None,
             owned: None,
             leaf_id: None,
+            template: None,
             round_txid: None,
             replaced: None,
             previous_round_txid: None,
@@ -305,6 +319,7 @@ impl VerdictDto {
         VerdictDto {
             owned: Some(v.owned),
             leaf_id: Some(v.leaf_id.to_string()),
+            template: Some(v.template.to_string()),
             round_txid: Some(v.round_txid.to_string()),
             batch_vout: Some(v.batch_vout),
             asset: Some(v.asset.to_string()),
@@ -354,17 +369,18 @@ impl VerdictDto {
 /// the time of the call, so a verifier kept for a long time never applies a
 /// stale time.
 ///
-/// Set `noSweep: true` to refuse batches with a sweep. By default both
-/// kinds are accepted. A batch without a sweep has no horizon or notice
-/// requirement. Its verdict has empty `expiries` and omits `noticeSeconds`
-/// and `exitDeadline`.
+/// Set `noSweep: true` to refuse swept leaves, including previously held
+/// leaves in `recheck`, `releaseRefresh` and `forfeitRefresh`. Omit it or use
+/// `false`, `null` or `undefined` to allow both formats. A `leaf-3` `vtxo-1`
+/// has no exit deadline, horizon or notice requirement. Its verdict has
+/// empty `expiries` and omits `noticeSeconds` and `exitDeadline`.
 ///
-/// `verifyLeaf` is for a leaf the wallet takes from a round it joins, and
-/// applies the horizon. `verifyRound` (a leaf the wallet is given) and
-/// `recheck` (a leaf it holds) need only the exit deadline: a first expiry
-/// at least three days after now.
+/// For a swept batch, `verifyLeaf` applies the horizon to a leaf the wallet
+/// takes from a round it joins. `verifyRound` (a leaf the wallet is given)
+/// and `recheck` (a leaf it holds) require a first expiry at least three days
+/// after now.
 ///
-/// A verdict is `{ accepted: true, owned, leafId, roundTxid, batchVout,
+/// A verdict is `{ accepted: true, owned, leafId, template, roundTxid, batchVout,
 /// asset, value, expiries, noticeSeconds, exitDelaySeconds, exitDeadline }`
 /// or `{ accepted: false, failed, check, kind, reason }`, where `failed` is
 /// `check 1` to `check 5`, `batch output`, `wallet policy`, `owner` or
@@ -398,7 +414,7 @@ impl ArkVerifier {
         let unset = MedianTime::from_consensus(500_000_000).map_err(generic)?;
         let chain = Chain::new(net.genesis_hash());
         let operator = xonly(&dto.operator, "operator key")?;
-        let mut policy = if dto.no_sweep {
+        let mut policy = if dto.no_sweep.unwrap_or(false) {
             WalletPolicy::no_sweep(chain, operator, unset)
         } else {
             WalletPolicy::new(chain, operator, unset)
