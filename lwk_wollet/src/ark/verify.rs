@@ -34,7 +34,7 @@
 //! [`WalletPolicy::no_sweep`] refuses swept leaves, including held leaves
 //! checked again by [`recheck`]. Rust callers can validate accumulator slots
 //! directly with [`super::AccumulatorRecord::validate`]. [`verify_coin`] checks
-//! the resolved leaf is `vtxo-1` regardless of the coin's origin.
+//! that the coin and every leaf in its lineage are `vtxo-1`.
 //!
 //! # How far ahead the first expiry must lie for batches with a sweep
 //!
@@ -78,7 +78,7 @@ use elements::{AssetId, OutPoint, Script, Transaction, Txid};
 use super::keys::OwnerNonce;
 use super::{
     CoinRecord, LeafId, LeafRecord, MedianTime, RecordError, RelativeTime, Template, TransferError,
-    ValidCoin, ValidLeaf, WalletPolicy,
+    ValidCoin, ValidLeaf, ValidOrigin, WalletPolicy,
 };
 
 /// The time before the expiry by which an exit must start: the
@@ -276,12 +276,40 @@ pub struct ReceivedCoin {
     pub lineage: LineageCheck,
 }
 
+/// Require `vtxo-1` for the resolved coin and every leaf in its lineage.
+pub fn require_vtxo1_coin(coin: &ValidCoin) -> Result<(), TransferError> {
+    fn check_template(template: Template) -> Result<(), TransferError> {
+        if template != Template::Vtxo1 {
+            return Err(TransferError::Template(format!(
+                "{template} (wallet accepts vtxo-1 only)"
+            )));
+        }
+        Ok(())
+    }
+
+    check_template(coin.leaf.template())?;
+    let inputs = match &coin.origin {
+        ValidOrigin::Leaf { valid, .. } => return check_template(valid.branch.leaf.template()),
+        ValidOrigin::Accumulator { valid, .. } => return check_template(valid.leaf.template()),
+        ValidOrigin::Board { .. } => return Ok(()),
+        ValidOrigin::Transfer { inputs, .. } => inputs,
+        ValidOrigin::Fill { order, inputs, .. } => {
+            require_vtxo1_coin(order)?;
+            inputs
+        }
+    };
+    for input in inputs {
+        require_vtxo1_coin(&input.coin)?;
+    }
+    Ok(())
+}
+
 /// Verify a coin the wallet receives out of round, for its key `owner` and the
 /// `owner_nonce` it published: the Arca library's [`CoinRecord::validate`]
 /// against `rounds` (every round transaction the coin's lineage came from),
 /// under the receipt form of `policy` ([`WalletPolicy::receipt`]). Every leaf
 /// of the lineage meets the policy. Any first expiry must leave the exit
-/// deadline margin. The received leaf must be `vtxo-1`.
+/// deadline margin. The received leaf and all its ancestors must be `vtxo-1`.
 ///
 /// `index` is an index of the chain ([`ChainIndex`]). With it, the coin is
 /// refused ([`TransferError::OnChain`]) when any leaf or checkpoint of its
@@ -307,12 +335,7 @@ pub fn verify_coin(
     index: Option<ChainIndex<'_>>,
 ) -> Result<ReceivedCoin, TransferError> {
     let coin = coin.validate(rounds, &policy.receipt(), owner, owner_nonce)?;
-    if coin.leaf.template() != Template::Vtxo1 {
-        return Err(TransferError::Template(format!(
-            "{} (wallet accepts vtxo-1 only)",
-            coin.leaf.template()
-        )));
-    }
+    require_vtxo1_coin(&coin)?;
     let lineage = match index {
         Some(index) => {
             coin.check_boards(&mut *index.unspent)?;
@@ -1207,6 +1230,22 @@ mod tests {
                 Err(TransferError::Template(msg)) if msg == reason
             ));
         }
+    }
+
+    #[test]
+    fn a_vtxo1_transfer_with_a_vest1_ancestor_is_refused() {
+        let f = Coins::with_template(Template::Vest1);
+        let b = test_key(0xb1);
+        let (owner, nonce) = (xonly(&b), [0xb2; 32]);
+        let coin = f.reassign(&f.base, &f.a, &b, nonce, f.delay, &f.policy);
+        let valid = coin
+            .validate(&f.rounds, &f.policy.receipt(), &owner, &nonce)
+            .unwrap();
+        assert_eq!(valid.leaf.template(), Template::Vtxo1);
+        assert!(matches!(
+            verify_coin(&coin, &f.rounds, &f.policy, &owner, &nonce, None),
+            Err(TransferError::Template(msg)) if msg == "vest-1 (wallet accepts vtxo-1 only)"
+        ));
     }
 
     #[test]

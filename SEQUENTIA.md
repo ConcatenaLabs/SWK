@@ -916,7 +916,8 @@ The fork is not published to npm; consumers build `pkg/` with `wasm-pack`.
   `{ accepted: false, failed, check, kind, reason }`; a policy with a field
   it does not name is refused, as a misspelt bound would otherwise take its
   default. Setting `noSweep: true` on the verifier also refuses previously
-  held swept leaves in `recheck`, `releaseRefresh` and `forfeitRefresh`.
+  held swept leaves in `recheck`, `releaseRefresh`, `forfeitRefresh`,
+  `forfeitOffboard` and `releaseOffboard`.
   Omitting it or passing `null` or `undefined` allows both formats. A
   `leaf-3` `vtxo-1` verdict has empty `expiries` and omits `exitDeadline`
   and `noticeSeconds`. `ArkStore(storage)` wraps a `JsStorage` object, with

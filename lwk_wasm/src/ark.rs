@@ -370,7 +370,8 @@ impl VerdictDto {
 /// stale time.
 ///
 /// Set `noSweep: true` to refuse swept leaves, including previously held
-/// leaves in `recheck`, `releaseRefresh` and `forfeitRefresh`. Omit it or use
+/// leaves in `recheck`, `releaseRefresh`, `forfeitRefresh`, `forfeitOffboard`
+/// and `releaseOffboard`. Omit it or use
 /// `false`, `null` or `undefined` to allow both formats. A `leaf-3` `vtxo-1`
 /// has no exit deadline, horizon or notice requirement. Its verdict has
 /// empty `expiries` and omits `noticeSeconds` and `exitDeadline`.

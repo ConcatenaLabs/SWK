@@ -24,7 +24,7 @@ use lwk_wollet::ark::covenant::transfer::{LineageKind, ValidCoin};
 use lwk_wollet::ark::forfeit::{self, ForfeitError, GivenUp, NodeRelease, OffboardPolicy};
 use lwk_wollet::ark::verify::{self, ChainIndex, LineageCheck, EXIT_DEADLINE_MARGIN};
 use lwk_wollet::ark::{
-    CoinRecord, ExplicitOutput, RecordError, RelativeTime, Template, TransferError, WalletPolicy,
+    CoinRecord, ExplicitOutput, RecordError, RelativeTime, TransferError, WalletPolicy,
 };
 use lwk_wollet::elements::hex::{FromHex, ToHex};
 use lwk_wollet::elements::{OutPoint, Script, Transaction, Txid};
@@ -47,12 +47,7 @@ fn resolve_coin(
     policy: &WalletPolicy,
 ) -> Result<ValidCoin, TransferError> {
     let coin = coin_record(hex)?.resolve(rounds, policy)?;
-    if coin.leaf.template() != Template::Vtxo1 {
-        return Err(TransferError::Template(format!(
-            "{} (wallet accepts vtxo-1 only)",
-            coin.leaf.template()
-        )));
-    }
+    verify::require_vtxo1_coin(&coin)?;
     Ok(coin)
 }
 
