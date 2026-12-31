@@ -1839,6 +1839,11 @@ mod tests {
                 operator_nonce: [i as u8 + 0x41; 32],
                 exit_delay: delay,
                 unlock_hash: [i as u8 + 0x81; 32],
+                htlc: None,
+                order: None,
+                landing: None,
+                channel: None,
+                claim: None,
             })
             .collect();
         let tree = Tree::build(
@@ -1847,6 +1852,7 @@ mod tests {
                 chain: Chain::new(g),
                 schedule,
                 burn: false,
+                delegated_reclaim: false,
                 radix: 4,
                 reserve: ReserveRule::Fixed {
                     node: 3_000,

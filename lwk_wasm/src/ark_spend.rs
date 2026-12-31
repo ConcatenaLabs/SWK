@@ -129,15 +129,17 @@ impl CoinVerdictDto {
     }
 
     fn accepted(coin: &ValidCoin) -> Self {
+        // A transfer can have a mix of expiring and non-expiring inputs.
         let expiry = coin.expiry.to_consensus_u32();
+        let expires = coin.sweep.is_some() || expiry != u32::MAX;
         CoinVerdictDto {
             accepted: true,
             coin_id: Some(coin.id.to_string()),
             asset: Some(coin.asset.to_string()),
             value: Some(coin.value.to_string()),
             hops: Some(coin.hops),
-            expiry: Some(expiry),
-            exit_deadline: Some(expiry.saturating_sub(EXIT_DEADLINE_MARGIN)),
+            expiry: expires.then_some(expiry),
+            exit_deadline: expires.then(|| expiry.saturating_sub(EXIT_DEADLINE_MARGIN)),
             lineage: Some(
                 coin.lineage()
                     .iter()
@@ -431,7 +433,7 @@ impl ArkVerifier {
     /// exitDeadline, lineageCheck, lineage, boards }` or `{ accepted: false,
     /// kind, reason }`, `kind` naming the refusal as the Arca library does
     /// (`salt` for a record promising one leaf twice, `owner`, `policy`,
-    /// `on_chain`, ...).
+    /// `on_chain`, ...). Coins from batches without a sweep omit `expiry` and `exitDeadline`.
     #[wasm_bindgen(js_name = verifyCoin)]
     pub fn verify_coin(
         &self,

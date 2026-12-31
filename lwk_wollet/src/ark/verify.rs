@@ -2,7 +2,8 @@
 //!
 //! A wallet accepts a leaf only after checking, from first principles and with
 //! no server trusted, that the round pays the batch output its record
-//! rebuilds and that the round's sweep token and clock are honest. Consensus
+//! rebuilds. For batches with a sweep, the wallet also checks the round's
+//! token and clock. Consensus
 //! does not stop an operator from building a dishonest clock, so the five
 //! client checks are what keep an owner's leaf from being swept early:
 //!
@@ -23,7 +24,15 @@
 //! leaf. A failure names what failed ([`VerifyError::check`] for the five
 //! checks).
 //!
-//! # How far ahead the first expiry must lie
+//! # Batches without a sweep
+//!
+//! Use [`WalletPolicy::no_sweep`] to require a batch that never expires.
+//! The default policy accepts both kinds. A tree record (`leaf-3`) has no
+//! clock or sweep token to check. For an accumulator slot (`accumulator-4`),
+//! use [`super::AccumulatorRecord::validate`] with the same policy. Both kinds
+//! can also be received as coins through [`verify_coin`].
+//!
+//! # How far ahead the first expiry must lie for batches with a sweep
 //!
 //! Two rules bound the first expiry `E_0`, both counted from `now`, the median
 //! time the caller's chain source gives at the time of the call:
@@ -88,11 +97,9 @@ pub struct VerifiedLeaf {
     pub asset: AssetId,
     /// What the leaf holds, in atoms of `asset`.
     pub value: u64,
-    /// The published expiry schedule `E_0 … E_K`; the current expiry is the
-    /// `E` of whichever clock holds the token, `E_0` while the round's clock 0
-    /// does.
+    /// The published expiry schedule `E_0 … E_K`, empty for a batch without a sweep.
     pub expiries: Vec<MedianTime>,
-    /// The notice `W` every sweep waits after the release.
+    /// The notice `W` every sweep waits after the release. Unused without a sweep.
     pub notice: RelativeTime,
     /// The leaf's exit delay.
     pub exit_delay: RelativeTime,
@@ -108,24 +115,30 @@ impl VerifiedLeaf {
             batch_vout: valid.batch_vout,
             asset: record.asset,
             value: record.value,
-            expiries: record.schedule.expiries().to_vec(),
+            expiries: if record.schedule.expires() {
+                record.schedule.expiries().to_vec()
+            } else {
+                Vec::new()
+            },
             notice: record.schedule.notice,
             exit_delay: record.exit_delay,
             owned,
         }
     }
 
-    /// The first expiry `E_0`.
+    /// The first expiry `E_0`, or [`MedianTime::MAX`] without a sweep.
     pub fn expiry(&self) -> MedianTime {
-        self.expiries[0]
+        self.expiries.first().copied().unwrap_or(MedianTime::MAX)
     }
 
     /// The median time by which an exit must start while the token is in
-    /// clock 0: `E_0` less [`EXIT_DEADLINE_MARGIN`].
+    /// clock 0, or [`u32::MAX`] when there is no deadline.
     pub fn exit_deadline(&self) -> u32 {
-        self.expiry()
-            .to_consensus_u32()
-            .saturating_sub(EXIT_DEADLINE_MARGIN)
+        self.expiries.first().map_or(u32::MAX, |expiry| {
+            expiry
+                .to_consensus_u32()
+                .saturating_sub(EXIT_DEADLINE_MARGIN)
+        })
     }
 }
 
@@ -851,6 +864,73 @@ mod tests {
     use crate::ark::{ExplicitOutput, NewLeaf, Transfer, TransferInput};
     use elements::secp256k1_zkp::Keypair;
 
+    #[test]
+    fn no_sweep_tree_and_accumulator_records_verify_against_the_round() {
+        use crate::ark::covenant::{Accumulator, Tree};
+        use crate::ark::{AccumulatorRecord, RECORD_FORMATS};
+
+        assert_eq!(
+            RECORD_FORMATS,
+            &["leaf-2", "leaf-3", "accumulator-1", "accumulator-4"]
+        );
+        let key = test_key(0xa1);
+        let owner = xonly(&key);
+        let nonce = [0x40; 32];
+        let batch = Batch::new(owner, nonce, 1_800_000_000, 0x1e, [0x33; 32], vec![]);
+        let mut params = batch.tree.params().clone();
+        let policy = WalletPolicy::no_sweep(params.chain, params.schedule.operator, batch.created);
+        let swept = &batch.tree.records()[0];
+        assert_eq!(
+            verify_leaf(swept, &batch.round, &policy, &owner, &nonce)
+                .unwrap_err()
+                .0,
+            RecordError::SweepRefused
+        );
+        assert_eq!(
+            verify_round(swept, &batch.round, &policy).unwrap_err().0,
+            RecordError::SweepRefused
+        );
+
+        // Build each kind of batch without issuing a token or paying a clock.
+        params.schedule = ClockSchedule::never(policy.operator);
+        let leaves = [batch.tree.leaves()[0].spec.clone()];
+        let tree = Tree::build(params.clone(), &leaves).unwrap();
+        let mut round = batch.round;
+        round.input[0].asset_issuance = Default::default();
+        round.output = vec![tree.batch_output().txout()];
+        let bytes = tree.records()[0].to_bytes().unwrap();
+        assert_eq!(bytes[0], 3);
+        let leaf = LeafRecord::from_bytes(&bytes).unwrap();
+        let ok = verify_leaf(&leaf, &round, &policy, &owner, &nonce).unwrap();
+        assert!(ok.expiries.is_empty());
+        assert_eq!(ok.expiry(), MedianTime::MAX);
+        assert_eq!(ok.exit_deadline(), u32::MAX);
+        let later = at(&policy, u32::MAX);
+        assert_eq!(
+            verify_held_leaf(&leaf, &round, &later, &owner, &nonce).unwrap(),
+            ok
+        );
+
+        let accumulator = Accumulator::build((&params).into(), &leaves).unwrap();
+        let bytes = accumulator.record(0).to_bytes().unwrap();
+        assert_eq!(bytes[0], 4);
+        let record = AccumulatorRecord::from_bytes(&bytes).unwrap();
+        assert!(record.validate(&round, &policy, &owner, &nonce).is_err());
+        round.output[0] = accumulator.batch_output().txout();
+        let valid = record.validate(&round, &policy, &owner, &nonce).unwrap();
+        let auth = sign_digest(&key, &valid.exit_digest(policy.now), &[0; 32]);
+        let coin = CoinRecord::Accumulator {
+            record,
+            preimage: batch.preimage,
+            auth: (auth, policy.now),
+        };
+        let coin = CoinRecord::from_bytes(&coin.to_bytes().unwrap()).unwrap();
+        let received = verify_coin(&coin, &[round], &policy, &owner, &nonce, None).unwrap();
+        assert_eq!(received.coin.id, valid.leaf_id);
+        assert!(received.coin.sweep.is_none());
+        assert_eq!(received.coin.expiry, MedianTime::MAX);
+    }
+
     /// A batch of five leaves with test keys, its round and the base record of
     /// leaf 0 as its owner A hands it on; `reassign` moves a coin one hop on.
     struct Coins {
@@ -926,6 +1006,10 @@ mod tests {
                 owner_nonce: nonce,
                 creator_nonce: [nonce[0] ^ 0xff; 32],
                 exit_delay: delay,
+                htlc: None,
+                landing: None,
+                enclave: None,
+                v2: false,
             };
             let out = ExplicitOutput::new(
                 coin.asset,

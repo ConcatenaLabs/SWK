@@ -168,6 +168,7 @@ const check = (ver, owner, nonce, failed, why, now = created(b1)) => {
     return res.reason;
 };
 const reasons = [
+    check(verifier({ noSweep: true }), l1.owner, l1.owner_nonce, 'wallet policy', /sweep/),
     check(verifier({ operator: l1.owner }), l1.owner, l1.owner_nonce, 'wallet policy', /operator key/),
     check(verifier(), l1.owner, l1.owner_nonce, 'wallet policy', /first expiry/, b1.inputs.expiries[0] - DAY),
     check(verifier({ minNoticeSeconds: 48 * 3600 }), l1.owner, l1.owner_nonce, 'wallet policy', /notice/),

@@ -155,8 +155,10 @@ struct RecordDto {
     unlock_hash: String,
     genesis_hash: String,
     operator: String,
-    token: String,
-    notice_seconds: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    token: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    notice_seconds: Option<u64>,
     expiries: Vec<u32>,
     exit_delay_seconds: u64,
     burn: bool,
@@ -168,12 +170,14 @@ struct RecordDto {
 /// operatorNonce, asset, value, entryReserve, unlockHash, genesisHash,
 /// operator, token, noticeSeconds, expiries, exitDelaySeconds, burn,
 /// position }`. Asset ids, the token and the genesis hash are display hex,
-/// amounts decimal strings. Refuses a record that does not decode, naming the
+/// amounts decimal strings. A batch without a sweep omits `token` and
+/// `noticeSeconds` and has an empty `expiries`. Refuses an invalid record, naming the
 /// kind of error as the Arca vectors do.
 #[wasm_bindgen(js_name = arkParseRecord)]
 pub fn ark_parse_record(record: &str) -> Result<JsValue, Error> {
     let r = parse_record(record).map_err(|e| refused(&e))?;
     let leaf_id = r.leaf_id().map_err(|e| refused(&e))?;
+    let expires = r.schedule.expires();
     let dto = RecordDto {
         leaf_id: leaf_id.to_string(),
         template: r.template.to_string(),
@@ -188,14 +192,17 @@ pub fn ark_parse_record(record: &str) -> Result<JsValue, Error> {
         unlock_hash: r.unlock_hash.to_hex(),
         genesis_hash: r.chain.genesis_hash().to_string(),
         operator: r.operator().serialize().to_hex(),
-        token: r.schedule.token.to_string(),
-        notice_seconds: r.schedule.notice.seconds(),
-        expiries: r
-            .schedule
-            .expiries()
-            .iter()
-            .map(|e| e.to_consensus_u32())
-            .collect(),
+        token: expires.then(|| r.schedule.token.to_string()),
+        notice_seconds: expires.then(|| r.schedule.notice.seconds()),
+        expiries: if expires {
+            r.schedule
+                .expiries()
+                .iter()
+                .map(|e| e.to_consensus_u32())
+                .collect()
+        } else {
+            Vec::new()
+        },
         exit_delay_seconds: r.exit_delay.seconds(),
         burn: r.burn,
         position: r.position(),
@@ -210,6 +217,8 @@ struct PolicyDto {
     /// Refused when present, with its own message: `now` is given to each
     /// call.
     now: Option<serde::de::IgnoredAny>,
+    #[serde(default)]
+    no_sweep: bool,
     min_notice_seconds: Option<u64>,
     horizon_seconds: Option<u32>,
     min_exit_delay_seconds: Option<u64>,
@@ -292,6 +301,7 @@ impl VerdictDto {
     }
 
     fn accepted(v: &VerifiedLeaf) -> Self {
+        let expires = !v.expiries.is_empty();
         VerdictDto {
             owned: Some(v.owned),
             leaf_id: Some(v.leaf_id.to_string()),
@@ -300,9 +310,9 @@ impl VerdictDto {
             asset: Some(v.asset.to_string()),
             value: Some(v.value.to_string()),
             expiries: Some(v.expiries.iter().map(|e| e.to_consensus_u32()).collect()),
-            notice_seconds: Some(v.notice.seconds()),
+            notice_seconds: expires.then(|| v.notice.seconds()),
             exit_delay_seconds: Some(v.exit_delay.seconds()),
-            exit_deadline: Some(v.exit_deadline()),
+            exit_deadline: expires.then(|| v.exit_deadline()),
             ..VerdictDto::empty(true)
         }
     }
@@ -330,7 +340,7 @@ impl VerdictDto {
 /// Verifies Arca leaves for a wallet: its network (whose genesis hash binds
 /// every leaf to its chain) and its policy.
 ///
-/// The policy object is `{ operator, minNoticeSeconds?, horizonSeconds?,
+/// The policy object is `{ operator, noSweep?, minNoticeSeconds?, horizonSeconds?,
 /// minExitDelaySeconds?, maxExitDelaySeconds?, maxLevels?, minReserveAtoms?,
 /// minReserveFeeRate? }`, refusing any field it does not name: the operator key
 /// the wallet was told (x-only hex)
@@ -343,6 +353,11 @@ impl VerdictDto {
 /// method takes `now`, the median time the wallet's chain source gives at
 /// the time of the call, so a verifier kept for a long time never applies a
 /// stale time.
+///
+/// Set `noSweep: true` to refuse batches with a sweep. By default both
+/// kinds are accepted. A batch without a sweep has no horizon or notice
+/// requirement. Its verdict has empty `expiries` and omits `noticeSeconds`
+/// and `exitDeadline`.
 ///
 /// `verifyLeaf` is for a leaf the wallet takes from a round it joins, and
 /// applies the horizon. `verifyRound` (a leaf the wallet is given) and
@@ -381,11 +396,13 @@ impl ArkVerifier {
         let net: lwk_common::Network = network.into();
         // A placeholder: every use goes through `at`, which sets the caller's.
         let unset = MedianTime::from_consensus(500_000_000).map_err(generic)?;
-        let mut policy = WalletPolicy::new(
-            Chain::new(net.genesis_hash()),
-            xonly(&dto.operator, "operator key")?,
-            unset,
-        );
+        let chain = Chain::new(net.genesis_hash());
+        let operator = xonly(&dto.operator, "operator key")?;
+        let mut policy = if dto.no_sweep {
+            WalletPolicy::no_sweep(chain, operator, unset)
+        } else {
+            WalletPolicy::new(chain, operator, unset)
+        };
         if let Some(s) = dto.min_notice_seconds {
             policy.min_notice = relative(s, "minNoticeSeconds")?;
         }

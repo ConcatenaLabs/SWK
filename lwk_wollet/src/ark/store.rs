@@ -840,6 +840,11 @@ mod tests {
                 operator_nonce: [i as u8 + 1; 32],
                 exit_delay: delay,
                 unlock_hash: sha256::Hash::hash(&preimage).to_byte_array(),
+                htlc: None,
+                order: None,
+                landing: None,
+                channel: None,
+                claim: None,
             })
             .collect();
         let tree = covenant::Tree::build(
@@ -848,6 +853,7 @@ mod tests {
                 chain: Chain::new(genesis),
                 schedule,
                 burn: false,
+                delegated_reclaim: false,
                 radix: 4,
                 reserve: covenant::ReserveRule::Fixed {
                     node: 3_000,

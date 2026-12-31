@@ -143,7 +143,7 @@ pub fn refresh(
         .to_consensus_u32()
         .saturating_sub(EXIT_DEADLINE_MARGIN) as u64;
     let ends = policy.now.to_consensus_u32() as u64 + refund_delay.seconds();
-    if ends >= deadline {
+    if new.schedule.expires() && ends >= deadline {
         return Err(ForfeitError::RefundAfterDeadline {
             delay: refund_delay.seconds(),
             ends,

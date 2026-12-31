@@ -115,6 +115,11 @@ impl Batch {
                 operator_nonce: [0x60 + i; 32],
                 exit_delay: delay(),
                 unlock_hash: sha256::Hash::hash(&preimage).to_byte_array(),
+                htlc: None,
+                order: None,
+                landing: None,
+                channel: None,
+                claim: None,
             })
             .collect();
         let tree = Tree::build(
@@ -123,6 +128,7 @@ impl Batch {
                 chain: chain(),
                 schedule,
                 burn: false,
+                delegated_reclaim: false,
                 radix: 4,
                 reserve: ReserveRule::Fixed {
                     node: 3_000,
@@ -135,7 +141,7 @@ impl Batch {
         .unwrap();
         let mut output = vec![
             tree.batch_output().txout(),
-            explicit(token, 1, tree.clock0_script_pubkey()),
+            explicit(token, 1, tree.clock0_script_pubkey().unwrap()),
         ];
         output.extend(extra);
         output.push(TxOut::new_fee(2_000, asset()));

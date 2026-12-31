@@ -561,13 +561,15 @@ Changes by file:
     source decides; after any rollback that disconnects that round,
     `recheck(previous_round, …)` checks whichever transaction now pays the
     batch output, and a failure is an order to unroll at once. A leaf taken
-    from a round (`verify_leaf`) must leave the policy's acceptance horizon,
+    from a round (`verify_leaf`) with a sweep must leave the policy's acceptance horizon,
     27 days by default; a leaf or coin received (`verify_round`,
     `verify_coin`) and a leaf held (`recheck`) need only leave the exit
     deadline, `E_0 ≥ now + 3 days` (the library's `WalletPolicy::receipt`),
     whatever horizon the caller's policy names. `now` is the chain source's median time at the
-    call. `tests/data/arca_records.json` is the Arca
-    repository's `regtest/vectors/records.json`, copied unchanged; every
+    call. Use `WalletPolicy::no_sweep` to accept only batches without a sweep
+    (`leaf-3` trees and `accumulator-4` slots). They have no exit deadline.
+    `tests/data/arca_records.json` is a subset of the Arca
+    repository's `regtest/vectors/records.json`. Every
     record in it verifies against its round, and every refusal vector is
     refused by its kind. `tests/data/arca_transactions.json` is its
     `regtest/vectors/transactions.json`, copied unchanged: every received

@@ -48,10 +48,10 @@ pub mod verify;
 /// client's checks on a round.
 pub use arca_covenant as covenant;
 pub use arca_covenant::{
-    check_round, Branch, Chain, ClockSchedule, CoinRecord, ExplicitOutput, LeafId, LeafPolicy,
-    LeafRecord, MedianTime, NewLeaf, RecordError, RelativeTime, ReserveFloor, RoundCheckFailure,
-    Template, Transfer, TransferError, TransferInput, ValidCoin, ValidLeaf, ValidOrigin,
-    WalletPolicy,
+    check_round, AccumulatorRecord, Branch, Chain, ClockSchedule, CoinRecord, ExplicitOutput,
+    LeafId, LeafPolicy, LeafRecord, MedianTime, NewLeaf, RecordError, RelativeTime, ReserveFloor,
+    RoundCheckFailure, Template, Transfer, TransferError, TransferInput, ValidCoin, ValidLeaf,
+    ValidOrigin, WalletPolicy, RECORD_FORMATS,
 };
 
 /// Errors from the Arca module.
