@@ -106,6 +106,7 @@ mod error;
 mod liquidex;
 mod model;
 pub mod pegin;
+pub mod perp;
 mod tx_details;
 
 #[cfg(feature = "prices")]
