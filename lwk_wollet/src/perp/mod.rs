@@ -2,9 +2,13 @@
 
 pub mod btc_vault;
 pub mod cross_pair;
+pub mod oracle_f3;
+pub mod waterfall;
 
 pub use btc_vault::*;
 pub use cross_pair::*;
+pub use oracle_f3::*;
+pub use waterfall::*;
 
 /// Errors returned by the perpetuals builders and verifiers.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
