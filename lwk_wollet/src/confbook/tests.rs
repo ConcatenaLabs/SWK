@@ -866,6 +866,46 @@ fn hidden_credit_shortfall_is_refused() {
 }
 
 #[test]
+fn outputs_reusing_an_input_generator() {
+    // The commitments balance and the openings are right, but no surjection proof
+    // exists against an input with the same generator.
+    let (q, r) = swap_request();
+    let honest = blind_with(&q, &r, counter(21)).unwrap();
+    for (i, s, ok) in [
+        // The taker receipt against the explicit input of its asset.
+        (1, 0, false),
+        // The others against the blinded inputs of their assets.
+        (0, 1, false),
+        (0, 3, false),
+        (2, 2, false),
+        (3, 2, false),
+        (4, 1, false),
+        (4, 3, false),
+        (0, 40, true),
+        (1, 40, true),
+        (2, 40, true),
+        (3, 40, true),
+        (4, 40, true),
+    ] {
+        let value = r.outputs[i].amount.value;
+        let total = honest[i].contribution(value).unwrap();
+        let used = opening(s, 0).contribution(value).unwrap();
+        let mut openings = honest.clone();
+        openings[i] = Opening {
+            s: n(s),
+            r: scalar_bytes(sum(total, used.map(|k| k.negate()))),
+        };
+        let (accept, taker) = accept(&q, &r, &openings);
+        let want = if ok { Ok(vec![0, 2]) } else { Err(E::Blinder) };
+        assert_eq!(
+            verify_blind_last_swap(&q, &r, &accept, &taker),
+            want,
+            "output {i} with blinder {s}"
+        );
+    }
+}
+
+#[test]
 fn maker_blinders() {
     let maker = Coin::commit(amount(a(1), 42), &opening(11, 12)).unwrap();
     for (s, r, ok) in [
@@ -1151,6 +1191,40 @@ fn hostile_ladder_entries() {
         let e = &mut p.claim[0];
         e.outputs[2].coin = Coin::commit(amount(asset, 0), &e.carrier_opening).unwrap();
         assert_eq!(p.verify(), Ok(()));
+    }
+}
+
+#[test]
+fn ladder_outputs_reusing_an_input_generator() {
+    // The lock is blinded by 5, and the credit and funding inputs are explicit.
+    // The receipt and carrier always add up to the lock: 20*5 + 9 = 109.
+    let (credit, other, same) = (a(4), a(5), a(3));
+    for (funding, carrier, receipt_opening, carrier_opening, want) in [
+        (
+            other,
+            credit,
+            opening(2, 4),
+            opening(0, 65),
+            Err(E::Carrier),
+        ),
+        (other, other, opening(2, 4), opening(0, 65), Err(E::Carrier)),
+        (same, same, opening(2, 4), opening(0, 65), Err(E::Carrier)),
+        (same, same, opening(0, 44), opening(8, 65), Err(E::Reblind)),
+        (other, credit, opening(2, 4), opening(8, 65), Ok(())),
+        (other, other, opening(2, 4), opening(8, 65), Ok(())),
+        (same, same, opening(2, 4), opening(8, 65), Ok(())),
+    ] {
+        let mut p = paylock();
+        for e in &mut p.claim {
+            e.inputs[2].coin.amount.asset = funding;
+            for out in &mut e.outputs[3..] {
+                out.coin.amount.asset = funding;
+            }
+            e.outputs[0].coin = Coin::commit(p.lock.amount, &receipt_opening).unwrap();
+            e.outputs[2].coin = Coin::commit(amount(carrier, 0), &carrier_opening).unwrap();
+            (e.receipt_opening, e.carrier_opening) = (receipt_opening, carrier_opening);
+        }
+        assert_eq!(p.verify(), want, "funding {funding:?} carrier {carrier:?}");
     }
 }
 
@@ -1698,6 +1772,30 @@ fn prepaid_remainders_and_credit() {
             want
         );
     }
+}
+
+#[test]
+fn prepaid_credit_for_a_forced_split() {
+    // The whole order costs more than the greatest payment, so its only legal
+    // fill is one half, and the price of each half rounds up.
+    let t = rebound(PayLockCovenantTerms {
+        price_sat_num: 2_099_300_233_255,
+        price_sat_den: 3,
+        min_lot: 3_001,
+        expected_n_total: 6_002,
+        ..prepaid()
+    });
+    let credits = 4_199_999_999_998_837;
+    assert_eq!(t.price(6_002), u128::from(credits));
+    assert_eq!(2 * t.price(3_001), u128::from(credits) + 1);
+    let fund =
+        |credits| PayLockOrder::verify(&policy(), &order_coin(&t), Some(&vault_coin(&t, credits)));
+    assert_eq!(fund(credits), Err(E::Credit));
+    let lock = fund(credits + 1)
+        .unwrap()
+        .reserve(&reservation(&t, 3_001))
+        .unwrap();
+    assert_eq!(u128::from(lock.credits_left), t.price(3_001));
 }
 
 #[test]

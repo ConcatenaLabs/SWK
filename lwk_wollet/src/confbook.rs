@@ -374,6 +374,14 @@ impl Coin {
         }
     }
 
+    /// Asset generator, which is H_0 when the coin is explicit.
+    fn generator(&self) -> Result<Point> {
+        match &self.commitment {
+            Some(c) => Ok(c.asset),
+            None => asset_generator(self.amount.asset),
+        }
+    }
+
     /// Value commitment, or v*H_0 when the coin is explicit.
     fn value_point(&self) -> Result<Group> {
         match &self.commitment {
@@ -933,6 +941,8 @@ pub fn verify_blind_last_swap(
         return Err(E::Outputs);
     }
     let proof = BurnProof::from_slice(&accept.proof)?;
+    let generators = request.inputs.iter().map(|i| i.input.coin.generator());
+    let generators = generators.collect::<Result<BTreeSet<_>>>()?;
     for (out, plan) in accept.outputs.iter().zip(&request.outputs) {
         if out.coin.amount != plan.amount || out.script != plan.script {
             return Err(E::Outputs);
@@ -954,6 +964,11 @@ pub fn verify_blind_last_swap(
     let receipt = &accept.outputs[request.maker_receive as usize].coin;
     let burn = &accept.outputs[request.burn_vout as usize].coin;
     independent([receipt, burn])?;
+    // A surjection proof needs a generator other than those of the inputs.
+    let mut blinded = accept.outputs.iter().filter_map(|o| o.coin.commitment);
+    if blinded.any(|c| generators.contains(&c.asset)) {
+        return Err(E::Blinder);
+    }
     if total.is_some() {
         return Err(E::Balance);
     }
@@ -1130,10 +1145,15 @@ impl ConfidentialPayLockTerms {
             }
             _ => return Err(E::Outputs),
         };
-        // A surjection proof needs a generator other than the lock's.
-        let fresh = |coin: &Coin| match (coin.commitment, lock.commitment) {
-            (Some(c), Some(l)) => c.check().is_ok() && c.asset != l.asset,
-            _ => false,
+        // A surjection proof needs a generator other than those of the inputs.
+        let generators = [
+            lock.commitment.ok_or(E::Terms)?.asset,
+            asset_generator(credit.amount.asset)?,
+            asset_generator(funding.coin.amount.asset)?,
+        ];
+        let fresh = |coin: &Coin| {
+            coin.commitment
+                .is_some_and(|c| c.check().is_ok() && !generators.contains(&c.asset))
         };
         if receipt.coin.amount != lock.amount
             || !fresh(&receipt.coin)
@@ -1637,7 +1657,16 @@ impl PayLockOrder {
                     return Err(E::TapData);
                 }
                 let credits = coin.held(terms.credit_asset, &vault.script_pubkey()?)?;
-                if u128::from(credits) < terms.price(terms.expected_n_total) {
+                let total = terms.expected_n_total;
+                let mut price = terms.price(total);
+                if price > u128::from(MAX_PAYMENT_SAT) {
+                    // Every legal fill leaves a remainder, and both prices may round up.
+                    let rest = total
+                        .checked_sub(terms.min_lot)
+                        .ok_or(E::Bounds("order below its minimum lot"))?;
+                    price = terms.price(terms.min_lot) + terms.price(rest);
+                }
+                if u128::from(credits) < price {
                     return Err(E::Credit);
                 }
                 credits
