@@ -40,17 +40,26 @@ fn json<T: Serialize>(value: &T) -> Result<String, Error> {
     Ok(serde_json::to_string(value)?)
 }
 
-fn decimal<T: FromStr>(s: &str) -> Result<T, Error> {
+fn decimal<T: FromStr + Display>(s: &str) -> Result<T, Error> {
     let invalid = || {
         Error::Generic(format!(
-            "expected a decimal {} string",
+            "expected a canonical decimal {} string",
             std::any::type_name::<T>()
         ))
     };
-    if s.starts_with('+') {
+    let parsed: T = s.parse().map_err(|_| invalid())?;
+    if parsed.to_string() != s {
         return Err(invalid());
     }
-    s.parse().map_err(|_| invalid())
+    Ok(parsed)
+}
+
+fn strict_bool(s: &str) -> Result<bool, Error> {
+    match s {
+        "true" => Ok(true),
+        "false" => Ok(false),
+        _ => Err(Error::Generic("expected \"true\" or \"false\"".into())),
+    }
 }
 
 fn hex<T: FromHex>(s: &str) -> Result<T, Error> {
@@ -73,7 +82,7 @@ impl<T: Display> Serialize for Decimal<T> {
     }
 }
 
-impl<'de, T: FromStr> Deserialize<'de> for Decimal<T> {
+impl<'de, T: FromStr + Display> Deserialize<'de> for Decimal<T> {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         decimal(&String::deserialize(d)?)
             .map(Self)
@@ -344,7 +353,9 @@ pub fn perp_vault_spend_info(vault_json: &str) -> Result<String, Error> {
 
 /// Check funding and build pledge JSON. Registration JSON contains vault,
 /// btc_outpoint, coin ({value in sats, script_pubkey}), clearing_btc_spk,
-/// h_fund, initial_price and settle_scale.
+/// h_fund, initial_price and settle_scale. All txids and asset IDs are
+/// lowercase hex in wire order (the reverse of display order). Callers must
+/// authenticate chain finality, issuance, receipts and committee state.
 #[wasm_bindgen(js_name = perpRegisterPledge)]
 pub fn perp_register_pledge(registration_json: &str) -> Result<String, Error> {
     #[derive(Deserialize)]
@@ -397,13 +408,15 @@ pub fn perp_decode_pledge(pledge_hex: &str) -> Result<String, Error> {
 }
 
 /// Ordered Bitcoin outputs as JSON, or an empty array for release.
+/// `seize_expired` must be `"true"` or `"false"`.
 #[wasm_bindgen(js_name = perpLiquidationOutputs)]
 pub fn perp_liquidation_outputs(
     pledge_json: &str,
     raw_sat: &str,
-    seize_expired: bool,
+    seize_expired: &str,
 ) -> Result<String, Error> {
-    let outputs = pledge(pledge_json)?.liquidation_outputs(decimal(raw_sat)?, seize_expired)?;
+    let outputs =
+        pledge(pledge_json)?.liquidation_outputs(decimal(raw_sat)?, strict_bool(seize_expired)?)?;
     json(&list::<_, Output>(outputs))
 }
 
@@ -449,26 +462,28 @@ pub fn perp_round_half_away(n: &str, d: &str) -> Result<String, Error> {
 }
 
 /// Signed entry hedge in sats for a signed base quantity and two USD prices.
+/// `decimals` is a canonical decimal string.
 #[wasm_bindgen(js_name = perpBtcHedge)]
-pub fn perp_btc_hedge(q: &str, base: &str, btc: &str, decimals: u8) -> Result<String, Error> {
-    Ok(p::btc_hedge(decimal(q)?, decimal(base)?, decimal(btc)?, decimals)?.to_string())
+pub fn perp_btc_hedge(q: &str, base: &str, btc: &str, decimals: &str) -> Result<String, Error> {
+    Ok(p::btc_hedge(decimal(q)?, decimal(base)?, decimal(btc)?, decimal(decimals)?)?.to_string())
 }
 
 /// Check the exact hedge and half-satoshi quantization bound.
+/// `decimals` is a canonical decimal string.
 #[wasm_bindgen(js_name = perpVerifyBtcPnl)]
 pub fn perp_verify_btc_pnl(
     q: &str,
     hedge: &str,
     base: &str,
     btc: &str,
-    decimals: u8,
+    decimals: &str,
 ) -> Result<(), Error> {
     Ok(p::verify_btc_pnl(
         decimal(q)?,
         decimal(hedge)?,
         decimal(base)?,
         decimal(btc)?,
-        decimals,
+        decimal(decimals)?,
     )?)
 }
 
@@ -563,9 +578,10 @@ fn book(input: &str) -> Result<p::Book<p::Level>, Error> {
 
 /// Match two best-first USD books with bids and asks of {price, quantity}.
 /// Each quote has sats and exact `[numerator, denominator]` pairs for ratio and depth_usd.
+/// `decimals` is a canonical decimal string.
 #[wasm_bindgen(js_name = perpImpliedBook)]
-pub fn perp_implied_book(base_json: &str, btc_json: &str, decimals: u8) -> Result<String, Error> {
-    let quotes = p::implied_book(&book(base_json)?, &book(btc_json)?, decimals)?;
+pub fn perp_implied_book(base_json: &str, btc_json: &str, decimals: &str) -> Result<String, Error> {
+    let quotes = p::implied_book(&book(base_json)?, &book(btc_json)?, decimal(decimals)?)?;
     fn side(quotes: Vec<p::Quote>) -> Vec<Value> {
         quotes
             .into_iter()
@@ -609,16 +625,17 @@ fn portfolio(input: &str) -> Result<p::Portfolio, Error> {
 }
 
 /// Floored USD PnL for JSON {market_id, quantity, entry_price, entry_funding}.
+/// `decimals` is a canonical decimal string.
 #[wasm_bindgen(js_name = perpPositionPnl)]
 pub fn perp_position_pnl(
     position_json: &str,
     mark: &str,
     funding: &str,
-    decimals: u8,
+    decimals: &str,
 ) -> Result<String, Error> {
     let pos: p::Position = parse::<Position>(position_json)?.into();
     Ok(pos
-        .pnl(decimal(mark)?, decimal(funding)?, decimals)?
+        .pnl(decimal(mark)?, decimal(funding)?, decimal(decimals)?)?
         .to_string())
 }
 
@@ -1060,6 +1077,7 @@ pub fn perp_evaluate(risk_json: &str, state_json: &str, kind: &str) -> Result<St
 }
 
 /// Apply an authorized step and check the resulting exposure and margin limits.
+/// Callers must check synthetic cross-pair rules separately via `perpVerifyCross`.
 #[wasm_bindgen(js_name = perpAdmit)]
 pub fn perp_admit(risk_json: &str, state_json: &str, step_json: &str) -> Result<String, Error> {
     let next = parse::<RiskContext>(risk_json)?
@@ -1077,13 +1095,14 @@ pub fn perp_is_liquidatable(risk_json: &str, state_json: &str) -> Result<bool, E
 }
 
 /// Compute "finalize", "liquidation" or "oracle_halt_recover" payouts, sweeps,
-/// receipt and Bitcoin outputs as JSON. Supply expiry from the current receipt.
+/// receipt and Bitcoin outputs as JSON. Supply expiry from the current receipt
+/// as `"true"` or `"false"`.
 #[wasm_bindgen(js_name = perpWaterfall)]
 pub fn perp_waterfall(
     risk_json: &str,
     state_json: &str,
     path: &str,
-    seize_expired: bool,
+    seize_expired: &str,
 ) -> Result<String, Error> {
     let path = match path {
         "finalize" => p::ExitPath::Finalize,
@@ -1094,7 +1113,7 @@ pub fn perp_waterfall(
     let w = parse::<RiskContext>(risk_json)?.borrow().waterfall(
         &portfolio(state_json)?,
         path,
-        seize_expired,
+        strict_bool(seize_expired)?,
     )?;
     json(&Waterfall::from(w))
 }
@@ -1220,16 +1239,17 @@ mod tests {
         assert!(perp_decode_pledge(&format!("{bytes}00")).is_err());
         assert!(perp_decode_pledge("01").is_err());
         assert!(perp_validate_pledge(&pledge.replace("250000", "49999")).is_err());
-        assert!(perp_liquidation_outputs(&pledge, "250001", false).is_err());
+        assert!(perp_liquidation_outputs(&pledge, "250001", "false").is_err());
+        assert!(perp_liquidation_outputs(&pledge, "330", "1").is_err());
         assert_eq!(
-            perp_liquidation_outputs(&pledge, "329", false).unwrap(),
+            perp_liquidation_outputs(&pledge, "329", "false").unwrap(),
             "[]"
         );
         assert_eq!(
-            perp_liquidation_outputs(&pledge, "330", true).unwrap(),
+            perp_liquidation_outputs(&pledge, "330", "true").unwrap(),
             "[]"
         );
-        let dust = value(perp_liquidation_outputs(&pledge, "249671", false));
+        let dust = value(perp_liquidation_outputs(&pledge, "249671", "false"));
         assert_eq!(dust, json!([{"value":"250000","script_pubkey":"51"}]));
     }
 
@@ -1247,7 +1267,7 @@ mod tests {
             }],
             output: p.liquidation_outputs(200000, false).unwrap(),
         };
-        let outputs = perp_liquidation_outputs(&pledge, "200000", false).unwrap();
+        let outputs = perp_liquidation_outputs(&pledge, "200000", "false").unwrap();
         let hash = perp_sha_outputs(&outputs).unwrap();
         assert_eq!(hash, encoded(p::sha_outputs(&tx.output)));
         assert!(perp_sha_outputs(r#"[{"value":100,"script_pubkey":"51"}]"#).is_err());
@@ -1299,7 +1319,11 @@ mod tests {
             i128::MAX.to_string()
         );
         assert!(perp_round_half_away("1", "0").is_err());
-        assert!(perp_btc_hedge("9223372036854775808", "1", "1", 8).is_err());
+        assert!(perp_btc_hedge("9223372036854775808", "1", "1", "8").is_err());
+        assert!(perp_btc_hedge("1", "1", "1", "264").is_err());
+        assert!(perp_btc_hedge("1", "1", "1", "08").is_err());
+        assert!(perp_btc_hedge("1", "1", "1", "8.9").is_err());
+        assert!(perp_btc_hedge("-0", "1", "1", "8").is_err());
         for bad in ["-1", "+1", "18446744073709551616"] {
             assert!(perp_minimum_release_bond(bad, "1", "1").is_err());
         }
@@ -1317,11 +1341,12 @@ mod tests {
     #[test]
     fn half_sat_hedges_and_single_fee() {
         for (q, h) in [("1", "-1"), ("-1", "1")] {
-            assert_eq!(perp_btc_hedge(q, "1", "2", 8).unwrap(), h);
-            perp_verify_btc_pnl(q, h, "1", "2", 8).unwrap();
-            assert!(perp_verify_btc_pnl(q, "0", "1", "2", 8).is_err());
+            assert_eq!(perp_btc_hedge(q, "1", "2", "8").unwrap(), h);
+            perp_verify_btc_pnl(q, h, "1", "2", "8").unwrap();
+            assert!(perp_verify_btc_pnl(q, "0", "1", "2", "8").is_err());
+            assert!(perp_verify_btc_pnl(q, h, "1", "2", "264").is_err());
         }
-        assert_eq!(perp_btc_hedge("1", "1", "3", 8).unwrap(), "0");
+        assert_eq!(perp_btc_hedge("1", "1", "3", "8").unwrap(), "0");
         assert!(perp_cross_entry(&fill(1, "1", "1").to_string(), "3", "maker", "0").is_err());
         let a = fill(1, "100000000", "100000000");
         let b = fill(0, "-50000000", "200000000");
@@ -1343,14 +1368,14 @@ mod tests {
                 .to_string()
         };
         let btc = book("3", "6");
-        let result = value(perp_implied_book(&book("1", "2"), &btc, 8));
+        let result = value(perp_implied_book(&book("1", "2"), &btc, "8"));
         assert_eq!(
             result["bids"][0],
             json!({"ratio":["1","6"],"sats":"16666666","depth_usd":["2","100000000"]})
         );
         assert_eq!(result["asks"][0]["sats"], "66666667");
-        assert!(perp_implied_book(&book("3", "2"), &btc, 8).is_err());
-        assert!(perp_implied_book("{}", &btc, 8).is_err());
+        assert!(perp_implied_book(&book("3", "2"), &btc, "8").is_err());
+        assert!(perp_implied_book("{}", &btc, "8").is_err());
     }
 
     fn state() -> Value {
@@ -1588,8 +1613,8 @@ mod tests {
         let next = perp_admit(&r.to_string(), &state().to_string(), &step).unwrap();
         let mut s: Value = parse(&next).unwrap();
         let pos = s["positions"][0].to_string();
-        assert_eq!(perp_position_pnl(&pos, "1000", "1", 0).unwrap(), "-1");
-        assert!(perp_position_pnl(&pos, "0", "0", 0).is_err());
+        assert_eq!(perp_position_pnl(&pos, "1000", "1", "0").unwrap(), "-1");
+        assert!(perp_position_pnl(&pos, "0", "0", "0").is_err());
         r["markets"][0]["median"]["flags"] = json!(3);
         assert!(perp_admit(&r.to_string(), &state().to_string(), &step).is_err());
         let mark = value(perp_evaluate(&r.to_string(), &next, "mark"));
@@ -1610,8 +1635,8 @@ mod tests {
             "100"
         );
         assert!(!perp_is_liquidatable(&r.to_string(), &s).unwrap());
-        assert!(perp_waterfall(&r.to_string(), &s, "liquidation", false).is_err());
-        let w = value(perp_waterfall(&breach, &s, "liquidation", false));
+        assert!(perp_waterfall(&r.to_string(), &s, "liquidation", "false").is_err());
+        let w = value(perp_waterfall(&breach, &s, "liquidation", "false"));
         assert_conserved(&w, 2000);
         assert_eq!(w["t_out"], "39");
         assert_eq!(w["l_out"], "1959");
@@ -1633,7 +1658,7 @@ mod tests {
         s["release_bond"] = json!("10000000000");
         s["realized_pnl_usd"] = json!("-1150");
         let s = s.to_string();
-        let w = value(perp_waterfall(&r.to_string(), &s, "finalize", false));
+        let w = value(perp_waterfall(&r.to_string(), &s, "finalize", "false"));
         assert_conserved(&w, 10_000_001_000);
         assert_eq!(w["aux"][0]["senior"], "50");
         assert_eq!(w["aux"][0]["trader"], "0");
@@ -1645,13 +1670,14 @@ mod tests {
         assert_eq!(w["btc_outputs"][0]["value"], "1000");
         assert_eq!(w["btc_outputs"][1]["value"], "249000");
         assert_eq!(w["e_rel_out"], "0");
-        for (path, expired) in [("oracle_halt_recover", false), ("finalize", true)] {
+        for (path, expired) in [("oracle_halt_recover", "false"), ("finalize", "true")] {
             let release = value(perp_waterfall(&r.to_string(), &s, path, expired));
             assert_conserved(&release, 10_000_001_000);
             assert_eq!(release["receipt"]["status"], 1);
             assert_eq!(release["e_rel_out"], "10000000000");
             assert_eq!(release["btc_outputs"], json!([]));
         }
-        assert!(perp_waterfall(&r.to_string(), &s, "other", true).is_err());
+        assert!(perp_waterfall(&r.to_string(), &s, "other", "true").is_err());
+        assert!(perp_waterfall(&r.to_string(), &s, "finalize", "").is_err());
     }
 }
