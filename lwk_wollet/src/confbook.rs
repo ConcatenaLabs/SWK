@@ -837,7 +837,8 @@ impl SwapRequest {
             if invalid {
                 return Err(E::Outputs);
             }
-            let balance = balances.entry(p.amount.asset).or_default();
+            // Even an empty output needs an input of its asset for a surjection proof.
+            let balance = balances.get_mut(&p.amount.asset).ok_or(E::Balance)?;
             *balance = balance.checked_sub(p.amount.value).ok_or(E::Balance)?;
         }
         if balances.values().any(|v| *v != 0) {
@@ -1145,8 +1146,11 @@ impl ConfidentialPayLockTerms {
         {
             return Err(E::Credit);
         }
+        // A surjection proof also needs an input of the carrier's asset.
+        let assets = [lock, &credit, &funding.coin].map(|c| c.amount.asset);
         if carrier.coin.amount.supervised
             || carrier.coin.amount.value != 0
+            || !assets.contains(&carrier.coin.amount.asset)
             || !fresh(&carrier.coin)
             || !is_data_free_burn(&carrier.script, &carrier.nonce)
         {
@@ -1540,6 +1544,26 @@ impl PayLockCovenantTerms {
         bound(
             self.expected_n_total >= least,
             "order below its minimum lot",
+        )?;
+        if self.expected_n_total - least >= least {
+            // The minimum lot is a legal fill, and its price was checked.
+            return Ok(());
+        }
+        // Nothing can rest, so the only legal fill is the greatest that fits.
+        let fill = match self.fee_mode {
+            FeeMode::PrepaidCredit => self.expected_n_total,
+            FeeMode::SeqDrip => {
+                // The greatest x with x * (10_000 + b_min) / 10_000 < total + 1.
+                let scaled = (u128::from(self.expected_n_total) + 1) * 10_000 - 1;
+                (scaled / (10_000 + u128::from(self.b_min)))
+                    .try_into()
+                    .map_err(|_| E::Bounds("fill"))?
+            }
+        };
+        self.split(fill)?;
+        bound(
+            self.price(fill) <= u128::from(MAX_PAYMENT_SAT),
+            "price of the maximal fill",
         )
     }
 
@@ -1752,8 +1776,12 @@ pub struct ReservedLock {
 
 impl ReservedLock {
     /// Check that `btc_tip` has reached the reservation height, and that a payment
-    /// confirming within `conf_target` blocks leaves room for cancellation.
+    /// confirming within `conf_target` blocks leaves room for cancellation. The
+    /// target must be at least one block.
     pub fn check_window(&self, btc_tip: u32, conf_target: u32) -> Result<()> {
+        if conf_target == 0 {
+            return Err(E::Bounds("confirmation target"));
+        }
         if self.f_res > btc_tip {
             return Err(E::Bounds("reservation height above the Bitcoin tip"));
         }

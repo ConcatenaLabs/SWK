@@ -665,7 +665,7 @@ fn random_swap_and_hidden_maker_openings() {
 #[test]
 fn hostile_requests() {
     type Change = fn(&mut Quote, &mut SwapRequest);
-    let cases: [(&str, E, Change); 26] = [
+    let cases: [(&str, E, Change); 27] = [
         ("maker index", E::Outputs, |_, r| r.maker_receive = 6),
         ("burn index", E::Outputs, |_, r| r.burn_vout = u32::MAX),
         ("zero notional", E::Quote, |_, r| r.v = 0),
@@ -718,6 +718,9 @@ fn hostile_requests() {
         }),
         ("substitution", E::Balance, |_, r| {
             r.outputs[3].amount.asset = a(1)
+        }),
+        ("carrier of an absent asset", E::Balance, |_, r| {
+            r.outputs[4].amount.asset = a(9)
         }),
         ("overflow", E::Balance, |_, r| {
             let mut i = r.inputs[3];
@@ -1029,7 +1032,7 @@ fn hostile_confidential_terms() {
 #[test]
 fn hostile_ladder_entries() {
     type Change = fn(&mut LadderEntry);
-    let cases: [(&str, E, Change); 42] = [
+    let cases: [(&str, E, Change); 43] = [
         ("sighash", E::Signature, |e| e.sighash = 0x83),
         ("no signature", E::Signature, |e| e.signature.clear()),
         ("sighash byte", E::Signature, |e| e.signature.push(1)),
@@ -1098,6 +1101,9 @@ fn hostile_ladder_entries() {
         ("explicit carrier", E::Carrier, |e| {
             e.outputs[2].coin.commitment = None
         }),
+        ("carrier of an absent asset", E::Carrier, |e| {
+            e.outputs[2].coin = Coin::commit(amount(a(9), 0), &e.carrier_opening).unwrap()
+        }),
         ("carrier generator", E::Carrier, |e| {
             e.carrier_opening = opening(5, 65);
             e.outputs[2].coin = Coin::commit(e.outputs[2].coin.amount, &e.carrier_opening).unwrap()
@@ -1138,6 +1144,13 @@ fn hostile_ladder_entries() {
         let mut p = paylock();
         change(&mut p.claim[0]);
         assert_eq!(p.verify(), Err(want), "{name}");
+    }
+    // The carrier may use the asset of any input.
+    for asset in [a(3), a(4), a(5)] {
+        let mut p = paylock();
+        let e = &mut p.claim[0];
+        e.outputs[2].coin = Coin::commit(amount(asset, 0), &e.carrier_opening).unwrap();
+        assert_eq!(p.verify(), Ok(()));
     }
 }
 
@@ -1576,6 +1589,69 @@ fn inverted_and_impossible_terms() {
 }
 
 #[test]
+fn only_fill_above_all_bitcoin() {
+    // The least lot of 2,000 atoms costs all bitcoin, so no greater fill is legal.
+    let t = PayLockCovenantTerms {
+        price_sat_num: 1_050_000_000_000,
+        price_sat_den: 1,
+        ..drip()
+    };
+    let too_dear = Err(E::Bounds("price of the maximal fill"));
+    for (fee_mode, expected_n_total, want) in [
+        (FeeMode::SeqDrip, 2_001, Ok(())),
+        (FeeMode::SeqDrip, 2_002, too_dear),
+        (FeeMode::SeqDrip, 4_001, too_dear),
+        (FeeMode::SeqDrip, 4_002, Ok(())),
+        (FeeMode::PrepaidCredit, 2_000, Ok(())),
+        (FeeMode::PrepaidCredit, 2_001, too_dear),
+        (FeeMode::PrepaidCredit, 3_999, too_dear),
+        (FeeMode::PrepaidCredit, 4_000, Ok(())),
+    ] {
+        let t = rebound(PayLockCovenantTerms {
+            fee_mode,
+            expected_n_total,
+            ..t
+        });
+        assert_eq!(t.validate(), want, "{fee_mode:?} {expected_n_total}");
+    }
+
+    // Small orders are valid exactly when some fill is legal and payable.
+    for (b_min, min_lot) in [(0, 2), (5_000, 2), (9_999, 2), (3_333, 4)] {
+        for fee_mode in [FeeMode::SeqDrip, FeeMode::PrepaidCredit] {
+            for extra in [0, 1] {
+                let t = PayLockCovenantTerms {
+                    fee_mode,
+                    b_min,
+                    min_lot,
+                    price_sat_num: MAX_PAYMENT_SAT / (min_lot + extra),
+                    ..t
+                };
+                for expected_n_total in t.gross(min_lot).unwrap()..20 {
+                    let t = rebound(PayLockCovenantTerms {
+                        expected_n_total,
+                        ..t
+                    });
+                    let fillable = (min_lot..=expected_n_total)
+                        .any(|f| t.split(f).is_ok() && t.price(f) <= MAX_PAYMENT_SAT.into());
+                    assert_eq!(t.validate().is_ok(), fillable, "{t:?}");
+                }
+            }
+        }
+    }
+
+    // The program overflows when it checks that no greater fill fits.
+    let wide = PayLockCovenantTerms {
+        b_min: 9_999,
+        min_lot: 1 << 63,
+        price_sat_num: 1,
+        price_sat_den: 1 << 20,
+        expected_n_total: u64::MAX,
+        ..t
+    };
+    assert_eq!(wide.validate(), Err(E::Bounds("amount with commission")));
+}
+
+#[test]
 fn prepaid_remainders_and_credit() {
     let t = prepaid();
     let order = verify(&t).unwrap();
@@ -1764,9 +1840,12 @@ fn prices_and_heights() {
     for (tip, target, want) in [
         (900_000, 3, Ok(())),
         (900_007, 3, Ok(())),
-        (900_010, 0, Ok(())),
+        (900_009, 1, Ok(())),
         (900_008, 3, Err(E::Expired)),
-        (900_012, 0, Err(E::Expired)),
+        (900_010, 1, Err(E::Expired)),
+        // Cancellation is already due, and no payment confirms in zero blocks.
+        (900_010, 0, Err(E::Bounds("confirmation target"))),
+        (900_000, 0, Err(E::Bounds("confirmation target"))),
         (900_300, 1, Err(E::Expired)),
         (u32::MAX, u32::MAX, Err(E::Expired)),
         (
