@@ -32,11 +32,11 @@ impl From<p::PerpError> for Error {
     }
 }
 
-fn parse<T: DeserializeOwned>(input: &str) -> Result<T, Error> {
+pub(crate) fn parse<T: DeserializeOwned>(input: &str) -> Result<T, Error> {
     Ok(serde_json::from_str(input)?)
 }
 
-fn json<T: Serialize>(value: &T) -> Result<String, Error> {
+pub(crate) fn json<T: Serialize>(value: &T) -> Result<String, Error> {
     Ok(serde_json::to_string(value)?)
 }
 
@@ -69,12 +69,12 @@ fn hex<T: FromHex>(s: &str) -> Result<T, Error> {
     T::from_hex(s).map_err(|e| Error::Generic(format!("invalid hex: {e}")))
 }
 
-fn encoded(bytes: impl AsRef<[u8]>) -> String {
+pub(crate) fn encoded(bytes: impl AsRef<[u8]>) -> String {
     bytes.as_ref().to_lower_hex_string()
 }
 
 // Keep the JSON representation explicit even inside arrays and optional fields.
-struct Decimal<T>(T);
+pub(crate) struct Decimal<T>(pub(crate) T);
 
 impl<T: Display> Serialize for Decimal<T> {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
@@ -90,7 +90,7 @@ impl<'de, T: FromStr + Display> Deserialize<'de> for Decimal<T> {
     }
 }
 
-struct Hex<T>(T);
+pub(crate) struct Hex<T>(pub(crate) T);
 
 impl<T: AsRef<[u8]>> Serialize for Hex<T> {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
@@ -106,11 +106,11 @@ impl<'de, T: FromHex> Deserialize<'de> for Hex<T> {
     }
 }
 
-type Bytes32 = Hex<[u8; 32]>;
+pub(crate) type Bytes32 = Hex<[u8; 32]>;
 
 // The same field mapping in both directions keeps decoded values usable as
 // inputs. Collections convert their elements, preserving protocol order.
-fn list<A: Into<B>, B>(items: Vec<A>) -> Vec<B> {
+pub(crate) fn list<A: Into<B>, B>(items: Vec<A>) -> Vec<B> {
     items.into_iter().map(Into::into).collect()
 }
 
@@ -166,12 +166,13 @@ macro_rules! wire {
     (@field $v:ident.$f:ident $convert:ident) => { $convert($v.$f) };
     (@field $v:ident.$f:ident) => { $v.$f.into() };
 }
+pub(crate) use wire;
 
 // Bitcoin collateral
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct OutPoint {
+pub(crate) struct OutPoint {
     txid: Bytes32,
     vout: u32,
 }

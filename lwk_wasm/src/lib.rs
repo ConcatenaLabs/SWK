@@ -16,6 +16,7 @@ mod blockdata;
 mod boltz;
 mod btc_wallet;
 mod coinjoin;
+mod confbook;
 mod contract;
 mod contract_engine;
 #[cfg(feature = "simplicity")]
@@ -123,6 +124,7 @@ pub use blockdata::wallet_tx_out::{OptionWalletTxOut, WalletTxOut};
 pub use boltz::LightningPayment;
 pub use boltz::{BoltzSession, BoltzSessionBuilder, Invoice};
 pub use btc_wallet::{BtcPrepared, BtcScan, BtcWallet};
+pub use confbook::*;
 pub use contract::Contract;
 pub use contract_engine::{ContractApproval, ContractInstance, ContractSpend, ContractTemplate};
 #[cfg(feature = "simplicity")]
