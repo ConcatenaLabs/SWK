@@ -12,11 +12,13 @@
 //! paylock activation
 //! paylock terms      --asset A --atoms N --price SAT --buyer X --seller X --receive-key K [--floor F] [--deadline D] [--margin 6]
 //!                    [--fee-pot-asset A --fee-pot-atoms N]
+//! paylock check-funding --txid T,... [--asset A]
 //! paylock check-lock --terms T --lock TXID:VOUT [--fee-coin TXID:VOUT,...]
 //! paylock sign-claim --terms T --lock TXID:VOUT --key-file F --to SPK --fee N [--top-fee N|auto|none] [--value N]
 //!                    [--fee-pot | --fee-coin TXID:VOUT [--change SPK] [--wallet-signed HEX,...]]
 //! paylock complete   --terms T --lock TXID:VOUT --claim HEX --payment TXID [--send]
-//! paylock cancel     --payment-hex HEX --values V,V --to SPK [--fee SAT]
+//! paylock check-payment --terms T --payment-hex HEX
+//! paylock cancel     --payment-hex HEX --values V,V --to SPK --deadline D [--fee SAT]
 //! paylock sign-refund --terms T --lock TXID:VOUT --key-file F --to SPK --fee N [--send] [--despite-payment]
 //!                    [--fee-pot | --fee-coin TXID:VOUT [--change SPK] [--wallet-signed HEX]]
 //! paylock serve      --data DIR --listen HOST:PORT [--interval SECS] [--token-file F] [--max-jobs N]
@@ -26,7 +28,7 @@
 //!
 //! `T` is a terms file, or the terms' JSON itself.
 //!
-//! `terms` builds a payment lock only when the node reports both rules it needs active
+//! `terms` builds a payment lock only when the node reports the rule it needs active
 //! for its next block; otherwise it answers `"payment_lock": false` and no lock, and the
 //! product keeps today's swap. A claim pays its fee in an asset block producers accept:
 //! the locked asset, the terms' fee pot, or a coin of the buyer's own (`--fee-coin`).
@@ -34,6 +36,13 @@
 //! fee in an asset the node does not accept. With `--fee-coin`, `sign-claim` first answers
 //! the unsigned `templates`; the buyer's wallet signs the coin's input of each, and the
 //! same command with `--wallet-signed` adds the claim's own signature.
+//!
+//! `check-funding` says, for each transaction a seller's coins come from, whether a buyer
+//! would refuse a lock funded from it. A seller runs it before it locks.
+//!
+//! `check-payment` says whether the buyer's signed payment meets the terms: it pays the
+//! price, a proof can carry it, and its `nLockTime` is at least the floor `F`. A wallet
+//! broadcasts no payment it refuses.
 //!
 //! `serve` takes a claim as final only when the node reports it proved (`posfinal`).
 //! `--allow-unreported-finality` is for a chain below the height its finality proofs start
@@ -44,13 +53,12 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use lwk_paylock::{
-    activation, checklock_reasons, complete_claim, fee_routes, outpoint, service, BtcChain,
-    Completion, Error, Rpc, SeqChain, TxStatus,
+    activation, complete_claim, lock_report, outpoint, service, BtcChain, Completion, Error, Rpc,
+    SeqChain,
 };
 use lwk_wollet::bitcoin;
 use lwk_wollet::btc::paylock::{
-    self, check_lock, fee_of, fee_pot_vout, hex_decode, hex_encode, FeePlan, FeePot, FeeSource,
-    LockFacts, PayLockTerms,
+    self, fee_of, fee_pot_vout, hex_decode, hex_encode, FeePlan, FeePot, FeeSource, PayLockTerms,
 };
 use lwk_wollet::elements::encode::{deserialize, serialize};
 use lwk_wollet::elements::secp256k1_zkp::{SecretKey, XOnlyPublicKey};
@@ -240,32 +248,26 @@ fn btc_network(btc: &BtcChain) -> bitcoin::Network {
 fn run(cmd: &str, a: &Args) -> Result<Value, Error> {
     match cmd {
         "activation" => {
-            let act = activation(&seq()?)?;
-            Ok(json!({
-                "payment_lock": act.payment_lock(),
-                "btc_payment": act.btc_payment,
-                "lost_blocks": act.lost_blocks,
-                "window": act.window,
-            }))
+            let active = activation(&seq()?)?;
+            Ok(json!({"payment_lock": active, "btc_payment": active}))
         }
         "terms" => {
-            // Activation first: before these rules apply to the next block, the opcodes are
+            // Activation first: before the rule applies to the next block, the opcodes are
             // OP_SUCCESS and the lock would be anyone's. No lock and no receiving address
             // is built then; the product keeps today's swap.
             let seq = seq()?;
-            let act = activation(&seq)?;
-            if !act.payment_lock() {
+            if !activation(&seq)? {
                 return Ok(json!({
                     "payment_lock": false,
                     "use": "today's swap",
-                    "reason": "this node does not put its next block under both rules the payment lock needs",
-                    "activation": {"btc_payment": act.btc_payment, "lost_blocks": act.lost_blocks, "window": act.window},
+                    "reason": "this node does not put its next block under the rule the payment lock needs",
+                    "activation": {"btc_payment": false},
                 }));
             }
             let btc = btc()?;
             let floor = match a.get("floor") {
                 Some(f) => f.parse().map_err(|_| Error("--floor".into()))?,
-                None => seq.tip_anchor()?,
+                None => paylock::floor_for(seq.tip_anchor()?),
             };
             let deadline = match a.get("deadline") {
                 Some(d) => d.parse().map_err(|_| Error("--deadline".into()))?,
@@ -326,51 +328,29 @@ fn run(cmd: &str, a: &Args) -> Result<Value, Error> {
             }
             Ok(out)
         }
-        "check-lock" => {
-            let t = terms_of(a)?;
-            let lock = outpoint(arg(a, "lock")?)?;
+        "check-funding" => {
             let (seq, btc) = (seq()?, btc()?);
-            let mut reasons = vec![];
-            let mut routes: Vec<Value> = vec![];
-            if !activation(&seq)?.payment_lock() {
-                reasons.push(
-                    "this node does not put its next block under the payment lock's rules"
-                        .to_string(),
-                );
-            }
-            match seq.tx(&lock.txid)? {
-                Some((tx, TxStatus::Mined(h))) => {
-                    let facts = LockFacts {
-                        lock_tx: &tx,
-                        vout: lock.vout,
-                        lock_anchor: seq.at(h)?.anchor_height,
-                        btc_tip: btc.tip()?,
-                    };
-                    reasons.extend(check_lock(&t, &facts));
-                    let (node_payable, node) = seq.checklock(&lock.txid)?;
-                    reasons.extend(checklock_reasons(node_payable, node));
-                    // The claim must be able to pay its fee in an asset producers accept,
-                    // or it is never mined and the seller refunds (section 8.1).
-                    let coins = coins_of(a)?;
-                    let r = fee_routes(&seq, &t, &tx, lock.vout, &coins);
-                    if !r.iter().any(|r| r.usable) {
-                        reasons.push(format!(
-                            "the claim cannot pay its fee in an asset block producers accept ({}); \
-                             it would never be mined and the seller would refund. Pay only with a fee \
-                             pot in the lock or a coin of your own in an accepted asset (--fee-coin)",
-                            r.iter()
-                                .filter_map(|r| r.why_not.clone())
-                                .collect::<Vec<_>>()
-                                .join("; ")
-                        ));
-                    }
-                    routes = r.iter().map(|r| r.to_json()).collect();
-                }
-                _ => reasons.push(
-                    "the lock is not in a block of the active chain: wait until it is mined".into(),
-                ),
-            }
-            Ok(json!({"payable": reasons.is_empty(), "reasons": reasons, "fee_routes": routes}))
+            let txids = arg(a, "txid")?
+                .split(',')
+                .map(|t| t.trim().parse())
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| Error(format!("--txid: {e}")))?;
+            let asset = a
+                .get("asset")
+                .map(|x| x.parse().map_err(|e| Error(format!("--asset: {e}"))))
+                .transpose()?;
+            let refused = seq.funding_reasons(&btc, &txids, asset.as_ref())?;
+            Ok(json!({"ok": refused.is_empty(), "refused": refused}))
+        }
+        "check-lock" => {
+            let (seq, btc) = (seq()?, btc()?);
+            lock_report(
+                &seq,
+                &btc,
+                &terms_of(a)?,
+                &outpoint(arg(a, "lock")?)?,
+                &coins_of(a)?,
+            )
         }
         "sign-claim" => {
             let t = terms_of(a)?;
@@ -545,6 +525,11 @@ fn run(cmd: &str, a: &Args) -> Result<Value, Error> {
                 Completion::Never(w) => Ok(json!({"state": "never", "reason": w})),
             }
         }
+        "check-payment" => {
+            let checked =
+                paylock::check_swap_payment(&terms_of(a)?, &hex_decode(arg(a, "payment-hex")?)?);
+            Ok(json!({"ok": checked.is_ok(), "reason": checked.err().map(|e| e.to_string())}))
+        }
         "cancel" => {
             let values = arg(a, "values")?
                 .split(',')
@@ -562,7 +547,9 @@ fn run(cmd: &str, a: &Args) -> Result<Value, Error> {
                 Some(_) => num(a, "fee")?,
                 None => floor,
             };
-            let tx = paylock::cancel_template(&pay, &values, to, fee)?;
+            let deadline =
+                u32::try_from(num(a, "deadline")?).map_err(|_| Error("--deadline".into()))?;
+            let tx = paylock::cancel_template(&pay, &values, to, fee, deadline)?;
             Ok(json!({
                 "hex": hex_encode(&bitcoin::consensus::encode::serialize(&tx)),
                 "txid": tx.compute_txid().to_string(),
@@ -692,6 +679,10 @@ fn run(cmd: &str, a: &Args) -> Result<Value, Error> {
                 service::Clients {
                     seq: seq_with(t)?,
                     btc: BtcChain {
+                        rpc: rpc_with("BTC", t)?,
+                    },
+                    seq_refunds: seq_with(t)?,
+                    btc_refunds: BtcChain {
                         rpc: rpc_with("BTC", t)?,
                     },
                     seq_cancels: seq_with(tc)?,

@@ -423,7 +423,7 @@ class PayLockRegtest(LostSwapTest):
             fee = int(f["fee"] * COIN) * 3 + 1000
             to = b.getaddressinfo(b.getnewaddress())["scriptPubKey"]
             c = self.pl("cancel", "--payment-hex", s["pay_hex"], "--values", ",".join(map(str, values)),
-                        "--to", to, "--fee", fee)
+                        "--to", to, "--fee", fee, "--deadline", s["terms"]["deadline"])
             s["cancel_hex"] = b.signrawtransactionwithwallet(c["hex"])["hex"]
             s["cancel_id"] = c["txid"]
 
@@ -569,11 +569,23 @@ class PayLockRegtest(LostSwapTest):
         self.buyer_sign(s)
         self.make_payment(s)
         self.hand_over(s)
+        # Checked at hand-over, by its signatures: Bitcoin itself does not judge it yet.
+        j = self.job(s)
+        assert_equal((j["cancels"], j["pending_cancels"]), (1, 0))
         self.send_pay(s)
         D = s["terms"]["deadline"]
+        # Whoever holds the cancel, Bitcoin takes it from no one before D - 2.
+        def early():
+            try:
+                return b.sendrawtransaction(s["cancel_hex"], 0)
+            except JSONRPCException as e:
+                return e.error["message"]
+        assert_equal(early(), "non-final")
         # Blocks without the payment, up to three before D: no cancel yet.
         self.empty_btc_blocks(D - 3 - b.getblockcount())
         time.sleep(2)
+        assert_equal(early(), "non-final")
+        self.record("late", "the cancel sent by anyone at tip D - 3", "non-final: Bitcoin refuses it")
         assert self.job(s)["state"] == "waiting", self.job(s)
         assert s["pay"] in b.getrawmempool()
         self.empty_btc_blocks(1)
@@ -1168,11 +1180,12 @@ class PayLockRegtest(LostSwapTest):
         pay_fee = sum(values) - sum(int(Decimal(str(o["value"])) * COIN) for o in d["vout"])
         to = self.bbuyer.getaddressinfo(self.bbuyer.getnewaddress())["scriptPubKey"]
         r = self.pl("cancel", "--payment-hex", s["pay_hex"], "--values", ",".join(map(str, values)), "--to", to,
-                    "--fee", pay_fee + 1, ok=False)
+                    "--fee", pay_fee + 1, "--deadline", s["terms"]["deadline"], ok=False)
         assert "at least" in r.get("error", ""), r
         self.record(c, "cancel at the payment's fee + 1 (%d sat)" % (pay_fee + 1), r["error"])
-        # At the floor it replaces the payment.
-        f = self.pl("cancel", "--payment-hex", s["pay_hex"], "--values", ",".join(map(str, values)), "--to", to)
+        # At the floor it replaces the payment (locked at the tip here, to be judged now).
+        f = self.pl("cancel", "--payment-hex", s["pay_hex"], "--values", ",".join(map(str, values)), "--to", to,
+                    "--deadline", b.getblockcount() + 2)
         self.send_pay(s)
         t = b.testmempoolaccept([self.bbuyer.signrawtransactionwithwallet(f["hex"])["hex"]])[0]
         assert t["allowed"], t

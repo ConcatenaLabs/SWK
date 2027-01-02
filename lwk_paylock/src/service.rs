@@ -106,6 +106,7 @@ use lwk_wollet::elements::hashes::{sha256, Hash};
 use lwk_wollet::elements::{AssetId, OutPoint, Transaction};
 use serde_json::{json, Value};
 
+use crate::refunds::{self, Refunds, Sale};
 pub use crate::CANCEL_KEEP_BLOCKS;
 use crate::{
     http, outpoint, prove_claim, proven_payment, refused_for_weight, script_key, Accept, Advance,
@@ -182,7 +183,7 @@ pub struct Cancel {
     /// Its fee in satoshis, as the daemon reported it (0 while it cannot be checked).
     pub fee: u64,
     /// Whether the daemon vouched for this very copy, witness included: it accepted it,
-    /// or holds it in its mempool. A cancel already mined is kept unvouched: the daemon
+    /// or holds it in its mempool; or, before its lock time, its signatures were checked here. A cancel already mined is kept unvouched: the daemon
     /// answers for its id, not its witness.
     pub vouched: bool,
     /// For a cancel not checked yet, the client that handed it over.
@@ -614,6 +615,8 @@ pub struct Limits {
     /// none); intake refuses it more, but never a job whose payment the Bitcoin daemon
     /// vouches for. 0: no limit.
     pub jobs_per_client: usize,
+    /// Refunds of open sales kept at once ([`crate::refunds`]).
+    pub max_refunds: usize,
 }
 
 impl Default for Limits {
@@ -632,6 +635,7 @@ impl Default for Limits {
             watch_every: Duration::from_secs(30),
             archive_days: 30,
             jobs_per_client: 50,
+            max_refunds: 10_000,
         }
     }
 }
@@ -910,7 +914,7 @@ fn payment_key(p: &Payment) -> String {
     }
 }
 
-fn now_secs() -> u64 {
+pub(crate) fn now_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -1469,7 +1473,14 @@ pub struct Intake {
     /// The Bitcoin daemon.
     pub btc: BtcChain,
     genesis: Mutex<Option<lwk_wollet::elements::BlockHash>>,
+    checks: std::sync::atomic::AtomicUsize,
 }
+
+/// How many `/check-lock` and `/check-funding` requests are worked at once: each may read
+/// up to [`crate::LOCK_ANCESTRY_BUDGET`] transactions.
+const MAX_CHECKS: usize = 4;
+/// The most transactions one `/check-funding` names.
+const MAX_FUNDING: usize = 50;
 
 impl Intake {
     /// Intake over these clients.
@@ -1478,6 +1489,7 @@ impl Intake {
             seq,
             btc,
             genesis: Mutex::new(None),
+            checks: Default::default(),
         }
     }
 
@@ -1539,7 +1551,8 @@ pub enum CancelCheck {
     /// The daemon pools the same transaction with another witness: keep the daemon's copy.
     PooledCopy,
     /// The daemon does not know the coins it spends (the payment's parent is not
-    /// broadcast yet, say): it cannot say. Kept, and checked again until it can. A
+    /// broadcast yet, say), or the cancel's lock time is ahead and its scripts are not of
+    /// the kinds checked here: it cannot say. Kept, and checked again until it can. A
     /// missing coin is never read as a confirmed spend.
     Unknown(String),
     /// Refused: its signatures fail, or the daemon will not take it as it stands.
@@ -1572,11 +1585,50 @@ pub fn judge_cancel(a: &Accept) -> CancelCheck {
         Accept::Refused(r) if Accept::scripts_fail(r) => {
             CancelCheck::Invalid(format!("the cancel's signatures do not verify: {r}"))
         }
-        Accept::Refused(r) if Accept::coins_missing(r) => CancelCheck::Unknown(r.clone()),
+        Accept::Refused(r) if Accept::coins_missing(r) || Accept::not_final(r) => {
+            CancelCheck::Unknown(r.clone())
+        }
         Accept::Refused(r) => CancelCheck::Invalid(format!(
             "the Bitcoin daemon does not accept the cancel: {r}; a cancel must be valid as it stands and pay enough to replace the payment"
         )),
     }
+}
+
+/// [`judge_cancel`] of the daemon's answer on `cancel`, a spend of the coins of the payment
+/// `payment_hex`. The daemon does not look at a cancel until its lock time, two blocks
+/// before `deadline`: until then its signatures and fee are checked here
+/// ([`paylock::check_early_cancel`]), over the outputs the daemon says it spends. What
+/// cannot be told yet is [`CancelCheck::Unknown`], and is asked again until it can.
+fn check_cancel(
+    btc: &BtcChain,
+    cancel: &str,
+    payment_hex: &str,
+    deadline: u32,
+) -> Result<(CancelCheck, Accept), Error> {
+    let a = btc.test_accept(cancel)?;
+    let r = match &a {
+        Accept::Refused(r) if Accept::not_final(r) => r.clone(),
+        _ => return Ok((judge_cancel(&a), a)),
+    };
+    let tx = btc_tx(cancel, "cancel")?;
+    let unknown = |a| Ok((CancelCheck::Unknown(r), a));
+    if payment_hex.is_empty() {
+        return unknown(a);
+    }
+    let payment = btc_tx(payment_hex, "signed payment")?;
+    let Some(outs) = btc.prevouts(&tx)? else {
+        return unknown(a);
+    };
+    let checked = match paylock::check_early_cancel(&tx, &outs, &payment, deadline) {
+        Ok(Some(fee)) => CancelCheck::Valid {
+            fee: Some(fee),
+            vouched: true,
+            note: None,
+        },
+        Ok(None) => return unknown(a),
+        Err(e) => CancelCheck::Invalid(e.to_string()),
+    };
+    Ok((checked, a))
 }
 
 /// What the Bitcoin daemon's answer on a signed payment (`testmempoolaccept`) makes of it.
@@ -1647,18 +1699,43 @@ fn check_lock_for_intake(seq: &SeqChain, job: &Job) -> Result<(), Refused> {
     )))
 }
 
+/// Why this service does not send a payment itself, if it does not: Bitcoin's next block is
+/// not in the lock's heights, or the payment is of a size no proof can carry. Mined so, it
+/// would pay for nothing. One already sent or mined by somebody else is followed as it is.
+fn in_time(btc: &BtcChain, terms: &PayLockTerms, hex: &str) -> Result<Option<String>, Error> {
+    let tip = btc.tip()?;
+    if tip < terms.floor || tip >= terms.deadline {
+        return Ok(Some(format!(
+            "Bitcoin's next block ({}) is outside the lock's heights, {} to {}",
+            tip + 1,
+            terms.floor + 1,
+            terms.deadline
+        )));
+    }
+    let n = btc_tx(hex, "signed payment")?.base_size();
+    Ok((n == 64 || n > paylock::MAX_PAYMENT_BYTES)
+        .then(|| format!("a proof cannot carry a payment of {n} bytes")))
+}
+
 /// Has the Bitcoin daemon judge a payment handed over, and vouch for it if it can: one
 /// it accepts now is broadcast (as the buyer is about to), so a payment the service holds
 /// as vouched for is one Bitcoin pools or has mined. One whose coins the daemon does not
 /// know yet stays unvouched; one whose signatures fail is refused.
-fn vouch(btc: &BtcChain, p: &mut Payment, notes: &mut Vec<String>) -> Result<(), Refused> {
+fn vouch(
+    btc: &BtcChain,
+    terms: &PayLockTerms,
+    p: &mut Payment,
+    notes: &mut Vec<String>,
+) -> Result<(), Refused> {
     let down = Refused::Unavailable;
     let a = btc.test_accept(&p.hex).map_err(down)?;
     let now = matches!(a, Accept::Allowed { .. });
     match judge_payment(&a) {
         // Pooled under this witness, or mined.
         PaymentCheck::Vouched if !now => p.vouched = true,
-        PaymentCheck::Vouched => match btc.send_raw(&p.hex) {
+        PaymentCheck::Vouched => match in_time(btc, terms, &p.hex).map_err(down)? {
+            Some(why) => notes.push(format!("the payment {} is not broadcast: {why}", p.txid)),
+            None => match btc.send_raw(&p.hex) {
             Ok(_) => {
                 p.vouched = true;
                 notes.push(format!("the payment {} is broadcast", p.txid));
@@ -1668,6 +1745,7 @@ fn vouch(btc: &BtcChain, p: &mut Payment, notes: &mut Vec<String>) -> Result<(),
                 "the payment {} is kept unvouched: the Bitcoin daemon does not take it now ({e})",
                 p.txid
             )),
+            },
         },
         PaymentCheck::PooledCopy => {
             if let Some(h) = btc.mempool_tx(&p.txid).map_err(down)? {
@@ -1760,7 +1838,7 @@ pub fn check_intake(
     let client = job.client.clone();
     for p in job.payments.iter_mut() {
         p.by = client.clone();
-        vouch(&intake.btc, p, &mut notes)?;
+        vouch(&intake.btc, &job.terms, p, &mut notes)?;
     }
     if job.payments.is_empty() {
         if let Some(h) = job.hint.clone() {
@@ -1806,7 +1884,12 @@ pub fn check_intake(
                 "the cancel is the payment itself".into(),
             )));
         }
-        match judge_cancel(&intake.btc.test_accept(&c.hex).map_err(down)?) {
+        let deadline = job.terms.deadline;
+        let payment = job.payment_for(&spent).expect("placed").hex.clone();
+        match check_cancel(&intake.btc, &c.hex, &payment, deadline)
+            .map_err(down)?
+            .0
+        {
             CancelCheck::Valid { fee, vouched, note } => {
                 c.vouched = vouched;
                 c.fee = match fee {
@@ -1836,7 +1919,7 @@ pub fn check_intake(
             }
             CancelCheck::Unknown(r) => {
                 notes.push(format!(
-                    "the cancel {} is kept unchecked: the Bitcoin daemon does not know the coins it spends yet ({r}); it is checked again until it does, and sent two blocks before the deadline",
+                    "the cancel {} is kept unchecked: the Bitcoin daemon cannot say yet ({r}); it is checked again until it does, and sent two blocks before the deadline",
                     c.txid
                 ));
                 c.by = client.clone();
@@ -1891,7 +1974,7 @@ fn recheck_payments(btc: &BtcChain, job: &mut Job) -> Result<(), Error> {
         match judge_payment(&a) {
             PaymentCheck::Vouched => {
                 if !matches!(a, Accept::Allowed { .. })
-                    || btc.send_raw(&p.hex).is_ok()
+                    || (in_time(btc, &terms, &p.hex)?.is_none() && btc.send_raw(&p.hex).is_ok())
                     || btc.pooled(&p.txid)?
                 {
                     p.vouched = true;
@@ -1916,8 +1999,8 @@ fn recheck_payments(btc: &BtcChain, job: &mut Job) -> Result<(), Error> {
             continue;
         }
         for c in p.pending.clone() {
-            let a = btc.test_accept(&c.hex)?;
-            match judge_cancel(&a) {
+            let (check, a) = check_cancel(btc, &c.hex, &p.hex, terms.deadline)?;
+            match check {
                 CancelCheck::Valid { fee, vouched, .. } => {
                     let fee = match fee {
                         Some(f) => f,
@@ -1940,7 +2023,7 @@ fn recheck_payments(btc: &BtcChain, job: &mut Job) -> Result<(), Error> {
                         p.keep_cancel(k);
                     }
                 }
-                CancelCheck::Invalid(m) if matches!(&a, Accept::Refused(r) if Accept::scripts_fail(r)) =>
+                CancelCheck::Invalid(m) if matches!(&a, Accept::Refused(r) if Accept::scripts_fail(r) || Accept::not_final(r)) =>
                 {
                     p.pending.retain(|x| x.wtxid != c.wtxid);
                     note = Some(format!("an unchecked cancel was dropped: {m}"));
@@ -3739,6 +3822,108 @@ fn authorized(req: &http::Request, access: &Access) -> bool {
         .unwrap_or(false)
 }
 
+/// Runs one read-only check for a wallet without nodes, [`MAX_CHECKS`] at a time.
+fn check(intake: &Intake, body: &[u8], f: fn(&Intake, &Value) -> http::Answer) -> http::Answer {
+    use std::sync::atomic::Ordering::SeqCst;
+    let v: Value = match serde_json::from_slice(body) {
+        Ok(v) => v,
+        Err(e) => return (400, json!({"error": e.to_string()})),
+    };
+    struct Slot<'a>(&'a std::sync::atomic::AtomicUsize);
+    impl Drop for Slot<'_> {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, SeqCst);
+        }
+    }
+    let busy = intake.checks.fetch_add(1, SeqCst) >= MAX_CHECKS;
+    let _slot = Slot(&intake.checks);
+    if busy {
+        return (503, json!({"error": "the service is busy: try again"}));
+    }
+    f(intake, &v)
+}
+
+fn unanswered(e: Error) -> http::Answer {
+    let m = format!("a chain did not answer, try again: {}", e.0);
+    (503, json!({ "error": m }))
+}
+
+/// `POST /check-lock` `{terms, lock}`: [`crate::lock_report`].
+fn check_lock_route(intake: &Intake, v: &Value) -> http::Answer {
+    let terms = PayLockTerms::from_json(&v["terms"]).map_err(Error::from);
+    let lock = crate::outpoint(v["lock"].as_str().unwrap_or_default());
+    match (terms, lock) {
+        (Ok(t), Ok(l)) => match crate::lock_report(&intake.seq, &intake.btc, &t, &l, &[]) {
+            Ok(r) => (200, r),
+            Err(e) => unanswered(e),
+        },
+        (Err(e), _) | (_, Err(e)) => (400, json!({"error": e.0})),
+    }
+}
+
+/// `POST /check-funding` `{txids}`: the transactions a buyer would refuse a lock funded
+/// from, and why ([`SeqChain::funding_reason`]). A seller runs it before it locks.
+fn check_funding_route(intake: &Intake, v: &Value) -> http::Answer {
+    let ids: Vec<&str> = v["txids"]
+        .as_array()
+        .map(|a| a.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    if ids.is_empty() || ids.len() > MAX_FUNDING {
+        let m = format!("txids names 1 to {MAX_FUNDING} transactions");
+        return (400, json!({ "error": m }));
+    }
+    let Ok(txids) = ids.iter().map(|t| t.parse()).collect::<Result<Vec<_>, _>>() else {
+        return (400, json!({"error": "txids holds transaction ids"}));
+    };
+    let asset = match v["asset"].as_str().map(str::parse).transpose() {
+        Ok(a) => a,
+        Err(_) => return (400, json!({"error": "asset is an asset id"})),
+    };
+    match intake
+        .seq
+        .funding_reasons(&intake.btc, &txids, asset.as_ref())
+    {
+        Ok(refused) => (200, json!({"ok": refused.is_empty(), "refused": refused})),
+        Err(e) => unanswered(e),
+    }
+}
+
+/// What the chains say against a sale handed over, before its lock is sent: a deadline
+/// farther than any buyer accepts, refunds that could not be mined for the asset of their
+/// fee, or a lock that moves an asset another issuer can freeze, which a buyer refuses.
+pub fn check_sale(intake: &Intake, s: &Sale, v: &Value) -> Result<(), Refused> {
+    let (down, bad) = (Refused::Unavailable, |m: String| {
+        Err(Refused::Bad(Error(m)))
+    });
+    let tip = intake.btc.tip().map_err(down)?;
+    if s.terms.deadline > tip.saturating_add(paylock::MAX_DEADLINE_AHEAD) {
+        return bad(format!(
+            "the deadline (Bitcoin block {}) is more than {} blocks above Bitcoin's tip {tip}",
+            s.terms.deadline,
+            paylock::MAX_DEADLINE_AHEAD
+        ));
+    }
+    let mut accepted = false;
+    for a in s.refunds.iter().filter_map(paylock::fee_of).map(|f| f.0) {
+        accepted = accepted || intake.seq.fee_asset_accepted(&a).map_err(down)?;
+    }
+    if !accepted {
+        return bad("the refunds pay their fee in an asset block producers do not accept".into());
+    }
+    let lock: lwk_wollet::elements::Transaction =
+        paylock::hex_decode(v["lock_tx"].as_str().unwrap_or_default())
+            .ok()
+            .and_then(|b| lwk_wollet::elements::encode::deserialize(&b).ok())
+            .ok_or_else(|| Refused::Bad(Error("lock_tx is not a transaction".into())))?;
+    let supervised = intake.seq.supervised_assets().map_err(down)?;
+    if let Some(a) = crate::freezable(&lock, &supervised, Some(&s.terms.asset)) {
+        return bad(format!(
+            "the lock moves the asset {a} besides the one sold, and its issuer could freeze it: a buyer would refuse it. Pay the fee in the asset sold, or in one no issuer can freeze"
+        ));
+    }
+    Ok(())
+}
+
 /// Answers one request, read whole by [`http::serve`] (which bounds its size and time).
 /// A post's checks against the chains run outside the store's lock, so no read waits
 /// on them.
@@ -3747,6 +3932,7 @@ fn handle(
     limits: &Limits,
     access: &Access,
     intake: &Intake,
+    refunds: &Mutex<Refunds>,
     req: &http::Request,
 ) -> http::Answer {
     if !authorized(req, access) {
@@ -3804,6 +3990,50 @@ fn handle(
                 Err(e) => refused(e),
             }
         }
+        ("POST", "/check-lock") => check(intake, &req.body, check_lock_route),
+        ("POST", "/check-funding") => check(intake, &req.body, check_funding_route),
+        ("POST", "/refunds") => {
+            let sale = serde_json::from_slice(&req.body)
+                .map_err(|e| Error(e.to_string()))
+                .and_then(|v: Value| match intake.genesis() {
+                    Ok(g) => match Sale::from_request(&v, g, limits.max_window) {
+                        Ok(s) => match check_sale(intake, &s, &v) {
+                            Ok(()) => Ok(Ok(s)),
+                            Err(Refused::Unavailable(e)) => Err(e),
+                            Err(e) => Ok(Err(Error(e.message().to_string()))),
+                        },
+                        Err(e) => Ok(Err(e)),
+                    },
+                    Err(e) => Err(e),
+                });
+            match sale {
+                Ok(Ok(s)) => {
+                    let id = s.id.clone();
+                    let kept = refunds.lock().unwrap_or_else(|e| e.into_inner()).add(
+                        s,
+                        &req.client,
+                        limits.max_refunds,
+                        limits.jobs_per_client,
+                    );
+                    match kept {
+                        Ok(new) => (200, json!({"id": id, "held": !new})),
+                        Err(e) => (429, json!({"error": e.0})),
+                    }
+                }
+                Ok(Err(e)) => (400, json!({"error": e.0})),
+                Err(e) => (503, json!({"error": e.0})),
+            }
+        }
+        ("GET", p) if p.starts_with("/refunds/") => match crate::outpoint(&p[9..]) {
+            Ok(l) => {
+                let st = refunds.lock().unwrap_or_else(|e| e.into_inner());
+                match st.sales.get(&job_id(&l)) {
+                    Some(s) => (200, s.public_json()),
+                    None => (404, json!({"error": "no such sale"})),
+                }
+            }
+            Err(e) => (400, json!({"error": e.0})),
+        },
         ("GET", "/jobs") => {
             let list: Vec<Value> = lock(store)
                 .jobs
@@ -3843,13 +4073,17 @@ pub fn loopback_only(listen: &str) -> bool {
     }
 }
 
-/// The chain clients the service uses: one pair for the work of completing claims, one
-/// for the cancel thread and one for intake, so none waits on another's calls.
+/// The chain clients the service uses: one pair for the work of completing claims, one for
+/// the refunds of unpaid sales, one for the cancel thread and one for intake, so none waits on another's calls.
 pub struct Clients {
     /// The Sequentia node, for the work.
     pub seq: SeqChain,
     /// The Bitcoin daemon, for the work.
     pub btc: BtcChain,
+    /// The Sequentia node, for the refunds of unpaid sales.
+    pub seq_refunds: SeqChain,
+    /// The Bitcoin daemon, for the refunds of unpaid sales.
+    pub btc_refunds: BtcChain,
     /// The Sequentia node, for the cancel thread's lock lookups.
     pub seq_cancels: SeqChain,
     /// The Bitcoin daemon, for the cancel thread's sends.
@@ -3862,7 +4096,8 @@ pub struct Clients {
 
 /// Runs the service: an HTTP intake on `listen` (`POST /jobs`, `GET /jobs`,
 /// `GET /jobs/<id>`; each request on a thread of its own under a deadline, see
-/// [`http`]), a thread that sends due cancels every `interval` (at most every second),
+/// [`http`]), a thread that sends due cancels every `interval` (at most every second), one that sends
+/// the refunds of unpaid sales,
 /// and a round of work every `interval`. Refuses to listen beyond loopback
 /// without a token. Never returns.
 pub fn serve(
@@ -3879,12 +4114,15 @@ pub fn serve(
         )));
     }
     let store = Arc::new(Mutex::new(Store::open(dir)?));
+    let sales = Arc::new(Mutex::new(Refunds::open(dir)?));
     let listener =
         std::net::TcpListener::bind(listen).map_err(|e| Error(format!("listen {listen}: {e}")))?;
     let (s3, l3) = (store.clone(), limits.clone());
     let Clients {
         seq,
         btc,
+        seq_refunds,
+        btc_refunds,
         seq_cancels,
         btc_cancels,
         seq_intake,
@@ -3896,12 +4134,19 @@ pub fn serve(
         max_body: limits.max_body,
         ..http::HttpLimits::default()
     };
+    let kept = sales.clone();
     let handler: http::Handler =
-        Arc::new(move |req: &http::Request| handle(&s2, &l2, &access, &intake, req));
+        Arc::new(move |req: &http::Request| handle(&s2, &l2, &access, &intake, &kept, req));
     std::thread::spawn(move || http::serve(listener, http_limits, handler));
     std::thread::spawn(move || loop {
         let _ = send_due_cancels(&s3, &btc_cancels, &seq_cancels, &l3);
         std::thread::sleep(interval.min(Duration::from_secs(1)));
+    });
+    // On a thread of its own: reading for a payment never keeps a buyer's claim waiting.
+    let days = limits.archive_days;
+    std::thread::spawn(move || loop {
+        refunds::tick(&sales, &seq_refunds, &btc_refunds, days);
+        std::thread::sleep(interval);
     });
     let mut pruned = Instant::now();
     lock(&store).prune_archive(limits.archive_days);
