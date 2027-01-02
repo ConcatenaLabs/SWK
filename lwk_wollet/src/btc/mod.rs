@@ -44,3 +44,9 @@ pub mod xchain;
 pub mod wallet;
 #[cfg(feature = "btc-async")]
 pub mod wallet_async;
+
+// Which Bitcoin test network is the parent chain: testnet4 unless chosen otherwise.
+pub mod parent;
+
+#[cfg(all(test, any(feature = "btc-blocking", feature = "btc-async")))]
+mod parent_chaos_tests;
