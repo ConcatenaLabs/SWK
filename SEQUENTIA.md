@@ -671,6 +671,10 @@ Changes by file:
     Sequentia testnet derive the identical `tb1...` address from one BIP84
     seed. A `mainnet()` constructor exists for the future shared `bc1...`
     space; there is no Sequentia mainnet.
+  - `parent.rs`: `ParentChain`, which Bitcoin test network is the parent chain:
+    `Testnet4` (BIP 94), the default, or the opt-in `Testnet5` (BIP 95). It gives
+    the magic, P2P port, proof of work limit, genesis hash and Esplora path.
+    Addresses are the same `tb1...` on both.
   - `core.rs`: I/O-free wallet logic (BIP39+BIP32 derivation done directly, no
     `lwk_signer` dependency; gap-limit scan; largest-first coin selection;
     P2WPKH build and BIP143 sign). Shared by both transports so blocking and
@@ -812,6 +816,7 @@ The fork is not published to npm; consumers build `pkg/` with `wasm-pack`.
 - `src/btc_wallet.rs`: `BtcWallet` (address, scan, prepare, sign+broadcast) with
   `BtcScan` / `BtcPrepared` result types: the Bitcoin testnet4 half of a
   dual-chain browser wallet.
+  `BtcWallet.withParentChain(chain, origin, apiPath?)` selects the parent chain.
 - `src/xchain.rs`: the `xchain*` helper functions (secret and key derivation,
   BTC HTLC, Sequentia redeem script, Sequentia claim, BTC claim and refund)
   wrapping `lwk_wollet::btc::xchain` for the web wallet.
