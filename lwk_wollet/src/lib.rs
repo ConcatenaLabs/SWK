@@ -98,6 +98,7 @@ pub mod ark;
 mod async_util;
 mod cache;
 pub mod clients;
+pub mod confbook;
 mod contract;
 mod descriptor;
 mod domain;
