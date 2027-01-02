@@ -17,16 +17,23 @@ fn to_err(e: lwk_wollet::Error) -> Error {
     Error::Generic(e.to_string())
 }
 
-/// Checks that `origin` is an absolute `http(s)://host` URL without a query or fragment.
+/// Checks that `origin` is `http(s)://host[:port]`, with an optional trailing `/`.
 fn check_origin(origin: &str) -> Result<(), Error> {
     let host = origin.strip_prefix("https://").or_else(|| origin.strip_prefix("http://"));
     if host.is_some_and(|h| !h.starts_with('/'))
         && !has_url_delimiter(origin)
-        && reqwest::Url::parse(origin).is_ok()
+        && reqwest::Url::parse(origin).is_ok_and(|url| {
+            url.has_host()
+                && url.username().is_empty()
+                && url.password().is_none()
+                && url.path() == "/"
+                && url.query().is_none()
+                && url.fragment().is_none()
+        })
     {
         return Ok(());
     }
-    Err(Error::Generic(format!("invalid origin '{origin}': expected http(s)://host")))
+    Err(Error::Generic(format!("invalid origin '{origin}': expected http(s)://host[:port]")))
 }
 
 /// Checks that `path` is not blank and has no query or fragment. `/` is the root.
@@ -229,6 +236,7 @@ mod tests {
         };
         assert_eq!(api("https://h", Some("/")).unwrap(), "https://h");
         assert_eq!(api("http://127.0.0.1:3000/", None).unwrap(), "http://127.0.0.1:3000/testnet5/api");
+        assert_eq!(api("https://h:8443/", None).unwrap(), "https://h:8443/testnet5/api");
 
         for path in ["", "   ", " /api", "/a pi", "/api?x=1", "/api#x"] {
             assert!(api("https://h", Some(path)).is_err(), "{path:?}");
@@ -247,6 +255,9 @@ mod tests {
             "https://h h",
             "https://h?x=1",
             "https://h#x",
+            "https://h/prefix",
+            "https://h/prefix/",
+            "https://user:pass@h",
         ] {
             assert!(api(origin, None).is_err(), "{origin:?}");
         }
