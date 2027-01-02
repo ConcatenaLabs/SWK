@@ -85,13 +85,14 @@ impl ParentChain {
     }
 
     /// Esplora base URL on `origin`, at `path` or else at [`Self::esplora_path`].
+    /// The path `/` selects the root of `origin`. The URL never ends with a slash.
     pub fn esplora_url(self, origin: &str, path: Option<&str>) -> String {
-        let path = path.unwrap_or(self.esplora_path());
-        format!(
-            "{}/{}",
-            origin.trim_end_matches('/'),
-            path.trim_matches('/')
-        )
+        let origin = origin.trim_end_matches('/');
+        let path = path.unwrap_or(self.esplora_path()).trim_matches('/');
+        if path.is_empty() {
+            return origin.to_string();
+        }
+        format!("{origin}/{path}")
     }
 
     /// The shared `tb1...` address parameters, the same for both chains.
@@ -164,6 +165,8 @@ mod tests {
             c.esplora_url("http://h", Some("/btc/api/")),
             "http://h/btc/api"
         );
+        assert_eq!(c.esplora_url("http://h", Some("/")), "http://h");
+        assert_eq!(c.esplora_url("http://h/", Some("/")), "http://h");
         for s in ["", "Testnet5", "testnet", "main"] {
             assert!(s.parse::<ParentChain>().is_err());
         }
